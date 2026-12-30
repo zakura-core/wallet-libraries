@@ -148,7 +148,7 @@ fn tags() {
 fn a_whole_output() {
     let vectors = vectors();
     let vector = &vectors["output"];
-    let payload: [u8; 1952] = bytes(vector, "payload");
+    let payload: [u8; 1690] = bytes(vector, "payload");
     let (cmx, epk): ([u8; 32], [u8; 32]) = (bytes(vector, "cmx"), bytes(vector, "epk"));
     let rho: [u8; 32] = bytes(vector, "rho");
     let (enc, out) = (
@@ -156,7 +156,7 @@ fn a_whole_output() {
         bytes(vector, "out_ciphertext"),
     );
     let key: [u8; 32] = bytes(vector, "note_key");
-    assert_eq!(payload[1920..], bytes::<32>(vector, "tag"));
+    assert_eq!(payload[1658..], bytes::<32>(vector, "tag"));
 
     // The formulas, one by one.
     let ciphertext = kem::decode(payload.first_chunk().unwrap());

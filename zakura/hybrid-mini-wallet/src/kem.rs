@@ -6,7 +6,7 @@ use ml_kem::{
     ml_kem_1024::Ciphertext,
 };
 use num_bigint::BigUint;
-use rand::Rng;
+use rand::{CryptoRng, RngExt};
 use std::sync::LazyLock;
 
 /// The length of an ML-KEM-1024 public key.
@@ -14,14 +14,12 @@ pub const EK_BYTES: usize = 1_568;
 /// The length of an ML-KEM-1024 ciphertext.
 pub const CIPHERTEXT_BYTES: usize = 1_568;
 /// The length of a ciphertext after encoding.
-pub const ENCODED_BYTES: usize = 1_920;
+pub const ENCODED_BYTES: usize = 1_658;
 
 const Q: u32 = 3_329;
-const N: usize = 256;
-/// The bits that a coefficient of each polynomial of a ciphertext has.
-const BITS: [u32; 5] = [11, 11, 11, 11, 5];
-/// Each polynomial becomes a block of this many bytes.
-const BLOCK_BYTES: usize = ENCODED_BYTES / BITS.len();
+const VECTOR_COEFFICIENTS: usize = 4 * 256;
+const RAW_VECTOR: usize = VECTOR_COEFFICIENTS * 11 / 8;
+const COMPACT_VECTOR: usize = 1_498;
 
 /// The ML-KEM key pair of one address.
 pub struct KeyPair {
@@ -60,7 +58,7 @@ pub fn is_valid_ek(ek: &[u8; EK_BYTES]) -> bool {
 /// or `None` if the key is not valid.
 pub fn encapsulate(
     ek: &[u8; EK_BYTES],
-    rng: &mut impl Rng,
+    rng: &mut impl CryptoRng,
 ) -> Option<([u8; 32], [u8; CIPHERTEXT_BYTES])> {
     let ek = is_valid_ek(ek).then_some(&ek[..])?;
     let ek = EncapsulationKey1024::new(ek.try_into().ok()?).ok()?;
@@ -70,83 +68,67 @@ pub fn encapsulate(
     Some((secret.into(), ciphertext.into()))
 }
 
-/// Encodes a ciphertext. Each call gives another of its many encodings.
-pub fn encode(ciphertext: &[u8; CIPHERTEXT_BYTES], rng: &mut impl Rng) -> [u8; ENCODED_BYTES] {
-    let mut encoded = Vec::with_capacity(ENCODED_BYTES);
-    let mut rest = &ciphertext[..];
-    for bits in BITS {
-        let (packed, others) = rest.split_at(N * bits as usize / 8);
-        rest = others;
-        let choices = &PREIMAGES[usize::from(bits == 5)];
-        let mut r = BigUint::ZERO;
-        for y in unpack(packed, bits).into_iter().rev() {
-            let choices = &choices[y as usize];
-            let index = below(&choices.len().into(), rng);
-            r = r * Q + choices[usize::try_from(index).expect("below the number of choices")];
-        }
-        // How many `m` keep `r + m q^256` below 2^3072.
-        let count = ((BigUint::from(1u32) << (8 * BLOCK_BYTES)) - 1u32 - &r) / &*MODULUS + 1u32;
-        r += below(&count, rng) * &*MODULUS;
-        let bytes = r.to_bytes_be();
-        encoded.resize(encoded.len() + BLOCK_BYTES - bytes.len(), 0);
-        encoded.extend(bytes);
+/// One attempt at compact encoding (draft-irtf-cfrg-kemeleon-02 §5.1).
+/// On rejection discard this ciphertext and its secret, then encapsulate again.
+pub fn encode(
+    ciphertext: &[u8; CIPHERTEXT_BYTES],
+    rng: &mut impl CryptoRng,
+) -> Option<[u8; ENCODED_BYTES]> {
+    let (u, v) = ciphertext.split_at(RAW_VECTOR);
+    // Sample one residue per coefficient, least significant coefficient first.
+    let mut number = BigUint::ZERO;
+    for y in unpack(u, 11).into_iter().rev() {
+        let choices = &PREIMAGES[y as usize];
+        number = number * Q + choices[rng.random_range(0..choices.len())];
     }
-    encoded.try_into().expect("five blocks")
+    if number.bits() > 11_981 {
+        return None;
+    }
+    // The zero bin has 105 preimages, one more than the other 5-bit bins.
+    for y in unpack(v, 5) {
+        if y == 0 && rng.random_range(0..105) == 0 {
+            return None;
+        }
+    }
+    let mut encoded = [0; ENCODED_BYTES];
+    let bytes = number.to_bytes_be();
+    encoded[COMPACT_VECTOR - bytes.len()..COMPACT_VECTOR].copy_from_slice(&bytes);
+    encoded[0] |= rng.random::<u8>() & 0xe0;
+    encoded[COMPACT_VECTOR..].copy_from_slice(v);
+    Some(encoded)
 }
 
-/// Decodes any bytes to a ciphertext.
+/// Decodes any compact bytes, ignoring the three filler bits.
 pub fn decode(encoded: &[u8; ENCODED_BYTES]) -> [u8; CIPHERTEXT_BYTES] {
-    let mut ciphertext = Vec::with_capacity(CIPHERTEXT_BYTES);
-    for (block, bits) in encoded.chunks(BLOCK_BYTES).zip(BITS) {
-        let r = BigUint::from_bytes_be(block) % &*MODULUS;
-        let mut digits = base_q(r);
-        digits.resize(N, 0);
-        let coefficients: Vec<_> = digits.into_iter().map(|x| compress(x, bits)).collect();
-        pack(&coefficients, bits, &mut ciphertext);
+    let mut vector = encoded[..COMPACT_VECTOR].to_vec();
+    vector[0] &= 0x1f;
+    let mut number = BigUint::from_bytes_be(&vector);
+    let mut coefficients = Vec::with_capacity(VECTOR_COEFFICIENTS);
+    for _ in 0..VECTOR_COEFFICIENTS {
+        let digit = u32::try_from(&number % Q).expect("below q");
+        coefficients.push(compress(digit, 11));
+        number /= Q;
     }
-    ciphertext.try_into().expect("five polynomials")
+    let mut ciphertext = Vec::with_capacity(CIPHERTEXT_BYTES);
+    pack(&coefficients, 11, &mut ciphertext);
+    ciphertext.extend_from_slice(&encoded[COMPACT_VECTOR..]);
+    ciphertext
+        .try_into()
+        .expect("four polynomials and one scalar polynomial")
 }
 
-/// `q^256`.
-static MODULUS: LazyLock<BigUint> = LazyLock::new(|| BigUint::from(Q).pow(N as u32));
-
-/// For 11 and then 5 bits: the integers below `q` that compress to each value.
-static PREIMAGES: LazyLock<[Vec<Vec<u32>>; 2]> = LazyLock::new(|| {
-    [11, 5].map(|bits| {
-        let mut preimages = vec![vec![]; 1 << bits];
-        for x in 0..Q {
-            preimages[compress(x, bits) as usize].push(x);
-        }
-        preimages
-    })
+/// For each 11-bit value, the integers below q that compress to it.
+static PREIMAGES: LazyLock<Vec<Vec<u32>>> = LazyLock::new(|| {
+    let mut preimages = vec![vec![]; 1 << 11];
+    for x in 0..Q {
+        preimages[compress(x, 11) as usize].push(x);
+    }
+    preimages
 });
 
 /// `Compress_d` of FIPS 203: `x 2^d / q` rounded to the nearest integer, modulo `2^d`.
 fn compress(x: u32, bits: u32) -> u32 {
     (((x << bits) + Q / 2) / Q) % (1 << bits)
-}
-
-/// A uniform integer below `limit`, which is not zero.
-fn below(limit: &BigUint, rng: &mut impl Rng) -> BigUint {
-    let bits = limit.bits();
-    loop {
-        let mut bytes = vec![0; bits.div_ceil(8) as usize];
-        rng.fill_bytes(&mut bytes);
-        let candidate = BigUint::from_bytes_le(&bytes) >> (bytes.len() as u64 * 8 - bits);
-        if &candidate < limit {
-            return candidate;
-        }
-    }
-}
-
-/// The digits of `r` in base `q`, lowest first.
-fn base_q(mut r: BigUint) -> Vec<u32> {
-    let mut digits = Vec::with_capacity(N);
-    while r != BigUint::ZERO {
-        digits.push(u32::try_from(&r % Q).expect("below q"));
-        r /= Q;
-    }
-    digits
 }
 
 /// Reads integers of `bits` bits, lowest bit first.
@@ -187,36 +169,30 @@ mod tests {
     fn every_encoding_decodes_to_its_ciphertext() {
         let mut rng = rand::rng();
         let keys = KeyPair::from_seed(&[7; 64]);
-        for _ in 0..8 {
+        let mut successes = 0;
+        for _ in 0..64 {
             let (secret, ciphertext) = encapsulate(keys.ek(), &mut rng).unwrap();
-            let encodings = [(); 2].map(|()| encode(&ciphertext, &mut rng));
-            assert_ne!(encodings[0], encodings[1]);
-            for encoded in encodings {
-                assert_eq!(decode(&encoded), ciphertext);
-            }
+            let Some(mut encoded) = encode(&ciphertext, &mut rng) else {
+                continue;
+            };
+            successes += 1;
+            assert_eq!(decode(&encoded), ciphertext);
             assert_eq!(keys.decapsulate(&ciphertext), secret);
+            encoded[0] ^= 0xe0;
+            assert_eq!(decode(&encoded), ciphertext);
+            assert_eq!(&encoded[COMPACT_VECTOR..], &ciphertext[RAW_VECTOR..]);
         }
-        // The extremes, which no encapsulation is likely to give.
-        for byte in [0, 0xff] {
-            let ciphertext = [byte; CIPHERTEXT_BYTES];
-            assert_eq!(decode(&encode(&ciphertext, &mut rng)), ciphertext);
-        }
-        decode(&[0xff; ENCODED_BYTES]);
+        assert!(successes > 0);
     }
 
     #[test]
-    fn each_value_has_every_integer_that_compresses_to_it() {
-        for (preimages, bits) in PREIMAGES.iter().zip([11, 5]) {
-            assert_eq!(preimages.iter().map(Vec::len).sum::<usize>(), Q as usize);
-            assert!(preimages.iter().all(|p| !p.is_empty()));
-            for x in 0..Q {
-                // The definition in FIPS 203, with a tie going up. There is none, since q is odd.
-                let exact = f64::from(x) * f64::from(1 << bits) / f64::from(Q);
-                assert_eq!(
-                    compress(x, bits),
-                    (exact + 0.5).floor() as u32 % (1 << bits)
-                );
-            }
+    fn preimages_cover_each_residue_once() {
+        assert_eq!(PREIMAGES.iter().map(Vec::len).sum::<usize>(), Q as usize);
+        assert!(PREIMAGES.iter().all(|p| !p.is_empty()));
+        for x in 0..Q {
+            let exact = f64::from(x) * 2048.0 / f64::from(Q);
+            let y = (exact + 0.5).floor() as usize % 2048;
+            assert!(PREIMAGES[y].contains(&x));
         }
     }
 }

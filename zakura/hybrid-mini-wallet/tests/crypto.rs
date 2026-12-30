@@ -99,7 +99,7 @@ fn only_the_right_keys_open_an_unaltered_output() {
     assert!(!open(&bob, &bob.address(Scope::External, 5u32), &made));
 
     // Any part of the payload, the tag included. An encoding of the same ciphertext is no better.
-    for at in [0, 383, 384, 1_919, 1_920, 1_951] {
+    for at in [0, 1_497, 1_498, 1_657, 1_658, 1_689] {
         let mut altered = made.clone();
         altered.payload[at] ^= 1;
         assert!(!open(&bob, &to, &altered), "byte {at}");
@@ -137,4 +137,97 @@ fn an_address_with_the_keys_of_two_is_not_paid() {
     let made = Made::hybrid(&alice, &mixed, &note, &[5; 32]);
     assert!(!open(&bob, &first, &made));
     assert!(!open(&bob, &second, &made));
+}
+
+#[test]
+fn both_wallets_open_each_others_compact_payloads() {
+    use hybrid_mini_wallet::scan::Account;
+    use std::sync::Arc;
+    use zcash_keys::hybrid::{
+        HybridIncomingViewingKey,
+        delivery::{Candidate, CompactCandidate, encrypt},
+    };
+
+    let sender = account(1);
+    let recipient = Arc::new(account(2));
+    let own = recipient.address(Scope::External, 2u32);
+    let ivk = HybridIncomingViewingKey::from_bytes(&recipient.incoming_key_bytes()).unwrap();
+    let (receiver, kem) = ivk.derive(2u32);
+    let tag = [0x55; 32];
+
+    // The independent sender uses RustCrypto, the other receiver uses libcrux.
+    let first = note(own.address.ironwood(), 11);
+    let (output, payload, key) = hybrid_mini_wallet::delivery::seal(
+        &first,
+        &[3; 512],
+        &own.address,
+        &tag,
+        &sender.ovk(),
+        &mut rand::rng(),
+    )
+    .unwrap();
+    let trial = CompactCandidate::new(
+        *output.cmx(),
+        &output.ephemeral_key(),
+        first.rho(),
+        &payload,
+    );
+    let prefix = output.enc_ciphertext()[..52].try_into().unwrap();
+    assert!(trial.matches(prefix, &ivk.prepare(), &kem, receiver.ironwood()));
+    let (other, other_kem) = ivk.derive(3u32);
+    assert!(!trial.matches(prefix, &ivk.prepare(), &other_kem, other.ironwood()));
+    let opened = Candidate::new(&output, first.rho(), &payload)
+        .receive(&ivk.prepare(), &kem, receiver.ironwood())
+        .unwrap();
+    assert_eq!(opened, (first, [3; 512], key));
+
+    // A fresh note in the opposite direction carries a tag the recipient did not predict.
+    let second = note(receiver.ironwood(), 17);
+    let (output, payload, key) = encrypt(
+        &second,
+        &[4; 512],
+        &receiver,
+        &sender.ovk(),
+        tag,
+        &mut rand::rng(),
+    )
+    .unwrap();
+    let made = Made::new((output, payload), second.rho());
+    let mut wallet = Account::new(common::GENESIS, recipient);
+    let candidate = |account: &Account, made: &Made| {
+        account
+            .candidate(
+                made.ciphertexts.ephemeral_key().0,
+                made.output().cmx(),
+                made.rho,
+                made.ciphertexts.enc_ciphertext()[..52].try_into().unwrap(),
+                &made.payload,
+            )
+            .map(|a| a.index)
+    };
+    assert_eq!(candidate(&wallet, &made), Some(2u32.into()));
+    assert_eq!(
+        candidate(&Account::new(common::GENESIS, Arc::new(account(3))), &made),
+        None
+    );
+    let mut forged = made.clone();
+    let mut ciphertext = *forged.ciphertexts.enc_ciphertext();
+    ciphertext[579] ^= 1;
+    forged.ciphertexts = JoinSplitOutput::from_parts(
+        *forged.ciphertexts.cmx(),
+        forged.ciphertexts.ephemeral_key(),
+        ciphertext,
+        *forged.ciphertexts.out_ciphertext(),
+    );
+    assert_eq!(candidate(&wallet, &forged), Some(2u32.into()));
+    assert!(wallet.read(&forged.output()).is_empty());
+
+    let found = wallet.read(&made.output());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].tag, hybrid_mini_wallet::TagUse::Unknown);
+    let opened = &found[0].opened;
+    assert_eq!(
+        (opened.note, opened.memo, opened.note_key),
+        (second, [4; 512], key)
+    );
 }

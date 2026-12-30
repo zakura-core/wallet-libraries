@@ -6,7 +6,7 @@ use orchard::{circuit::ironwood_joinsplit::BonsaiJoinSplitKey, note_encryption::
 use secrecy::SecretVec;
 use zakura_recovery_tree::{Leaf, Pool, RecoveryFrontier, TailBlock, TreeState};
 use zcash_client_backend::{
-    data_api::{chain::ChainState, read_transaction},
+    data_api::{NullifierQuery, WalletRead as _, chain::ChainState, read_transaction},
     proto::compact_formats::{ChainMetadata, CompactBlock, CompactOrchardAction, CompactTx},
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
 };
@@ -70,6 +70,7 @@ impl Chain {
             hash: hash(height).to_vec(),
             prev_hash: hash(height - 1).to_vec(),
             time: height,
+            ironwood_opaque_payloads_included: true,
             vtx,
             chain_metadata: Some(ChainMetadata {
                 ironwood_commitment_tree_size: self.outputs,
@@ -140,12 +141,24 @@ fn compact(tx: &Transaction) -> CompactTx {
     let bundle = tx.ironwood_joinsplits().unwrap();
     let mut compact = CompactTx {
         txid: tx.txid().as_ref().to_vec(),
+        ironwood_bundle_variant: 1,
+        ironwood_opaque_payloads: bundle
+            .outputs()
+            .map(|o| o.payload.as_bytes().to_vec())
+            .collect(),
         ..Default::default()
     };
     for joinsplit in bundle.joinsplits() {
         let outputs = joinsplit.nullifiers.iter().zip(&joinsplit.outputs);
         let actions = outputs.map(|(nf, output)| action(nf.to_bytes(), output));
         compact.ironwood_actions.extend(actions);
+        compact.ironwood_spend_nullifiers.extend(
+            joinsplit
+                .nullifiers
+                .iter()
+                .skip(joinsplit.outputs.len())
+                .map(|nf| nf.to_bytes().to_vec()),
+        );
     }
     compact
 }
@@ -171,9 +184,12 @@ fn wallet(seed: u8) -> Wallet {
 fn faucet(to: &str, value: u64) -> CompactTx {
     let to = hybrid_mini_wallet::keys::HybridAddress::from_text(NetworkType::Regtest, to).unwrap();
     let note = note(to.ironwood(), value);
-    let (output, _) = JoinSplitOutput::encrypt(None, note, [0; 512], &mut rand::rng()).unwrap();
+    let (output, payload) =
+        JoinSplitOutput::encrypt(None, note, [0; 512], &mut rand::rng()).unwrap();
     CompactTx {
         txid: rand::random::<[u8; 32]>().to_vec(),
+        ironwood_bundle_variant: 1,
+        ironwood_opaque_payloads: vec![payload.as_bytes().to_vec()],
         ironwood_actions: vec![action(note.rho().to_bytes(), &output)],
         ..Default::default()
     }
@@ -199,6 +215,84 @@ fn restoring_the_issued_range_is_independent_of_the_chain() {
 }
 
 #[test]
+fn trial_expands_the_window_within_a_block_without_crediting_receipts() {
+    let mut chain = Chain::default();
+    let mut alice = wallet(1);
+    let mut restored = wallet(1);
+    restored.restore_addresses(20);
+    let make = |index: u32| {
+        let text = restored.address(index).unwrap();
+        let to = hybrid_mini_wallet::keys::HybridAddress::from_text(NetworkType::Regtest, &text)
+            .unwrap();
+        let note = note(to.ironwood(), 10_000);
+        let made = common::Made::hybrid(&common::account(2), &to, &note, &[0x55; 32]);
+        CompactTx {
+            txid: vec![index as u8; 32],
+            ironwood_actions: vec![action(note.rho().to_bytes(), &made.ciphertexts)],
+            ironwood_bundle_variant: 1,
+            ironwood_opaque_payloads: vec![made.payload.to_vec()],
+            ..Default::default()
+        }
+    };
+    let (first, next) = (make(9), make(19));
+    let ids = [first.txid(), next.txid()];
+    chain.mine(vec![first, next], &[]);
+    assert_eq!(
+        alice
+            .transactions_to_fetch(&chain.blocks[0].0, Scan::Compact)
+            .unwrap(),
+        ids
+    );
+    assert!(alice.address(19u32).is_err());
+    assert_eq!(
+        alice.scan(&chain.from(0), Scan::Compact),
+        Err(Error::Invalid("The block lacks a transaction to read"))
+    );
+    assert!(alice.payments().is_empty());
+    assert!(alice.address(19u32).is_err());
+    assert_eq!(alice.chain().block_height(), (START - 1).into());
+}
+
+#[test]
+fn compact_selection_skips_unrelated_outputs_and_fetches_spends_without_change() {
+    let mut chain = Chain::default();
+    let mut alice = wallet(1);
+    let address = alice.address(0u32).unwrap();
+    chain.mine(vec![faucet(&address, 100_000)], &[]);
+    alice.scan(&chain.from(0), Scan::Compact).unwrap();
+
+    let known = alice
+        .db_mut()
+        .get_ironwood_nullifiers(NullifierQuery::All)
+        .unwrap();
+    let spent = known.first().unwrap().1.to_bytes();
+    let other = wallet(2).address(0u32).unwrap();
+    let unrelated = faucet(&other, 100_000);
+    let mut spend = faucet(&other, 80_000);
+    spend.ironwood_spend_nullifiers.push(spent.to_vec());
+    let wanted = spend.txid();
+    chain.mine(vec![unrelated, spend], &[]);
+    let block = &chain.blocks[1].0;
+    assert_eq!(
+        alice.transactions_to_fetch(block, Scan::Compact).unwrap(),
+        [wanted]
+    );
+    assert_eq!(
+        alice
+            .transactions_to_fetch(block, Scan::Full)
+            .unwrap()
+            .len(),
+        2
+    );
+    let height = alice.chain().block_height();
+    assert_eq!(
+        alice.scan(&chain.from(1), Scan::Compact),
+        Err(Error::Invalid("The block lacks a transaction to read"))
+    );
+    assert_eq!(alice.chain().block_height(), height);
+}
+
+#[test]
 fn two_wallets_pay_each_other() {
     let mut chain = Chain::default();
     let (mut alice, mut bob) = (wallet(1), wallet(2));
@@ -213,7 +307,7 @@ fn two_wallets_pay_each_other() {
     let why = "The block lacks a transaction to read";
     assert_eq!(refused, Err(Error::Invalid(why)));
     for wallet in [&mut alice, &mut bob] {
-        wallet.scan(&chain.from(0), Scan::Tags).unwrap();
+        wallet.scan(&chain.from(0), Scan::Compact).unwrap();
     }
     assert_eq!((alice.balance(), bob.balance()), (Ok(1_000_000), Ok(0)));
     assert!(alice.payments().is_empty());
@@ -241,11 +335,6 @@ fn two_wallets_pay_each_other() {
         let again = alice.pay(&to_bob, value, "Lunch", &tree);
         assert_eq!(again.unwrap_err(), Error::Invalid(why));
 
-        // The outputs show nothing to an ordinary wallet, and each wallet wants only its own.
-        let outputs: Vec<_> = tx.ironwood_joinsplits().unwrap().outputs().collect();
-        let tag = |i: usize| *outputs[i].payload.as_bytes().last_chunk().unwrap();
-        assert!(bob.wants(&tag(0)) && !bob.wants(&tag(1)));
-        assert!(alice.wants(&tag(1)) && !alice.wants(&tag(0)));
         let spent = tx.ironwood_joinsplits().unwrap().nullifiers();
         let spent: Vec<_> = spent.map(|nf| nf.to_bytes()).collect();
         assert!(spent.iter().any(|nf| alice.owns(nf).unwrap()));
@@ -254,7 +343,16 @@ fn two_wallets_pay_each_other() {
         chain.mine(vec![compact(&tx)], &[&tx]);
         chain.mine(vec![], &[]);
         let new = chain.blocks.len() - 2;
-        alice.scan(&chain.from(new), Scan::Tags).unwrap();
+        let block = &chain.blocks[new].0;
+        assert_eq!(
+            alice.transactions_to_fetch(block, Scan::Compact).unwrap(),
+            [tx.txid()]
+        );
+        assert_eq!(
+            bob.transactions_to_fetch(block, Scan::Compact).unwrap(),
+            [tx.txid()]
+        );
+        alice.scan(&chain.from(new), Scan::Compact).unwrap();
         bob.scan(&chain.from(new), Scan::Full).unwrap();
         assert_eq!(alice.pending(), None);
         change = alice
@@ -285,19 +383,19 @@ fn two_wallets_pay_each_other() {
     chain.mine(vec![faucet(&to_bob, 5)], &[]);
     for wallet in [&mut alice, &mut bob] {
         let new = chain.from(chain.blocks.len() - 2);
-        wallet.scan(&new, Scan::Tags).unwrap();
+        wallet.scan(&new, Scan::Compact).unwrap();
     }
     assert_eq!(alice.balance(), Ok(change + 120_000));
 
     // Restored wallets find the same in one go, whichever way they look.
     for (seed, known, to) in [(1, &alice, &to_bob), (2, &bob, &to_alice)] {
-        for how in [Scan::Tags, Scan::Full] {
+        for how in [Scan::Compact, Scan::Full] {
             let mut restored = wallet(seed);
             let blocks = chain.from(0);
             // There is no full form of the transactions in the first and the last block.
-            restored.scan(&blocks[..1], Scan::Tags).unwrap();
+            restored.scan(&blocks[..1], Scan::Compact).unwrap();
             restored.scan(&blocks[1..7], how).unwrap();
-            restored.scan(&blocks[7..], Scan::Tags).unwrap();
+            restored.scan(&blocks[7..], Scan::Compact).unwrap();
             assert_eq!(restored.payments(), known.payments());
             assert_eq!(restored.balance(), known.balance());
             assert_eq!(restored.next_counters(to), known.next_counters(to));
@@ -316,8 +414,12 @@ fn two_wallets_pay_each_other() {
         let mut blocks = chain.from(0);
         blocks.truncate(4);
         change(&mut blocks);
-        assert_eq!(wallet.scan(&blocks, Scan::Tags), Err(Error::Invalid(why)));
+        assert_eq!(
+            wallet.scan(&blocks, Scan::Compact),
+            Err(Error::Invalid(why))
+        );
         assert_eq!(wallet.payments(), []);
+        assert_eq!(wallet.chain().block_height(), (START - 1).into());
     };
     let differs = "A transaction differs from its compact form";
     fn first(blocks: &mut [Block]) -> &mut CompactTx {
@@ -333,7 +435,30 @@ fn two_wallets_pay_each_other() {
         |b| first(b).ironwood_actions[1].ciphertext[51] ^= 1,
         differs,
     );
-    refuse(|b| drop(first(b).ironwood_actions.pop()), differs);
+    let malformed = "Invalid Ironwood payload count or length";
+    refuse(|b| drop(first(b).ironwood_actions.pop()), malformed);
+    refuse(|b| drop(first(b).ironwood_opaque_payloads.pop()), malformed);
+    refuse(
+        |b| first(b).ironwood_opaque_payloads[0].resize(1952, 0),
+        malformed,
+    );
+    refuse(|b| first(b).ironwood_opaque_payloads[0][1689] ^= 1, differs);
+    refuse(|b| first(b).ironwood_opaque_payloads.swap(0, 1), differs);
+    refuse(
+        |b| first(b).ironwood_bundle_variant = 2,
+        "Unsupported Ironwood bundle variant",
+    );
+    refuse(
+        |b| {
+            first(b).ironwood_bundle_variant = 0;
+            first(b).ironwood_opaque_payloads.clear();
+        },
+        "Unsupported Ironwood bundle variant",
+    );
+    refuse(
+        |b| b[3].compact.ironwood_opaque_payloads_included = false,
+        "Missing Ironwood payload coverage",
+    );
     refuse(
         |b| first(b).ironwood_spend_nullifiers.push(vec![0; 32]),
         differs,
@@ -357,7 +482,7 @@ fn a_large_payment_takes_a_tag_for_each_output() {
     chain.mine(notes.to_vec(), &[]);
     chain.mine(vec![], &[]);
     for wallet in [&mut alice, &mut bob] {
-        wallet.scan(&chain.from(0), Scan::Tags).unwrap();
+        wallet.scan(&chain.from(0), Scan::Compact).unwrap();
     }
     assert_eq!(alice.balance(), Ok(3_000_000));
 
@@ -374,7 +499,7 @@ fn a_large_payment_takes_a_tag_for_each_output() {
         assert!(alice.pending().is_some());
         chain.mine(vec![], &[]);
         let new = chain.from(chain.blocks.len() - 1);
-        alice.scan(&new, Scan::Tags).unwrap();
+        alice.scan(&new, Scan::Compact).unwrap();
     }
     assert_eq!(alice.pending(), None);
 
@@ -385,11 +510,11 @@ fn a_large_payment_takes_a_tag_for_each_output() {
     chain.mine(vec![compact(&tx)], &[&tx]);
     let before = chain.blocks.len() - 1;
     let new = chain.from(before);
-    for how in [Scan::Tags, Scan::Full] {
+    for how in [Scan::Compact, Scan::Full] {
         // The second output is found with the channel that the first one opened.
         let mut wallet = wallet(2);
         let old = chain.from(0);
-        wallet.scan(&old[..before], Scan::Tags).unwrap();
+        wallet.scan(&old[..before], Scan::Compact).unwrap();
         wallet.scan(&new, how).unwrap();
         let found: Vec<_> = wallet.payments().iter().map(|p| (p.index, p.tag)).collect();
         assert_eq!(found, [used[0], used[2]]);
@@ -397,7 +522,7 @@ fn a_large_payment_takes_a_tag_for_each_output() {
         assert_eq!(paid, 2_530_000);
         assert!(wallet.address(19u32).is_ok() && wallet.address(20u32).is_err());
     }
-    alice.scan(&new, Scan::Tags).unwrap();
+    alice.scan(&new, Scan::Compact).unwrap();
     let counters = Counters {
         channel: Some(2),
         change: 1,

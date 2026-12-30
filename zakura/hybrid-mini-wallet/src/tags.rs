@@ -190,15 +190,6 @@ impl Watch {
         &self.internal
     }
 
-    /// Whether a payment with this tag may be for this account. The second half of a tag with a
-    /// counter depends on the output, so only [`Self::find`] can check it.
-    pub fn wants(&self, tag: &Tag) -> bool {
-        match self.expected.get(&half(*tag)) {
-            Some(Expected::First(index)) => self.first_tag(*index) == *tag,
-            other => other.is_some(),
-        }
-    }
-
     /// What the whole tag of the output with this note commitment stands for, and the address
     /// that such a payment is for.
     pub fn find(&self, tag: &Tag, cmx: &[u8; 32]) -> Option<(Expected, &Arc<OwnAddress>)> {
