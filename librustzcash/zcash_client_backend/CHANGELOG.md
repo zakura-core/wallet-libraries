@@ -20,7 +20,10 @@ and this library adheres to Rust's notion of
   Addresses on Mainnet, Testnet and Regtest. Earlier prototype addresses must be reissued.
 - Experimental hybrid wallets can plan downloads and commit all accounts' notes
   and memos together with `WalletScanner::plan_block` and `BlockScanPlan::scan_and_store`.
-  Database backends implement `AtomicBlockWrite` and `HybridAddressStore` for scanning. Back up the range saved by `issue_address`.
+  Scans reject duplicate or out-of-order transactions and check every downloaded
+  transaction's Ironwood data against the compact block. Backends implement
+  `IronwoodSpendLookup`, `AtomicBlockWrite` and `HybridAddressStore` for scanning.
+  Back up the range saved by `issue_address`.
   `Recipient::UnknownShielded` preserves history when the full address cannot be recovered.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use zcash_client_backend::{
     data_api::{HybridAddressStore, chain::BlockSource as _},
     pq_shielded::hybrid_ironwood::{Network, ScanMode, ViewingKey, WalletScanner},
-    proto::compact_formats::CompactBlock,
+    proto::compact_formats::{CompactBlock, CompactTx},
 };
 
 const NETWORK: Network = Network::regtest([5; 32]);
@@ -47,6 +47,158 @@ fn malformed_blocks_do_not_advance_the_scanner() {
         }
     }
     assert!(scanner.plan_block(db, &block, ScanMode::Full).is_ok());
+}
+
+#[test]
+fn compact_transactions_must_be_unique_and_in_chain_order() {
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let mut block = compact_block(&st, ACTIVATION + 3);
+    let db = st.wallet_mut().db_mut();
+    let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+    let tx = |index, byte| CompactTx {
+        index,
+        txid: vec![byte; 32],
+        ..Default::default()
+    };
+    // Transactions omitted from the compact block can leave gaps in the indices.
+    block.vtx = vec![tx(3, 1), tx(7, 2)];
+    assert!(scanner.plan_block(db, &block, ScanMode::Full).is_ok());
+    for second in [tx(2, 2), tx(3, 2), tx(7, 1)] {
+        block.vtx[1] = second;
+        assert!(scanner.plan_block(db, &block, ScanMode::Full).is_err());
+        assert_eq!(scanner.last_block(), None);
+    }
+}
+
+#[test]
+fn replay_checks_ordinary_ironwood_actions_and_absent_bundles() {
+    use zcash_client_backend::data_api::read_history_transaction;
+
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let mut block = compact_block(&st, ACTIVATION + 3);
+    let db = st.wallet_mut().db_mut();
+    let ordinary = hex::decode(
+        include_str!("../../../transaction-wire/tests/fixtures/v7/shielded.hex").trim(),
+    )
+    .unwrap();
+    let ordinary = read_history_transaction(&ordinary, BranchId::Nu8).unwrap();
+    let withdrawal = read_history_transaction(
+        include_bytes!("../../../transaction-wire/tests/fixtures/v7/sapling-withdrawal.bin"),
+        BranchId::Nu9,
+    )
+    .unwrap();
+    let actions: Vec<_> = ordinary
+        .ironwood_bundle()
+        .unwrap()
+        .actions()
+        .iter()
+        .map(Into::into)
+        .collect();
+    for tx in [&ordinary, &withdrawal] {
+        let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+        let mut compact = CompactTx {
+            txid: tx.txid().as_ref().to_vec(),
+            ..Default::default()
+        };
+        if tx.ironwood_bundle().is_some() {
+            compact.ironwood_actions = actions.clone();
+        }
+        block.vtx = vec![compact.clone()];
+        block.vtx[0].ironwood_actions = actions.clone();
+        block.vtx[0].ironwood_actions[0].cmx[0] ^= 1;
+        assert!(
+            scanner
+                .plan_block(db, &block, ScanMode::Full)
+                .unwrap()
+                .replay([tx])
+                .is_err()
+        );
+        assert_eq!(scanner.last_block(), None);
+        block.vtx = vec![compact];
+        scanner
+            .plan_block(db, &block, ScanMode::Full)
+            .unwrap()
+            .replay([tx])
+            .unwrap();
+    }
+}
+
+#[test]
+fn rollback_after_planning_invalidates_the_write() {
+    use zcash_client_sqlite::{WalletDb, util::SystemClock};
+
+    let mut st = fund_wallet(
+        wallet_with_factory(TestDbFactory::file_backed()),
+        Pool::Ironwood,
+        500_000,
+        0,
+        1,
+        true,
+    );
+    let network = *st.network();
+    let mut other = WalletDb::for_path(
+        st.wallet().conn().path().unwrap(),
+        network,
+        SystemClock,
+        rand_10::rng(),
+    )
+    .unwrap();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (height, _) = st.generate_empty_block();
+    let block = compact_block(&st, height.into());
+    let db = st.wallet_mut().db_mut();
+    let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+    let plan = scanner.plan_block(db, &block, ScanMode::Full).unwrap();
+    other.truncate_to_height(prior.block_height() - 1).unwrap();
+    let rolled_back = other.get_max_height_hash().unwrap();
+    assert!(matches!(
+        plan.scan_and_store(&network, &prior, []),
+        Err(TransactionError::Wallet(_))
+    ));
+    assert_eq!(scanner.last_block(), None);
+    assert_eq!(db.get_max_height_hash().unwrap(), rolled_back);
+}
+
+#[test]
+fn tagged_lookup_reads_only_nullifiers_in_the_block() {
+    let mut st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 2, true);
+    let mut block = compact_block(&st, ACTIVATION + 3);
+    let conn = st.wallet().conn();
+    let owned: Vec<u8> = conn
+        .query_row(
+            "SELECT nf FROM ironwood_received_notes ORDER BY id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // An unrelated row that cannot be decoded reveals a scan of the entire history.
+    assert_eq!(
+        conn.execute(
+            "UPDATE ironwood_received_notes SET nf = X'00' WHERE nf != ?1",
+            [&owned]
+        )
+        .unwrap(),
+        1
+    );
+    let db = st.wallet_mut().db_mut();
+    let mut scanner = WalletScanner::new(db, NETWORK).unwrap();
+    let tags = HashMap::new();
+    let id = block.vtx[0].txid();
+    let plan = scanner
+        .plan_block(db, &block, ScanMode::Tagged(&tags))
+        .unwrap();
+    assert!(plan.required_txids().is_empty());
+    block.vtx[0].ironwood_spend_nullifiers.push(owned.clone());
+    let plan = scanner
+        .plan_block(db, &block, ScanMode::Tagged(&tags))
+        .unwrap();
+    assert_eq!(plan.required_txids(), &[id]);
+    block.vtx[0].ironwood_spend_nullifiers.clear();
+    block.vtx[0].ironwood_actions[0].nullifier = owned;
+    let plan = scanner
+        .plan_block(db, &block, ScanMode::Tagged(&tags))
+        .unwrap();
+    assert_eq!(plan.required_txids(), &[id]);
 }
 
 #[test]

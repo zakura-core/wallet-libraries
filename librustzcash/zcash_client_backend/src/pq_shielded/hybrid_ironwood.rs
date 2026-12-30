@@ -106,12 +106,18 @@ fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
         joinsplits.flat_map(|j| j.nullifiers.iter().skip(j.outputs.len()))
     };
     let listed = compact.ironwood_spend_nullifiers.iter();
+    let mut actions = compact.ironwood_actions.iter();
     compact.txid == transaction.txid().as_ref()
+        && transaction
+            .ironwood_bundle()
+            .into_iter()
+            .flat_map(|bundle| bundle.actions())
+            .all(|action| actions.next() == Some(&CompactOrchardAction::from(action)))
         && spends()
             .map(|nf| nf.to_bytes().to_vec())
             .eq(listed.cloned())
-        && outputs().count() == compact.ironwood_actions.len()
-        && outputs().zip(&compact.ironwood_actions).all(same)
+        && outputs().count() == actions.len()
+        && outputs().zip(actions).all(same)
 }
 
 fn memo_outputs<A: Copy>(

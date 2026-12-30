@@ -2111,13 +2111,27 @@ pub trait HybridAddressStore: WalletRead {
     ) -> Result<(), Self::Error>;
 }
 
+/// Look up wallet spends in a compact block without loading the wallet's note history.
+#[cfg(feature = "orchard")]
+pub trait IronwoodSpendLookup: WalletRead {
+    /// Return the candidate nullifiers that belong to this wallet, including notes
+    /// already marked spent. Replaying an older block must find the same spends.
+    fn matching_ironwood_nullifiers<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<HashSet<[u8; 32]>, Self::Error>;
+}
+
 /// A wallet that can commit one scanned block and all its full transactions atomically.
 /// On error, neither scan progress nor any transaction may remain written.
 #[cfg(feature = "orchard")]
 pub trait AtomicBlockWrite: WalletRead {
-    /// Commit only if the block follows the supplied prior state. All accounts share the write.
+    /// Commit only if the wallet still has the height and hash observed at planning
+    /// and the block follows the supplied prior state. Check both inside the write.
+    /// An initial scan may start from a prior state outside the stored range.
     fn put_block_with_transactions(
         &mut self,
+        expected_tip: Option<(BlockHeight, BlockHash)>,
         prior: &chain::ChainState,
         block: ScannedBlock<Self::AccountId>,
         transactions: Vec<DecryptedTransaction<'_, Transaction, Self::AccountId>>,

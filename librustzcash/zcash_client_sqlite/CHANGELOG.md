@@ -10,7 +10,9 @@ and this library adheres to Rust's notion of
 ### Added
 
 - Hybrid address issuance survives a rollback. A fresh database can import
-  the saved address count before replaying the chain.
+  the saved address count before replaying the chain. Tagged scans look up only the
+  current block's Ironwood nullifiers. A change to the scanned tip invalidates a
+  pending block write.
 - `WalletDb::set_switched_ironwood_key` records the viewing key of an account's
   Ironwood addresses that commit to a Bonsai public key. The account's balance
   and history include the notes they received. Ordinary input selection leaves

@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     data_api::{
-        AtomicBlockWrite, HybridAddressStore, NullifierQuery,
+        AtomicBlockWrite, HybridAddressStore, IronwoodSpendLookup,
         chain::{self, BlockSource, ChainState, DeliveredNote},
     },
     proto::compact_formats::CompactBlock,
@@ -95,7 +95,7 @@ impl<A: Copy + Eq> WalletScanner<A> {
 
     /// Select transactions in chain order. Keep the plan while fetching the IDs.
     /// A gap, rollback or change of accounts requires a fresh replay.
-    pub fn plan_block<'a, D: WalletRead<AccountId = A>>(
+    pub fn plan_block<'a, D: IronwoodSpendLookup<AccountId = A>>(
         &'a mut self,
         db: &'a mut D,
         block: &'a CompactBlock,
@@ -111,6 +111,8 @@ impl<A: Copy + Eq> WalletScanner<A> {
         {
             return Err(Error::Invalid("The block does not follow the last one"));
         }
+        // A different database handle can roll back the wallet during download.
+        let expected_tip = db.get_max_height_hash().map_err(Error::Wallet)?;
         let keys = db.get_switched_ironwood_keys().map_err(Error::Wallet)?;
         if keys.len() != self.accounts.len()
             || self
@@ -123,13 +125,9 @@ impl<A: Copy + Eq> WalletScanner<A> {
             ));
         }
         let mut required = Vec::new();
-        // Include spent notes during replay. The database may be ahead of the scanner.
-        let owned: HashSet<_> = if matches!(mode, ScanMode::Tagged(_)) {
-            db.get_ironwood_nullifiers(NullifierQuery::All)
+        let owned = if matches!(mode, ScanMode::Tagged(_)) {
+            db.matching_ironwood_nullifiers(block.vtx.iter().flat_map(ironwood_spends))
                 .map_err(Error::Wallet)?
-                .into_iter()
-                .map(|(_, nf)| nf.to_bytes())
-                .collect()
         } else {
             HashSet::new()
         };
@@ -137,12 +135,7 @@ impl<A: Copy + Eq> WalletScanner<A> {
             let wanted = match mode {
                 ScanMode::Full => !tx.ironwood_actions.is_empty(),
                 ScanMode::Tagged(tags) => {
-                    let mut spends = tx
-                        .ironwood_actions
-                        .iter()
-                        .map(|a| &a.nullifier)
-                        .chain(&tx.ironwood_spend_nullifiers);
-                    spends.any(|nf| owned.contains(nf.as_slice()))
+                    ironwood_spends(tx).any(|nf| owned.contains(nf))
                         || watches(&self.accounts, tags, tx.txid())
                 }
             };
@@ -153,11 +146,20 @@ impl<A: Copy + Eq> WalletScanner<A> {
         Ok(BlockScanPlan {
             scanner: self,
             db,
+            expected_tip,
             block,
             mode,
             required,
         })
     }
+}
+
+fn ironwood_spends(tx: &CompactTx) -> impl Iterator<Item = &[u8]> {
+    tx.ironwood_actions
+        .iter()
+        .map(|action| &action.nullifier)
+        .chain(&tx.ironwood_spend_nullifiers)
+        .map(Vec::as_slice)
 }
 
 // The compact accessors assume well-formed wire data, including in replay.
@@ -170,10 +172,20 @@ fn validate_block(block: &CompactBlock) -> Result<(), &'static str> {
     if block.height >= u64::from(u32::MAX) || !hashes_valid {
         return Err("Invalid compact block height or header");
     }
-    if block.vtx.iter().any(|tx| {
-        tx.txid.len() != 32 || zcash_protocol::consensus::TxIndex::try_from(tx.index).is_err()
-    }) {
-        return Err("Invalid compact transaction ID or index");
+    // Compact blocks can omit transactions, but discovery and note positions
+    // both depend on the remaining transactions being in chain order.
+    let mut ids = HashSet::with_capacity(block.vtx.len());
+    let mut previous = None;
+    for tx in &block.vtx {
+        if tx.txid.len() != 32 || !ids.insert(tx.txid.as_slice()) {
+            return Err("Invalid or duplicate compact transaction ID");
+        }
+        if zcash_protocol::consensus::TxIndex::try_from(tx.index).is_err()
+            || previous.is_some_and(|index| tx.index <= index)
+        {
+            return Err("Invalid or out-of-order compact transaction index");
+        }
+        previous = Some(tx.index);
     }
     Ok(())
 }
@@ -195,6 +207,7 @@ fn watches<A>(accounts: &[(A, AccountTracker)], tags: &HashMap<TxId, Vec<Tag>>, 
 pub struct BlockScanPlan<'a, D: WalletRead> {
     scanner: &'a mut WalletScanner<D::AccountId>,
     db: &'a mut D,
+    expected_tip: Option<(BlockHeight, BlockHash)>,
     block: &'a CompactBlock,
     mode: ScanMode<'a>,
     required: Vec<TxId>,
@@ -234,6 +247,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
     }
 
     /// Commit all accounts and memos in one write. On failure, retry with a fresh plan.
+    /// If the stored chain changed, first replay it with a new scanner.
     pub fn scan_and_store<'t>(
         self,
         params: &(impl Parameters + Send + 'static),
@@ -245,6 +259,12 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         D::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
     {
         let block = self.block;
+        let expected_tip = self.expected_tip;
+        if self.scanner.last.is_some() && self.scanner.last != expected_tip {
+            return Err(Error::Invalid(
+                "Replay the wallet through its current tip before scanning",
+            ));
+        }
         if !follows(block, prior.block_height(), prior.block_hash()) {
             return Err(Error::Invalid(
                 "The block does not follow the supplied chain state",
@@ -302,7 +322,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
             let scanned = staged
                 .and_then(|(_, mut blocks)| blocks.pop())
                 .ok_or(Error::Invalid("The wallet rejected the delivered notes"))?;
-            db.put_block_with_transactions(prior, scanned, txs)
+            db.put_block_with_transactions(expected_tip, prior, scanned, txs)
                 .map_err(Error::Wallet)
         })
     }
@@ -342,11 +362,11 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                 continue;
             };
             matched += 1;
-            if tx.ironwood_joinsplits().is_none() {
-                continue;
-            }
             if !is_compact_form(compact, tx) {
                 return Err(Error::Invalid("The transaction does not match its block"));
+            }
+            if tx.ironwood_joinsplits().is_none() {
+                continue;
             }
             let accounts = staged.get_or_insert_with(|| self.scanner.accounts.clone());
             for (account, tracker) in accounts {
