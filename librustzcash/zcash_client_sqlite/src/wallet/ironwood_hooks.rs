@@ -199,6 +199,30 @@ pub(crate) fn put_received_note_spend(
                 |row| row.get::<_, bool>(0),
             )?)
     {
+        // A newer block scanned first may have looked unrelated because this
+        // spend returned no change. Reopen just that block in the same write.
+        if inserted != 0 {
+            use rusqlite::OptionalExtension;
+            let missing = conn
+                .query_row(
+                    "DELETE FROM hybrid_scanned_blocks
+                     WHERE height = (SELECT block FROM transactions WHERE id_tx = ?1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM hybrid_compact_transactions h
+                           WHERE h.txid = (SELECT txid FROM transactions WHERE id_tx = ?1)
+                             AND h.height = hybrid_scanned_blocks.height
+                             AND h.block_hash = hybrid_scanned_blocks.block_hash
+                       )
+                     RETURNING height",
+                    [spent_in.0],
+                    |row| row.get::<_, u32>(0),
+                )
+                .optional()?;
+            if let Some(height) = missing {
+                let height = BlockHeight::from_u32(height);
+                super::one_time_ivk::queue_rescan(conn, height..height + 1)?;
+            }
+        }
         // New links and unclassified history need reconstruction. Rewinds preserve
         // protected transactions' discovery obligations separately, so replaying
         // an existing link must not reopen ordinarily completed work.

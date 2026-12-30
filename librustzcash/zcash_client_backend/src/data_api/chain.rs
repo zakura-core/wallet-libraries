@@ -1056,6 +1056,19 @@ where
         issued: data_db.hybrid_address_counts().map_err(Error::Wallet)?,
         discovered: HashMap::new(),
     };
+    // A late spend link removes the note from the unspent set. Recover its
+    // transaction by ID on the repeat scan without loading all spent notes.
+    #[cfg(feature = "hybrid-kem")]
+    let mut known_spends = match hybrid.tip {
+        Some((tip, _)) if tip >= from_height && !hybrid.keys.is_empty() => {
+            let last = u32::from(from_height)
+                .saturating_add(u32::try_from(limit.saturating_sub(1)).unwrap_or(u32::MAX));
+            data_db
+                .known_ironwood_spends(from_height..=tip.min(last.into()))
+                .map_err(Error::Wallet)?
+        }
+        _ => HashMap::new(),
+    };
     #[cfg(feature = "hybrid-kem")]
     let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
@@ -1138,6 +1151,7 @@ where
 
             #[cfg(feature = "hybrid-kem")]
             if block.ironwood_opaque_payloads_included {
+                let mut known = known_spends.remove(&block.height()).unwrap_or_default();
                 let relevant: std::collections::HashSet<_> = scanned_block
                     .transactions
                     .iter()
@@ -1146,9 +1160,13 @@ where
                 scanned_block.compact_ironwood = block
                     .vtx
                     .iter()
-                    .filter(|tx| tx.ironwood_bundle_variant == 1 && relevant.contains(&tx.txid()))
+                    .filter(|tx| {
+                        let linked = known.remove(&tx.txid());
+                        tx.ironwood_bundle_variant == 1 && (linked || relevant.contains(&tx.txid()))
+                    })
                     .cloned()
                     .collect();
+                scanned_block.payloads_covered = known.is_empty();
             }
             for wtx in &scanned_block.transactions {
                 scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();
