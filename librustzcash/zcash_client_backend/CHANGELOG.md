@@ -36,6 +36,8 @@ and this library adheres to Rust's notion of
   payloads. Sync calls it, so hybrid payments in those blocks are found. The default does nothing.
   Apps with their own scan loop must call it and scan blocks that include payloads. Until the
   rescan ends, the fully scanned height is lower and PQ shielded sends return `NotScanned`.
+- `pq_shielded::hybrid_ironwood::saved_memos` reads the memos of a transaction that the wallet
+  already holds, so a store can fill them in without asking a server.
 
 - Hybrid trackers recover payments in chain order. Tagged scans must fetch spends of
   wallet notes even when no tag matches. Each channel and the change sequence retain up to

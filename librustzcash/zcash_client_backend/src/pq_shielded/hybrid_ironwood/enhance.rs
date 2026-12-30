@@ -1,6 +1,9 @@
 //! Service the wallet's public enhancement queue separately from scanning.
 use super::*;
-use crate::data_api::enhance_pir::{EnhancementStore, TransactionEnhancementWork};
+use crate::data_api::{
+    DecryptedTransaction, WalletRead,
+    enhance_pir::{EnhancementStore, TransactionEnhancementWork},
+};
 
 /// A failed lookup or consistency check leaves the work pending.
 #[derive(Debug)]
@@ -50,50 +53,12 @@ pub async fn enhance_public<D: EnhancementStore, T>(
         {
             return Err(Mismatch(id));
         }
-        let keys = db.get_unified_full_viewing_keys().map_err(Wallet)?;
-        let switched = db.get_switched_ironwood_keys().map_err(Wallet)?;
-        let counts = if context.compact.is_some()
+        let hybrid = context.compact.is_some()
             && height.is_some_and(|h| {
                 params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
-            }) {
-            Some(db.hybrid_address_counts().map_err(Wallet)?)
-        } else {
-            None
-        };
-        let mut recovered_sends = vec![];
-        // The decrypter visits all outputs of one account in order. Keep only
-        // that account's address keys, and derive them only on an ordinary miss.
-        let mut current: Option<(D::AccountId, AccountTracker)> = None;
-        let decrypted = crate::decrypt::decrypt_transaction_with_fallback(
-            params,
-            height,
-            db.chain_height().map_err(Wallet)?,
-            &tx,
-            &keys,
-            &switched,
-            |account, index, item| {
-                let counts = counts.as_ref()?;
-                let fvk = switched.get(&account)?;
-                if current.as_ref().is_none_or(|(id, _)| *id != account) {
-                    let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk.clone()));
-                    tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
-                    current = Some((account, tracker));
-                }
-                let (_, tracker) = current.as_mut()?;
-                let (received, sent) = tracker.read_output(index, item, false);
-                if let Some(sent) = sent {
-                    recovered_sends.push(DecryptedOutput::new(
-                        sent.index,
-                        sent.note,
-                        ShieldedPool::Ironwood,
-                        account,
-                        MemoBytes::from_bytes(&sent.memo).expect("a memo has 512 bytes"),
-                        TransferType::Outgoing,
-                    ));
-                }
-                received.map(|r| memo_output(account, r))
-            },
-        );
+            });
+        let (decrypted, recovered_sends) =
+            decrypt(params, network, db, height, &tx, hybrid).map_err(Wallet)?;
         if db
             .apply_public(&context, decrypted, &recovered_sends)
             .map_err(Wallet)?
@@ -102,4 +67,78 @@ pub async fn enhance_public<D: EnhancementStore, T>(
         }
     }
     Ok(applied)
+}
+
+/// Decrypts a whole transaction, trying the hybrid keys too if `hybrid`. Also returns the hybrid
+/// payments that the wallet sent.
+#[allow(clippy::type_complexity)]
+fn decrypt<'a, D: WalletRead>(
+    params: &impl Parameters,
+    network: Network,
+    db: &D,
+    height: Option<BlockHeight>,
+    tx: &'a Transaction,
+    hybrid: bool,
+) -> Result<
+    (
+        DecryptedTransaction<'a, Transaction, D::AccountId>,
+        Vec<DecryptedOutput<orchard::Note, D::AccountId>>,
+    ),
+    D::Error,
+> {
+    let keys = db.get_unified_full_viewing_keys()?;
+    let switched = db.get_switched_ironwood_keys()?;
+    let counts = hybrid.then(|| db.hybrid_address_counts()).transpose()?;
+    let mut recovered_sends = vec![];
+    // The decrypter visits all outputs of one account in order. Keep only
+    // that account's address keys, and derive them only on an ordinary miss.
+    let mut current: Option<(D::AccountId, AccountTracker)> = None;
+    let decrypted = crate::decrypt::decrypt_transaction_with_fallback(
+        params,
+        height,
+        db.chain_height()?,
+        tx,
+        &keys,
+        &switched,
+        |account, index, item| {
+            let counts = counts.as_ref()?;
+            let fvk = switched.get(&account)?;
+            if current.as_ref().is_none_or(|(id, _)| *id != account) {
+                let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk.clone()));
+                tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
+                current = Some((account, tracker));
+            }
+            let (_, tracker) = current.as_mut()?;
+            let (received, sent) = tracker.read_output(index, item, false);
+            if let Some(sent) = sent {
+                recovered_sends.push(DecryptedOutput::new(
+                    sent.index,
+                    sent.note,
+                    ShieldedPool::Ironwood,
+                    account,
+                    MemoBytes::from_bytes(&sent.memo).expect("a memo has 512 bytes"),
+                    TransferType::Outgoing,
+                ));
+            }
+            received.map(|r| memo_output(account, r))
+        },
+    );
+    Ok((decrypted, recovered_sends))
+}
+
+/// The memos of the Ironwood outputs that the wallet can decrypt in `tx`, a transaction mined at
+/// `height` that it has saved, with the account and index of each output. Nothing is sent to a
+/// server.
+pub fn saved_memos<D: WalletRead>(
+    params: &impl Parameters,
+    db: &D,
+    height: BlockHeight,
+    tx: &Transaction,
+) -> Result<Vec<(D::AccountId, usize, MemoBytes)>, D::Error> {
+    // The network only matters for tags, and this tries every key instead of looking tags up.
+    let (decrypted, _) = decrypt(params, Network::MAINNET, db, Some(height), tx, true)?;
+    let outputs = decrypted.ironwood_outputs().iter();
+    Ok(outputs
+        .map(|output| (*output.account(), output.index(), output.memo().clone()))
+        .collect())
 }

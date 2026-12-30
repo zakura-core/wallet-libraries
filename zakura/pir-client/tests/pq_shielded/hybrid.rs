@@ -967,12 +967,9 @@ async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction()
     db.queue_blocks_without_payloads().unwrap();
     st.scan_cached_blocks(height, 1);
     assert_eq!(receipt_count(&st, &tx), 2);
-    let db = st.wallet_mut().db_mut();
-    let applied = enhance_public(&params, NETWORK, db, async |_, _| {
-        Err::<zcash_primitives::transaction::Transaction, _>("asked for a saved transaction")
-    })
-    .await;
-    assert_eq!(applied.unwrap(), 1);
+    // The wallet doesn't ask anyone for a transaction that it holds.
+    let work = st.wallet().transaction_enhancement_work().unwrap();
+    assert!(work.is_empty());
     for index in 0..2 {
         let note = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
         assert!(st.wallet().get_memo(note).unwrap().is_some());
