@@ -3232,11 +3232,20 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
     fn put_block_with_transactions(
         &mut self,
         expected_tip: Option<(BlockHeight, BlockHash)>,
+        expected_keys: &HashMap<Self::AccountId, orchard::keys::FullViewingKey>,
         prior: &ChainState,
         block: ScannedBlock<AccountUuid>,
         transactions: Vec<DecryptedTransaction<'_, Transaction, AccountUuid>>,
     ) -> Result<(), SqliteClientError> {
         self.transactionally(|db| {
+            // Adding a key queues a rescan only through the tip at registration.
+            // That tip can be unchanged even though the plan missed an account.
+            if &db.get_switched_ironwood_keys()? != expected_keys {
+                return Err(SqliteClientError::BadAccountData(
+                    "Wallet accounts changed during the scan. Rebuild the scanner and retry."
+                        .into(),
+                ));
+            }
             let tip = db.get_max_height_hash()?;
             if tip != expected_tip
                 || u32::from(prior.block_height()).checked_add(1) != Some(u32::from(block.height()))

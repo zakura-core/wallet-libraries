@@ -17,7 +17,10 @@ pub enum ScanMode<'a> {
     /// Download every transaction with Ironwood outputs.
     Full,
     /// Fetch watched tags and wallet spends. Supply the tags for the whole block.
-    /// An incomplete or untrusted tag source requires a full scan for recovery.
+    /// After restart or rollback, replay the surviving history from before the
+    /// first payment to rebuild the tags for later payments and change. Restoring
+    /// the issued address count alone does not restore these tags. Use [`Self::Full`]
+    /// if starting late or if the tag source is incomplete or untrusted.
     Tagged(&'a HashMap<TxId, Vec<Tag>>),
 }
 
@@ -147,6 +150,7 @@ impl<A: Copy + Eq> WalletScanner<A> {
             scanner: self,
             db,
             expected_tip,
+            expected_keys: keys,
             block,
             mode,
             required,
@@ -208,6 +212,7 @@ pub struct BlockScanPlan<'a, D: WalletRead> {
     scanner: &'a mut WalletScanner<D::AccountId>,
     db: &'a mut D,
     expected_tip: Option<(BlockHeight, BlockHash)>,
+    expected_keys: HashMap<D::AccountId, orchard::keys::FullViewingKey>,
     block: &'a CompactBlock,
     mode: ScanMode<'a>,
     required: Vec<TxId>,
@@ -243,11 +248,11 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                 "Cannot replay a block missing from the wallet",
             ));
         }
-        self.apply(transactions, |_, _, _| Ok(()))
+        self.apply(transactions, |_, _, _, _| Ok(()))
     }
 
     /// Commit all accounts and memos in one write. On failure, retry with a fresh plan.
-    /// If the stored chain changed, first replay it with a new scanner.
+    /// If the stored chain or account keys changed, first replay with a new scanner.
     pub fn scan_and_store<'t>(
         self,
         params: &(impl Parameters + Send + 'static),
@@ -270,7 +275,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                 "The block does not follow the supplied chain state",
             ));
         }
-        self.apply(transactions, |db, full, discoveries| {
+        self.apply(transactions, |db, switched, full, discoveries| {
             let mut delivered = vec![];
             let mut memos = HashMap::new();
             for AccountDiscovery {
@@ -295,7 +300,6 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
             let mut txs = Vec::with_capacity(memos.len());
             if !memos.is_empty() {
                 let keys = db.get_unified_full_viewing_keys().map_err(Error::Wallet)?;
-                let switched = db.get_switched_ironwood_keys().map_err(Error::Wallet)?;
                 for compact in &block.vtx {
                     let id = compact.txid();
                     if let Some(outputs) = memos.remove(&id) {
@@ -305,7 +309,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
                             None,
                             full[&id],
                             &keys,
-                            &switched,
+                            switched,
                         );
                         decrypted.extend_ironwood_outputs(outputs);
                         txs.push(decrypted);
@@ -322,7 +326,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
             let scanned = staged
                 .and_then(|(_, mut blocks)| blocks.pop())
                 .ok_or(Error::Invalid("The wallet rejected the delivered notes"))?;
-            db.put_block_with_transactions(expected_tip, prior, scanned, txs)
+            db.put_block_with_transactions(expected_tip, switched, prior, scanned, txs)
                 .map_err(Error::Wallet)
         })
     }
@@ -332,6 +336,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         transactions: impl IntoIterator<Item = &'t Transaction>,
         commit: impl FnOnce(
             &mut D,
+            &HashMap<D::AccountId, orchard::keys::FullViewingKey>,
             &HashMap<TxId, &'t Transaction>,
             &[AccountDiscovery<D::AccountId>],
         ) -> Result<(), Error<D::Error>>,
@@ -386,7 +391,7 @@ impl<D: WalletRead> BlockScanPlan<'_, D> {
         if full.len() != matched {
             return Err(Error::Invalid("A transaction is not in the block"));
         }
-        commit(self.db, &full, &results)?;
+        commit(self.db, &self.expected_keys, &full, &results)?;
         if let Some(accounts) = staged {
             self.scanner.accounts = accounts;
         }

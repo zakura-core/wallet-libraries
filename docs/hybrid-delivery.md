@@ -454,6 +454,12 @@ must drop what they learned from the blocks that are gone. The simple way is to 
 again from the wallet's start. A sender must not build a payment before it has read the chain up to
 its last block.
 
+On restart, restore the issued address count before creating the scanner. The count tells the
+wallet which addresses to try. To rebuild the tags for those addresses, replay the stored
+blocks in order from before the first payment. Replay does not write missing receipts. If a
+tagged scan already skipped a payment, roll back to before that payment and scan forward in
+full mode to save it.
+
 A scan that starts at a height sees only what comes after it. A sender that restores from a later
 height than its first payment opens a new channel. A recipient that does so misses the later
 payments of channels that it did not see open, and change with a counter above 19 whose spend it
