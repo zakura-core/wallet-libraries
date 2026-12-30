@@ -47,6 +47,12 @@ pub struct CompactBlock {
     /// information about the state of the chain as of this block
     #[prost(message, optional, tag = "8")]
     pub chain_metadata: ::core::option::Option<ChainMetadata>,
+    /// MUST be true on every block returned by `GetBlockRange` with
+    /// `PoolType.IRONWOOD_OPAQUE_PAYLOADS`, including heights with no matching
+    /// outputs. Servers MUST fail the request if coverage is incomplete.
+    /// False for all other requests, including nullifier streams.
+    #[prost(bool, tag = "9")]
+    pub ironwood_opaque_payloads_included: bool,
 }
 /// A compact representation of a Zcash transaction.
 ///
@@ -54,6 +60,9 @@ pub struct CompactBlock {
 /// is relevant to it (either pays to it or spends from it) via shielded elements. Additionally,
 /// it can optionally include the minimum necessary data to detect payments to transparent addresses
 /// related to your wallet.
+/// It can also include post-quantum (PQ) transparent inputs and outputs.
+/// For v7 post-quantum shielded operations, it can also carry unpaired Orchard
+/// and Ironwood spend nullifiers without paired note commitments.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactTx {
     /// The index of the transaction within the block.
@@ -66,10 +75,19 @@ pub struct CompactTx {
     /// exclusively a textual representation of a txid.
     #[prost(bytes = "vec", tag = "2")]
     pub txid: ::prost::alloc::vec::Vec<u8>,
-    /// The transaction fee: present if server can provide. In the case of a
-    /// stateless server and a transaction with transparent inputs, this will be
-    /// unset because the calculation requires reference to prior transactions.
-    /// If there are no transparent inputs, the fee will be calculable as:
+    /// The transaction fee, if the server can provide it.
+    ///
+    /// For a non-coinbase v7 transaction, the fee is the negated ZIP 248 fee
+    /// bundle delta (bundle type 5). If the fee-bundle entry is absent, the
+    /// fee is zero. If the fee exceeds uint32's maximum, leave this field at
+    /// zero (unreported); do not truncate or wrap it. A coinbase transaction
+    /// pays no fee, so its fee is zero even if its fee-bundle delta records
+    /// fees collected by the block. Zero also represents an unreported fee;
+    /// clients requiring an exact fee can decode the full transaction.
+    ///
+    /// For earlier versions, a stateless server leaves this unset when the
+    /// transaction has transparent inputs. If there are no transparent inputs,
+    /// the fee is:
     ///     valueBalanceSapling + valueBalanceOrchard + valueBalanceIronwood
     ///     + sum(vPubNew) - sum(vPubOld) - sum(tOut)
     #[prost(uint32, tag = "3")]
@@ -80,19 +98,12 @@ pub struct CompactTx {
     pub outputs: ::prost::alloc::vec::Vec<CompactSaplingOutput>,
     #[prost(message, repeated, tag = "6")]
     pub actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
+    /// For v7 Ironwood variant 1 (Hinoki), one entry per encrypted output
+    /// in JoinSplit order, then output order within each JoinSplit. The
+    /// nullifier is the input nullifier at the same index in that JoinSplit.
+    /// Pairing starts over at each JoinSplit, even for unequal counts.
     #[prost(message, repeated, tag = "9")]
     pub ironwood_actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
-    /// Ztreamer extension. Each entry is a 32-byte Orchard key-switch nullifier
-    /// in transaction order. Mark matching notes spent without appending a leaf.
-    /// Ordinary Orchard spends appear only in actions.
-    #[prost(bytes = "vec", repeated, tag = "12")]
-    pub orchard_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// Ironwood key-switch nullifiers without corresponding outputs, in record
-    /// order. Each is 32 bytes. Nullifiers paired with outputs stay in ironwoodActions.
-    #[prost(bytes = "vec", repeated, tag = "13")]
-    pub ironwood_spend_nullifiers: ::prost::alloc::vec::Vec<
-        ::prost::alloc::vec::Vec<u8>,
-    >,
     /// `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
     ///
     /// Note: the single null-outpoint input for coinbase transactions is omitted. Light
@@ -101,9 +112,78 @@ pub struct CompactTx {
     /// first transaction in any block.
     #[prost(message, repeated, tag = "7")]
     pub vin: ::prost::alloc::vec::Vec<CompactTxIn>,
-    /// A sequence of transparent outputs being created by the transaction.
+    /// Legacy transparent outputs (outpoint indices 0 to n - 1).
+    /// PQ outputs appear in `pqVout`.
     #[prost(message, repeated, tag = "8")]
     pub vout: ::prost::alloc::vec::Vec<TxOut>,
+    /// PQ transparent inputs of a v7 transaction, in list order.
+    /// Included when the request selects `PoolType.PQ_TRANSPARENT` and
+    /// `LightdInfo.pqCompactSupport` is true, or in `GetBlock` when that flag
+    /// is true. Clients MUST check the flag before treating an empty list as
+    /// evidence that the transaction has no PQ inputs.
+    #[prost(message, repeated, tag = "10")]
+    pub pq_vin: ::prost::alloc::vec::Vec<CompactTxIn>,
+    /// PQ transparent outputs of a v7 transaction, in list order.
+    /// Included when the request selects `PoolType.PQ_TRANSPARENT` and
+    /// `LightdInfo.pqCompactSupport` is true, or in `GetBlock` when that flag
+    /// is true. Clients MUST check the flag before treating an empty list as
+    /// evidence that the transaction has no PQ outputs.
+    #[prost(message, repeated, tag = "11")]
+    pub pq_vout: ::prost::alloc::vec::Vec<CompactPqTxOut>,
+    /// Unpaired Orchard spend nullifiers from v7 post-quantum shielded key
+    /// switches, in transaction order. Each entry is a 32-byte canonical
+    /// Orchard nullifier encoding.
+    ///
+    /// Unlike `actions`, these spends do not create Orchard note commitments.
+    /// Clients MUST mark matching notes spent without appending leaves to the
+    /// Orchard note commitment tree. Ordinary Orchard spends appear only in
+    /// `actions`.
+    ///
+    /// Included when `PoolType.ORCHARD` is selected (including default shielded
+    /// requests) and in `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`,
+    /// `GetBlockRangeNullifiers`, and `GetMempoolTx`, when
+    /// `LightdInfo.pqShieldedSupport` is true. Clients MUST check that flag
+    /// before treating an empty list as evidence that a transaction has no
+    /// unpaired Orchard spends. Pre-NU9 clients that ignore unknown fields
+    /// will silently miss these spends.
+    #[prost(bytes = "vec", repeated, tag = "12")]
+    pub orchard_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Unpaired Ironwood spend nullifiers from v7 post-quantum shielded key
+    /// switches and payments, in record order. Each entry is a 32-byte
+    /// canonical Ironwood nullifier encoding.
+    ///
+    /// Within each JoinSplit record, nullifiers paired with encrypted outputs
+    /// stay in `ironwoodActions`; remaining inputs without paired outputs
+    /// appear here. Clients MUST mark matching notes spent without appending
+    /// leaves to the Ironwood note commitment tree.
+    ///
+    /// Included when `PoolType.IRONWOOD` is selected (including default
+    /// shielded requests) and in `GetBlock`, `GetBlockNullifiers`,
+    /// `GetBlockRange`, `GetBlockRangeNullifiers`, and `GetMempoolTx`, when
+    /// `LightdInfo.pqShieldedSupport` is true. Clients MUST check that flag
+    /// before treating an empty list as evidence that a transaction has no
+    /// unpaired Ironwood spends. Pre-NU9 clients that ignore unknown fields
+    /// will silently miss these spends.
+    #[prost(bytes = "vec", repeated, tag = "13")]
+    pub ironwood_spend_nullifiers: ::prost::alloc::vec::Vec<
+        ::prost::alloc::vec::Vec<u8>,
+    >,
+    /// When `PoolType.IRONWOOD_OPAQUE_PAYLOADS` is selected, servers MUST
+    /// copy one complete payload per v7 Ironwood variant-1 encrypted output
+    /// in the order defined for `ironwoodActions`, even when that field is
+    /// filtered out. Unpaired spends have no payload. Each entry MUST be
+    /// exactly 1,690 bytes. Hybrid payments use a 1,658-byte compact Kemeleon
+    /// ciphertext followed by a 32-byte discovery tag.
+    /// Empty for all other bundles and when payloads are not selected.
+    #[prost(bytes = "vec", repeated, tag = "14")]
+    pub ironwood_opaque_payloads: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// When `LightdInfo.ironwoodJoinSplitPayloadSupport` is true, report 1
+    /// for Hinoki JoinSplit bundles on `GetBlock` and on `GetBlockRange` or
+    /// `GetMempoolTx` requests selecting `IRONWOOD` (including the default
+    /// shielded selection) or `IRONWOOD_OPAQUE_PAYLOADS` or both. Zero for
+    /// variant 0, absent Ironwood bundles, other selections and nullifier streams.
+    #[prost(uint32, tag = "15")]
+    pub ironwood_bundle_variant: u32,
 }
 /// A compact representation of a transparent transaction input.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -113,8 +193,8 @@ pub struct CompactTxIn {
     /// hex-encoded.
     #[prost(bytes = "vec", tag = "1")]
     pub prevout_txid: ::prost::alloc::vec::Vec<u8>,
-    /// The index of the output being spent in the `vout` array of the
-    /// transaction referred to by `prevoutTxid`.
+    /// Output index in `prevoutTxid`: `vout` index for `vin`, or
+    /// `CompactPqTxOut.index` for `pqVin`.
     #[prost(uint32, tag = "2")]
     pub prevout_index: u32,
 }
@@ -130,6 +210,27 @@ pub struct TxOut {
     /// The script pubkey that must be satisfied in order to spend this output.
     #[prost(bytes = "vec", tag = "2")]
     pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
+}
+/// A v7 post-quantum (PQ) transparent output (ZIP 273).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactPqTxOut {
+    /// Output value in zatoshis.
+    #[prost(uint64, tag = "1")]
+    pub value: u64,
+    /// Output format byte (0 for ZIP 273 format 0).
+    #[prost(uint32, tag = "2")]
+    pub format: u32,
+    /// Signature scheme byte within `format` (1 for Bonsai).
+    #[prost(uint32, tag = "3")]
+    pub scheme: u32,
+    /// Script body commitment bytes (32 bytes for format 0).
+    #[prost(bytes = "vec", tag = "4")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+    /// Shared outpoint index n + j: n is the count of legacy outputs in the
+    /// full creating transaction, even when `CompactTx.vout` is filtered out;
+    /// j is this output's zero-based position in `CompactTx.pqVout`.
+    #[prost(uint32, tag = "5")]
+    pub index: u32,
 }
 /// A compact representation of a [Sapling Spend](<https://zips.z.cash/protocol/protocol.pdf#spendencodingandconsensus>).
 ///
