@@ -1103,8 +1103,8 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
 
     /// Records `key` as the switched Ironwood viewing key of `account`, see
     /// [`WalletRead::get_switched_ironwood_keys`]. The blocks from NU9 on that the wallet has
-    /// scanned already are queued to be scanned again. Recording the same key again does
-    /// nothing.
+    /// scanned already are queued again and need a scan with complete payloads before
+    /// hybrid history is considered complete. Recording the same key again does nothing.
     ///
     /// # Errors
     ///
@@ -3774,8 +3774,8 @@ where
 impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P, CL, R> {
     /// Records `key` as the switched Ironwood viewing key of `account`, see
     /// [`WalletRead::get_switched_ironwood_keys`]. The blocks from NU9 on that the wallet has
-    /// scanned already are queued to be scanned again. Recording the same key again does
-    /// nothing.
+    /// scanned already are queued again and need a scan with complete payloads before
+    /// hybrid history is considered complete. Recording the same key again does nothing.
     ///
     /// # Errors
     ///

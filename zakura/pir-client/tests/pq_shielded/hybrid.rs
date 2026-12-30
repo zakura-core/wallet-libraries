@@ -909,3 +909,53 @@ fn regular_payment_can_use_a_hybrid_note_before_enhancement() {
     assert_eq!(db.transaction_enhancement_work().unwrap(), pending);
     assert!(db.get_transaction(tx.txid()).unwrap().is_none());
 }
+
+#[test]
+fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
+    let mut st = wallet();
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let account = st.test_account().unwrap().id();
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 0);
+
+    store_switched_key(&mut st);
+    let mut ordinary = blocks(&st, height, 1);
+    ordinary.0[0].ironwood_opaque_payloads_included = false;
+    ordinary.0[0].vtx[0].ironwood_opaque_payloads.clear();
+    chain::scan_cached_blocks(
+        &params,
+        &ordinary,
+        st.wallet_mut().db_mut(),
+        height,
+        &prior,
+        1,
+    )
+    .unwrap();
+    assert_eq!(receipt_count(&st, &tx), 1);
+    let db = st.wallet_mut().db_mut();
+    assert_eq!(
+        db.block_fully_scanned().unwrap().unwrap().block_height(),
+        height
+    );
+    assert!(
+        !WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
+    // Registering the same key again must leave the completed scan intact.
+    store_switched_key(&mut st);
+    assert!(
+        WalletHistory::restore(st.wallet_mut().db_mut(), NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+}

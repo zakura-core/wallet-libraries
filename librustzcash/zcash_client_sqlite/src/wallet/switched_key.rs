@@ -18,7 +18,7 @@ use zcash_protocol::{
     consensus::{NetworkUpgrade, Parameters},
 };
 
-use super::one_time_ivk::{corrupt, queue_rescan};
+use super::one_time_ivk::corrupt;
 use crate::{AccountRef, AccountUuid, error::SqliteClientError};
 
 /// Decodes a stored switched key.
@@ -111,7 +111,7 @@ pub(crate) fn set_key<P: Parameters>(
     let scanned = super::get_max_height_hash(conn)?.map(|(height, _)| height);
     if let (Some(nu9), Some(scanned)) = (params.activation_height(NetworkUpgrade::Nu9), scanned) {
         let start = nu9.max(super::account_birthday(conn, account_uuid)?);
-        queue_rescan(conn, start..scanned + 1)?;
+        super::scanning::queue_hybrid_rescan(conn, start..scanned + 1)?;
     }
     Ok(())
 }
