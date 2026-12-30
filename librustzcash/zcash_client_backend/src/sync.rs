@@ -139,6 +139,13 @@ where
     // 2) Pass the commitment tree data to the database.
     update_subtree_roots(client, db_data).await?;
 
+    // An earlier sync may have scanned blocks without the payloads that this one downloads.
+    if options.fetch_payloads() {
+        db_data
+            .queue_blocks_without_payloads()
+            .map_err(Error::Wallet)?;
+    }
+
     while running(client, params, db_cache, db_data, batch_size, options).await? {}
 
     Ok(())

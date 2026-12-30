@@ -3523,6 +3523,11 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         })
     }
 
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.queue_blocks_without_payloads())
+    }
+
     fn update_chain_tip(
         &mut self,
         tip_height: BlockHeight,
@@ -4213,6 +4218,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             }
         }
         Ok(addresses)
+    }
+
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params)
     }
 
     fn update_chain_tip(

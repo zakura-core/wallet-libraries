@@ -938,8 +938,18 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
             .sender_ready(account)
     );
 
+    // The scan looks finished until the wallet asks which blocks lack their payloads.
+    fn queued<D: WalletWrite>(db: &mut D) -> Vec<std::ops::Range<BlockHeight>> {
+        db.queue_blocks_without_payloads().unwrap();
+        let ranges = db.suggest_scan_ranges().unwrap();
+        ranges.iter().map(|r| r.block_range().clone()).collect()
+    }
+    assert!(db.suggest_scan_ranges().unwrap().is_empty());
+    assert_eq!(queued(db), [height..height + 1]);
+
     st.scan_cached_blocks(height, 1);
     assert_eq!(receipt_count(&st, &tx), 2);
+    assert!(queued(st.wallet_mut().db_mut()).is_empty());
     // Registering the same key again must leave the completed scan intact.
     store_switched_key(&mut st);
     assert!(
