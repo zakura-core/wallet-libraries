@@ -325,7 +325,9 @@ class Vectors(unittest.TestCase):
                     seed = blake2b(64, b"ZakuraIwDivKemSd", root, at)
                     self.assertEqual(seed, address["kem_seed"])
                     ek, _ = kem_keys(seed)
-                    raw = address["ironwood"] + ek
+                    self.assertEqual(address["scheme"], 0)
+                    raw = address["ironwood"] + bytes([address["scheme"]]) + ek
+                    self.assertEqual(len(raw), 1612)
                     self.assertEqual(sha256(raw), address["raw_sha256"])
                     text = unified_address(raw)
                     self.assertEqual(sha256(text), address["text_sha256"])

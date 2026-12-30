@@ -46,7 +46,7 @@ fn the_parser_refuses_each_kind_of_bad_address() {
     let with = |at: usize, bytes: &[u8]| {
         let mut raw = raw;
         raw[at..at + bytes.len()].copy_from_slice(bytes);
-        ua::encode(NetworkType::Test, &raw)
+        ua::encode(NetworkType::Test, &raw).unwrap()
     };
     // Neither the identity nor a number above the field's order is a transmission key.
     for pk_d in [[0; 32], [0xff; 32]] {
@@ -56,9 +56,14 @@ fn the_parser_refuses_each_kind_of_bad_address() {
         );
     }
     // The first and the last coefficient may be 3,328 (0xd00) but not 3,329 (0xd01).
-    let first = |c: u16| with(43, &[c as u8, (raw[44] & 0xf0) | (c >> 8) as u8]);
+    let first = |c: u16| {
+        with(
+            ua::DATA_OFFSET,
+            &[c as u8, (raw[ua::DATA_OFFSET + 1] & 0xf0) | (c >> 8) as u8],
+        )
+    };
     let last = |c: u16| {
-        let at = 43 + 1_536 - 2;
+        let at = ua::DATA_OFFSET + 1_536 - 2;
         with(at, &[(raw[at] & 0x0f) | (c << 4) as u8, (c >> 4) as u8])
     };
     assert!(parse(&first(3_328)).is_ok() && parse(&last(3_328)).is_ok());
@@ -66,7 +71,7 @@ fn the_parser_refuses_each_kind_of_bad_address() {
         refused(&bad, "The address has no valid ML-KEM key");
     }
     // The last 32 bytes are a seed, which can be anything.
-    assert!(parse(&with(43 + 1_536, &[0xff; 32])).is_ok());
+    assert!(parse(&with(ua::DATA_OFFSET + 1_536, &[0xff; 32])).is_ok());
 }
 
 /// Tries `made` with one address of the account.
@@ -126,8 +131,8 @@ fn an_address_with_the_keys_of_two_is_not_paid() {
     let (alice, bob) = (account(1), account(2));
     let [first, second] = [0, 1].map(|index| bob.address(Scope::External, index));
     let mut raw = first.address.to_raw();
-    raw[43..].copy_from_slice(second.address.ek());
-    let mixed = parse(&ua::encode(NetworkType::Test, &raw)).unwrap();
+    raw[ua::DATA_OFFSET..].copy_from_slice(second.address.ek());
+    let mixed = parse(&ua::encode(NetworkType::Test, &raw).unwrap()).unwrap();
     let note = note(mixed.ironwood(), 1_000);
     let made = Made::hybrid(&alice, &mixed, &note, &[5; 32]);
     assert!(!open(&bob, &first, &made));

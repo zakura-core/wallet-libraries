@@ -56,6 +56,7 @@ fn accounts_and_addresses() {
             let address = keys.address(scope, index).address;
             let ironwood: [u8; 43] = bytes(vector, "ironwood");
             assert_eq!(address.ironwood().to_raw_address_bytes(), ironwood);
+            assert_eq!(vector["scheme"], address.to_raw()[43]);
             assert_eq!(sha256(&[&address.to_raw()]), bytes(vector, "raw_sha256"));
             assert_eq!(address.ek_digest(&genesis), bytes(vector, "ek_digest"));
             assert_eq!(address.first_tag(&genesis), bytes(vector, "first_tag"));

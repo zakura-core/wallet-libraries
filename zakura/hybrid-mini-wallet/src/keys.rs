@@ -102,15 +102,12 @@ impl HybridAddress {
 
     /// The receiver data inside the Unified Address.
     pub fn to_raw(&self) -> [u8; ua::RECEIVER_LEN] {
-        let mut raw = [0; ua::RECEIVER_LEN];
-        raw[..43].copy_from_slice(&self.ironwood.to_raw_address_bytes());
-        raw[43..].copy_from_slice(&self.ek);
-        raw
+        ua::inline(&self.ironwood.to_raw_address_bytes(), &self.ek)
     }
 
     /// The experimental shielded-only Unified Address.
     pub fn to_text(&self, network: NetworkType) -> String {
-        ua::encode(network, &self.to_raw())
+        ua::encode(network, &self.to_raw()).expect("inline scheme is supported")
     }
 
     /// Check the network and receiver before validating the keys.
@@ -120,7 +117,9 @@ impl HybridAddress {
         let ironwood = raw[..43].try_into().expect("43 bytes");
         let ironwood = Option::from(Address::from_raw_address_bytes(ironwood))
             .ok_or(Error::Invalid("The address has no valid Ironwood address"))?;
-        let ek = raw[43..].try_into().expect("the rest is the key");
+        let ek = raw[ua::DATA_OFFSET..]
+            .try_into()
+            .expect("the rest is the key");
         if !is_valid_ek(&ek) {
             return Err(Error::Invalid("The address has no valid ML-KEM key"));
         }

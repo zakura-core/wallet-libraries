@@ -561,7 +561,7 @@ fn an_address_mixed_from_two_receives_nothing() {
     let [alice, bob] = [1, 2].map(account);
     let mixed = {
         let mut raw = bob.address(0).to_bytes();
-        raw[43..].copy_from_slice(bob.address(1).receiver.encapsulation_key());
+        raw[ua::DATA_OFFSET..].copy_from_slice(bob.address(1).receiver.encapsulation_key());
         HybridAddress::from_bytes(bob.network(), &raw).unwrap()
     };
     let record = [0, 1].map(|index| {
@@ -582,7 +582,7 @@ fn a_forged_address_does_not_take_over_a_channel() {
     let [alice, bob, mallory] = [1, 2, 3].map(account);
     let forged = {
         let mut raw = bob.address(0).to_bytes();
-        raw[43..].copy_from_slice(mallory.address(0).receiver.encapsulation_key());
+        raw[ua::DATA_OFFSET..].copy_from_slice(mallory.address(0).receiver.encapsulation_key());
         HybridAddress::from_bytes(bob.network(), &raw).unwrap()
     };
     let mut sender = Tracker::new(alice);
@@ -617,6 +617,9 @@ fn an_address_survives_only_its_own_encoding() {
     let raw = address.to_bytes();
     let with = |raw: [u8; ADDRESS_LEN]| HybridAddress::from_bytes(NETWORK, &raw);
     assert!(with(raw).is_some());
+    let mut unsupported = raw;
+    unsupported[ua::SCHEME_OFFSET] = 1;
+    assert!(with(unsupported).is_none());
     let mut wrong = raw;
     wrong[11..43].fill(0xff);
     assert!(with(wrong).is_none());
@@ -626,8 +629,8 @@ fn an_address_survives_only_its_own_encoding() {
     );
     // The first coefficient of the ML-KEM key becomes 3329.
     let mut large = raw;
-    large[43] = 0x01;
-    large[44] = large[44] & 0xf0 | 0x0d;
+    large[ua::DATA_OFFSET] = 0x01;
+    large[ua::DATA_OFFSET + 1] = large[ua::DATA_OFFSET + 1] & 0xf0 | 0x0d;
     assert!(with(large).is_none());
 
     let changed = |at: usize, by: char| {

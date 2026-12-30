@@ -36,6 +36,7 @@ fn vectors() -> Value {
                 "index": at.1,
                 "ironwood": text(address.ironwood().to_raw_address_bytes()),
                 "kem_seed": text(key.key.test_seed(at)),
+                "scheme": address.to_bytes()[ua::SCHEME_OFFSET],
                 "raw_sha256": text(sha256(&[&address.to_bytes()])),
                 "text_sha256": text(sha256(&[address.encode().as_bytes()])),
                 "ek_digest": text(key_digest(&NETWORK, address.receiver.encapsulation_key())),

@@ -8,9 +8,10 @@
           "index": 0,
           "ironwood": "9d4f01d5c96e64672f4a8f6362a03f2f228955216303ab9ecfcf1a48a0cc0bca69d16b2639964a73ce488a",
           "kem_seed": "c37f5216c1a385208939f69d2cfad773df0149c530ed8f8b38eab2dbfecc0e7e71fa5374396df87a7a81b0601b7632f57753532fcc34d216c79d12fb26413605",
-          "raw_sha256": "69e3fb2dc6111a96da7a52e5ac727c62e5c113f9a90b854f2e47b9bcc4a4b9c4",
+          "raw_sha256": "6ec7c396a238ca2c11de33cd49bab38d5d67fabcc78353058c1b0a6b725a90b5",
+          "scheme": 0,
           "scope": 0,
-          "text_sha256": "97d9665a00e67f6a53a91788b143ce65621c973203f782029d038bca488fbe8e"
+          "text_sha256": "93f995addf14f2c4fe046dcb01e0491cfd04f3ddfb40a2aea96007efb7587cb6"
         },
         {
           "ek_digest": "a1117f90e381525c58f242afbd97f8e88e12a71c864802605def08d52a57848c",
@@ -18,9 +19,10 @@
           "index": 300,
           "ironwood": "246673c0fd50ea3c8487b73d68b313b1777dc6b0ee9d2338e794e67ea735e1c5d5768c0d01f23cf69e6520",
           "kem_seed": "bb4103efddaf24b6c9f49a7245e80cf2de7c9f142780e8774f0a9cecfb528aaaf52799ccbb45acb25667ae6813ac0526f78bf3a1da36e38482a9778bb3d4e19f",
-          "raw_sha256": "7f20ddecab8de069a2ec8dc9c1991be666a495bf1c97ac6390bfc7382969f7b3",
+          "raw_sha256": "3bae75337f0d2dc73c61f3f8a3ea56a42c7e1f0fc2a2d8e202c7eb1b4f5717fa",
+          "scheme": 0,
           "scope": 0,
-          "text_sha256": "b7635a29e96715d98a6151c26239a203e8f9286b4bbe7c931038313fa1f11590"
+          "text_sha256": "6b329a6b5ebd222037a32f506020a9ccce32436cd0d4013e2cdcdfbe0967e2c9"
         },
         {
           "ek_digest": "2d09625cf846f0508e6f14d19744b4ac59fd8dc7fbcdbadaf5330f13e679b758",
@@ -28,9 +30,10 @@
           "index": 0,
           "ironwood": "506d391ba16808b58b9c2978c140da37117b3101dc0b2963ff3e98542dbccd586f7438feb5bfd812bd1f07",
           "kem_seed": "7fde38769bf2a223f6fef65f0ebea81c684a5f57e9b61b7086132d78db9c58c89bf3613930c89a0143aa548e2989e3efc855458c0467218b20c8ff52dfe6aff4",
-          "raw_sha256": "283a95f40bd2d1f5de4a6b7293fd40b2c87c351217afde927da6decc6e3018d9",
+          "raw_sha256": "53db6691fa24d094ff37d0edccba3a5e94e29d93d0ad578646856dcea797efa8",
+          "scheme": 0,
           "scope": 1,
-          "text_sha256": "8f7f58fddfc99bdac66cbfe92f285efa5ef9b776e25e4dbf764172c015632ba1"
+          "text_sha256": "79240a5fe9c89024ae576cc3ecc7ee1f9fb2dec77fb6f705886815dd39162054"
         }
       ],
       "change_key": "f0ef7871b8ea4c7eb6fedde62ac6f6522f703d2bf5b479a40a9e835e33734092",
@@ -46,9 +49,10 @@
           "index": 0,
           "ironwood": "d835a2e472c13b18371fe7aa227e366314a7d52e544c248036b028831a79d536c174a15a489db46c428507",
           "kem_seed": "044ee0c73bdd2ceae3732427320a51a6ca9c09e044f4a0f852891340cff7e4515681e1f3ea74703b83d55e8db08c1d4a8bb61038270ed944d10214e88c387fbd",
-          "raw_sha256": "23cb1973b2b68483e0114d35055fa9d0d6fb6237cfe4f3b3d6cd0c09e002676c",
+          "raw_sha256": "17c75b09c6f6457a136821f5c1faf4b69b2423bf2f91f50979ea4eab25b47f8a",
+          "scheme": 0,
           "scope": 0,
-          "text_sha256": "06d8ca3c4585e903e92b1a22332ba059248971068c3e1f4e0dc8140cda675ffc"
+          "text_sha256": "cc5024e204565e56245a0a619557d6c65ad12e7491898f516f3b3f64df2ac16b"
         },
         {
           "ek_digest": "96e4d757d143d089b89d6e7844c6e4f654ea6658ea3166499a1f533b24c4d4ff",
@@ -56,9 +60,10 @@
           "index": 300,
           "ironwood": "6557fdafccf04dd93bf7b579fcf3059c17fa8c706f484ff376e69696e896ec5b99bae4a2aef5e02387db01",
           "kem_seed": "c471cffd1aef46c86f5ccf32a05d9435dd7bcdf39a5b065fe2b1e980b1424d435f97e1b44e75660ba066a9fe220dd23ae61c249dde9080430734590f7b0ba18d",
-          "raw_sha256": "594560d9ebb130913fde1a35d46d25047ab0a70f336bc1093fe9969863fe03af",
+          "raw_sha256": "338a627a73161562ecaea3a7dfc81ae9322466a37b9def903428992a3a6e3b26",
+          "scheme": 0,
           "scope": 0,
-          "text_sha256": "bad7aadbb9b7285a4a09c31f39f48c96453d01a6e91b3ec70264184c1613ea4b"
+          "text_sha256": "334093755cd31978df92a4cea4184949c6ec16fcf0767bceea0da84d0917f60f"
         },
         {
           "ek_digest": "45c6df053b9be73f777d203938acaf78ad10f26429d9dca51a61e27d66f126c5",
@@ -66,9 +71,10 @@
           "index": 0,
           "ironwood": "2691ec925e01a91d7374a6f27b6fbead92eafe9b535ada7e3cbad7c2ede07a28e5e9afa280d24c99429384",
           "kem_seed": "a6a75bbeee995c6a838bf72d38d6906eda652f5e283fbbaa61bdef48f4635e757be274773508b8922afe87a497734a1a309d24278a90e55907bead19d669dd6d",
-          "raw_sha256": "420fc0926794e7db5a0c8b36a59889ded3ad5185d792c0cefa405ef29059d4cd",
+          "raw_sha256": "000958c9cc03b52f255f5e2b44b93eef5ca47e1f52dcb5a2de4231d399585da9",
+          "scheme": 0,
           "scope": 1,
-          "text_sha256": "03ca0fb7fd704c4c5c82aa0b9fe806ef8d1b7740cd6a2ed9c427a97893d41dd2"
+          "text_sha256": "a47145abe6b91136bfd2407a15e1a6b09fe8abfebfc0fe44356f42f86fc221bc"
         }
       ],
       "change_key": "836062771db3599d5b24a66a1b0024d07afe22442be77656b8f2039975eb94f5",
