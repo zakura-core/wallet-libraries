@@ -4015,6 +4015,15 @@ pub trait WalletWrite:
         Ok(addresses)
     }
 
+    /// Queues the blocks from NU9 on that were scanned without Ironwood payloads, if the wallet
+    /// has a key that can receive hybrid payments. Their hybrid payments are still missing.
+    ///
+    /// Call it before a sync that downloads payloads. It does nothing for a wallet that does
+    /// not read hybrid payments.
+    fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        Ok(())
+    }
+
     /// Updates the wallet's view of the blockchain.
     ///
     /// This method is used to provide the wallet with information about the state of the

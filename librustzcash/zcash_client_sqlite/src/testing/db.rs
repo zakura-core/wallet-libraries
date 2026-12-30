@@ -862,6 +862,11 @@ impl WalletWrite for TestDb {
             .get_addresses_for_index_range(account, range, request)
     }
 
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        self.wallet_db.queue_blocks_without_payloads()
+    }
+
     fn update_chain_tip(
         &mut self,
         tip_height: BlockHeight,
