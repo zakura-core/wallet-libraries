@@ -373,8 +373,10 @@ later ones. It then finds no payment with the `first_tag`, and makes a first pay
 - A counter must not appear in two transactions that could both be mined.
 - A counter must be at most the highest mined counter plus 20, since the recipient looks no further
   ahead. If none is mined yet, the counters 1 to 20, or 0 to 19 for change, are allowed. A sender
-  that takes one more than the highest counter for each output, also within a transaction, stays
-  far below this.
+  that takes one more than the highest mined counter stays within this limit.
+- If payments can be mined out of order, the sender must also account for skipped counters.
+  A delayed payment can lose its tag match if 20 newer counters are skipped and still outstanding
+  before it is mined. Sending in order and waiting for confirmation avoids this.
 
 A sender can rebuild this from its seed and the chain. It goes through the outputs in chain order
 and recovers each one with `ovk`. "In the window" means from the first counter up to 20 past the
@@ -407,8 +409,8 @@ so whoever restores it must wait for that one.
 | Tags | Which |
 | --- | --- |
 | First payments | All issued external addresses and those with index 0 to `n + 9`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
-| Each channel | The counters from 1 to the highest one seen plus 20 that it has not seen yet |
-| Change | The counters from 0 to the highest one seen plus 20 that it has not seen yet |
+| Each channel | The next 20 counters after the highest one seen, plus up to 20 skipped counters |
+| Change | The next 20 counters after the highest one seen, plus up to 20 skipped counters |
 
 Before it has seen any counter, that is 1 to 20 for a channel and 0 to 19 for change. A wallet must
 not give out an address beyond the first row. A full scan tries the same external addresses, and
@@ -423,6 +425,11 @@ For each output:
    nothing.
 4. Record the payment. A first payment opens a channel for its address. Another payment marks its
    counter as seen. The new expectations hold from the next output on.
+
+Keep skipped counters separately for each channel and for change. When a payment advances the
+highest counter, add the counters it skipped in increasing order. Drop the oldest whenever the
+list exceeds 20. A payment that fills a gap removes just that counter. Never add a dropped counter
+back. For example, after channel payments 20 and 40, watch 19, 21 through 39 and 41 through 60.
 
 An address can have many channels, one or more for each sender.
 
@@ -482,15 +489,15 @@ Rust code.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not
-  know the channel yet. So does one whose sender broke the rules for counters, by using one twice or
-  one too far ahead.
+  know the channel yet. A full scan also finds late payments whose skipped counters were dropped,
+  and payments that used a counter twice or too far ahead.
 - A tag scan that starts at a height can miss payments in older channels and change with a high
   counter. A wallet needs a full scan from there.
 - This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.
-- Anyone with an address can open many channels to it with small payments. Each costs the wallet 20
-  more tags to watch for, for good.
+- Anyone with an address can open many channels to it with small payments. Each adds 20 tags to
+  watch for, plus at most 20 more for skipped counters.
 - The Kemeleon code here takes variable time.
 
 ## Differences from the drafts
