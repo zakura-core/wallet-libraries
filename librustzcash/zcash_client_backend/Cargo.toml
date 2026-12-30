@@ -266,6 +266,14 @@ recovery-trees = ["dep:zakura-recovery-tree", "lightwalletd-tonic"]
 ## Propose and prove Sapling withdrawals, key switches and Ironwood payments.
 pq-shielded-transactions = ["recovery-trees", "orchard", "dep:bonsai-reference", "zcash_primitives/pq-shielded-transaction"]
 
+## Experimental: pay with notes encrypted under both ECDH and ML-KEM-1024. See
+## `docs/hybrid-delivery.md`. The receiver typecode is provisional.
+hybrid-kem = [
+    "zcash_address/hybrid-kem",
+    "zcash_keys/hybrid-delivery",
+    "pq-shielded-transactions",
+]
+
 ## Exposes a Tor client for hiding a wallet's IP address while performing certain wallet
 ## operations.
 tor = [
