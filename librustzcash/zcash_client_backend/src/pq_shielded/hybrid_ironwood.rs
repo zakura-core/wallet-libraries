@@ -22,7 +22,7 @@ use orchard::{
 use sha2::{Digest, Sha256};
 use zcash_address::unified::hybrid as ua;
 pub use zcash_keys::hybrid::AddressIndex;
-use zcash_keys::hybrid::{HybridViewingKey, PQHybridIronwood};
+use zcash_keys::hybrid::{HybridIncomingViewingKey, HybridViewingKey, PQHybridIronwood};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 use zcash_protocol::{consensus::NetworkType, memo::MemoBytes};
@@ -46,7 +46,7 @@ mod tracker;
 pub use build::create;
 pub use scan::{AccountDiscovery, BlockScanPlan, ScanMode, WalletScanner};
 pub use tags::{TAG_LEN, Tag, tag};
-pub use tracker::{AccountTracker, DiscoveredOutputs, ReceivedOutput, SentOutput};
+pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 
 /// The length of an ML-KEM-1024 public key.
 const EK_LEN: usize = 1568;
@@ -193,6 +193,12 @@ impl ViewingKey {
     /// The account's viewing key for ordinary payments after a key switch, which this extends.
     pub fn payment_viewing_key(&self) -> &FullViewingKey {
         self.key.payment_viewing_key()
+    }
+
+    /// Export external viewing authority. Encode with the account network and
+    /// keep the resulting UIVK private. It also reveals ordinary external receipts.
+    pub fn to_uivk(&self) -> zcash_keys::keys::UnifiedIncomingViewingKey {
+        self.key.to_incoming_viewing_key().to_uivk()
     }
 
     /// Derive an address at any index for inspection. Issue addresses through

@@ -32,15 +32,32 @@ impl AccountKeys {
         &self.root
     }
 
+    fn external_root(&self) -> [u8; 32] {
+        blake2b(b"ZakuraIwHybExt01", &[&self.root])
+    }
+
+    /// External-only PQHybridIronwood viewing key payload. Keep this secret.
+    pub fn incoming_key_bytes(&self) -> [u8; ua::IVK_LEN] {
+        let mut data = [0; ua::IVK_LEN];
+        data[0] = ua::INLINE_ML_KEM_1024;
+        data[1..65].copy_from_slice(&self.fvk.to_ivk(Scope::External).to_bytes());
+        data[65..].copy_from_slice(&self.external_root());
+        data
+    }
+
     /// The seed of the ML-KEM key pair of an address.
     pub fn kem_seed(&self, scope: Scope, index: u32) -> [u8; 64] {
+        let branch = match scope {
+            Scope::External => self.external_root(),
+            Scope::Internal => self.root,
+        };
         let scope = [match scope {
             Scope::External => 0,
             Scope::Internal => 1,
         }];
         blake2b(
             b"ZakuraIwDivKemSd",
-            &[&self.root, &scope, &index.to_le_bytes()],
+            &[&branch, &scope, &index.to_le_bytes()],
         )
     }
 

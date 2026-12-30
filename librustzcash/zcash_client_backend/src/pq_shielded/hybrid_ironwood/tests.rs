@@ -242,6 +242,28 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
         assert_eq!((&found[..], fetched), (expected, 2));
     }
 
+    // External watchers can follow a channel from the exported key alone.
+    // Alice's outgoing payments and internal change are invisible to her watcher.
+    for (key, expected) in [(&bob, &bobs[..]), (&alice, &[][..])] {
+        let params = zcash_protocol::consensus::TEST_NETWORK;
+        let exported = key.to_uivk().encode(&params).unwrap();
+        assert!(IncomingTracker::from_uivk(&MAIN_NETWORK, Network::MAINNET, &exported).is_none());
+        let mut full = IncomingTracker::from_uivk(&params, NETWORK, &exported).unwrap();
+        let mut tagged = full.clone();
+        assert_eq!(full.address(0), Some(key.address(0)));
+        assert_eq!(full.address(20), None);
+        let mut actual = vec![];
+        for tx in &chain {
+            let received = full.read(tx);
+            assert_eq!(tagged.read_tagged(tx), received);
+            for output in received {
+                assert_eq!(output.at.0, Scope::External);
+                actual.push((tx.txid(), output.index, output.note.value().inner()));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
     // Ordinary scanning still finds ordinary payments, and only those.
     assert_eq!(scan_today(&bob, &chain), [(ids[1], 0, 11)]);
     let mut sent = scan_today(&alice, &chain);

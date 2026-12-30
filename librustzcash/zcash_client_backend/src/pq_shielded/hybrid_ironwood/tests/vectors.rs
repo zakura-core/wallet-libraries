@@ -28,6 +28,8 @@ fn vectors() -> Value {
     let rng = &mut rng;
     let accounts = [1, 2].map(|byte| {
         let key = derived(byte);
+        let incoming = key.key.to_incoming_viewing_key().to_bytes();
+        let encoded = key.to_uivk().encode(&TEST_NETWORK).unwrap();
         let at = [(Scope::External, 0), (Scope::External, 300), CHANGE];
         let addresses = at.map(|at| {
             let address = key.address_at(at);
@@ -47,6 +49,9 @@ fn vectors() -> Value {
             "seed": text([byte; 32]),
             "payment_viewing_key": text(key.payment_viewing_key().to_bytes()),
             "root": text(key.key.test_root()),
+            "external_root": text(&incoming[65..]),
+            "hybrid_ivk": text(incoming),
+            "uivk_text_sha256": text(sha256(&[encoded.as_bytes()])) ,
             "change_key": text(key.change_key()),
             "addresses": addresses,
         })

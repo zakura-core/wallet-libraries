@@ -194,12 +194,12 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn new(key: &ViewingKey, at: AddressIndex) -> Self {
-        let (receiver, kem) = key.key.derive(at);
-        let address = Address {
-            network: key.network,
-            receiver,
-        };
+    fn new(
+        network: Network,
+        at: AddressIndex,
+        (receiver, kem): (PQHybridIronwood, MlKem1024KeyPair),
+    ) -> Self {
+        let address = Address { network, receiver };
         Self {
             at,
             kem,
@@ -223,25 +223,84 @@ enum Expect {
 /// Incoming addresses and channels, independent of the sender's history.
 #[derive(Clone)]
 struct Receiving {
-    key: ViewingKey,
-    ivks: [PreparedIncomingViewingKey; 2],
-    ovk: OutgoingViewingKey,
+    network: Network,
+    key: HybridIncomingViewingKey,
+    ivk: PreparedIncomingViewingKey,
     /// The external addresses that it watches, by index.
     external: Vec<Arc<Receiver>>,
-    change_address: Arc<Receiver>,
     /// The channels that senders opened, each with the address it is for.
     channels: Vec<(u32, Counters)>,
     /// The secrets of these channels.
     opened: HashSet<[u8; 32]>,
-    change: Counters,
+    change: Option<Change>,
     /// The tags that the account watches for.
     expected: HashMap<Lookup, Expect>,
+}
+
+#[derive(Clone)]
+struct Change {
+    ivk: PreparedIncomingViewingKey,
+    address: Arc<Receiver>,
+    counters: Counters,
+}
+
+/// Watches only external hybrid receipts. Start from the account birthday,
+/// read transactions in chain order, and replay after a rollback. This
+/// tracker has no sender recovery, change or nullifier keys.
+#[derive(Clone)]
+pub struct IncomingTracker(Receiving);
+
+impl IncomingTracker {
+    /// Import an external-only UIVK for the requested network. Unsupported
+    /// schemes or ordinary incoming keys cannot initialize a hybrid scan.
+    pub fn from_uivk(params: &impl Parameters, network: Network, encoded: &str) -> Option<Self> {
+        if params.network_type() != network.kind {
+            return None;
+        }
+        let uivk = zcash_keys::keys::UnifiedIncomingViewingKey::decode(params, encoded).ok()?;
+        Some(Self(Receiving::new(
+            network,
+            uivk.pq_hybrid_ironwood()?.clone(),
+            None,
+        )))
+    }
+
+    /// Issue only within the owner's recovery window.
+    pub fn address(&self, index: u32) -> Option<Address> {
+        self.0
+            .external
+            .get(index as usize)
+            .map(|r| r.address.clone())
+    }
+
+    /// Whether a tagged scan should fetch this transaction.
+    pub fn watches(&self, tag: &Tag) -> bool {
+        self.0.expected.contains_key(&lookup(tag))
+    }
+
+    /// Try every external address in the active discovery window.
+    pub fn read(&mut self, transaction: &Transaction) -> Vec<ReceivedOutput> {
+        self.read_transaction(transaction, false)
+    }
+
+    /// Try only expected external and channel tags.
+    pub fn read_tagged(&mut self, transaction: &Transaction) -> Vec<ReceivedOutput> {
+        self.read_transaction(transaction, true)
+    }
+
+    fn read_transaction(&mut self, tx: &Transaction, tagged: bool) -> Vec<ReceivedOutput> {
+        outputs(tx)
+            .filter_map(|(index, item)| self.0.read_output(index, &Candidate::new(item), tagged))
+            .collect()
+    }
 }
 
 /// Standalone discovery for one account. Only a wallet scanner can authorize a
 /// send, so reading an individual transaction never proves scan progress.
 #[derive(Clone)]
 pub struct AccountTracker {
+    key: ViewingKey,
+    ovk: OutgoingViewingKey,
     receiving: Receiving,
     pub(super) sending: Sending,
 }
@@ -250,31 +309,29 @@ impl AccountTracker {
     /// A tracker for the account of `key` that has read nothing.
     pub fn new(key: ViewingKey) -> Self {
         let change = Counters::new(Sequence::Change, key.change_key());
-        let mut tracker = Self {
-            receiving: Receiving {
-                ivks: [Scope::External, Scope::Internal].map(|scope| key.ivk(scope)),
-                ovk: key.ovk(),
-                external: vec![],
-                change_address: Arc::new(Receiver::new(&key, CHANGE)),
-                channels: vec![],
-                opened: HashSet::new(),
-                change: change.clone(),
-                expected: HashMap::new(),
-                key,
-            },
+        let internal = Change {
+            ivk: key.ivk(Scope::Internal),
+            address: Arc::new(Receiver::new(key.network, CHANGE, key.key.derive(CHANGE))),
+            counters: change.clone(),
+        };
+        Self {
+            receiving: Receiving::new(
+                key.network,
+                key.key.to_incoming_viewing_key(),
+                Some(internal),
+            ),
             sending: Sending {
                 payments: HashMap::new(),
                 change,
             },
-        };
-        tracker.receiving.watch_addresses(WINDOW);
-        tracker.receiving.expect(None, 0);
-        tracker
+            ovk: key.ovk(),
+            key,
+        }
     }
 
     /// The key of its account.
     pub fn viewing_key(&self) -> &ViewingKey {
-        &self.receiving.key
+        &self.key
     }
 
     /// Returns a receive address only inside the window a restored wallet watches.
@@ -290,8 +347,7 @@ impl AccountTracker {
 
     /// Whether the account sent an output of `transaction` in this scheme.
     pub(super) fn sent(&self, transaction: &Transaction) -> bool {
-        outputs(transaction)
-            .any(|(_, item)| Candidate::new(item).recover(&self.receiving.ovk).is_some())
+        outputs(transaction).any(|(_, item)| Candidate::new(item).recover(&self.ovk).is_some())
     }
 
     /// Reads a transaction in full: tries each of its outputs with every address that the account
@@ -312,14 +368,12 @@ impl AccountTracker {
         let mut found = DiscoveredOutputs::default();
         for (index, item) in outputs(transaction) {
             let candidate = Candidate::new(item);
-            if let Some(mut received) = self.receiving.receive(&candidate, tagged) {
-                received.index = index;
-                self.receiving.move_window(received.at);
+            if let Some(received) = self.receiving.read_output(index, &candidate, tagged) {
                 found.received.push(received);
             }
-            if let Some((note, memo, note_key)) = candidate.recover(&self.receiving.ovk) {
+            if let Some((note, memo, note_key)) = candidate.recover(&self.ovk) {
                 self.sending
-                    .read(&self.receiving.key, &note, &note_key, candidate.tag());
+                    .read(&self.key, &note, &note_key, candidate.tag());
                 // What it sent to itself is its own whatever the tag. A wallet that was restored
                 // from a later height can have used a counter again.
                 let known = found.received.last().is_some_and(|r| r.index == index);
@@ -332,7 +386,12 @@ impl AccountTracker {
                         memo,
                     });
                 }
-                if note.recipient() != *self.receiving.change_address.address.ironwood() {
+                if !self
+                    .receiving
+                    .change
+                    .as_ref()
+                    .is_some_and(|change| note.recipient() == *change.address.address.ironwood())
+                {
                     found.sent.push(SentOutput { index, note, memo });
                 }
             }
@@ -342,6 +401,36 @@ impl AccountTracker {
 }
 
 impl Receiving {
+    fn new(network: Network, key: HybridIncomingViewingKey, change: Option<Change>) -> Self {
+        let mut receiving = Self {
+            network,
+            ivk: key.prepare(),
+            key,
+            change,
+            external: vec![],
+            channels: vec![],
+            opened: HashSet::new(),
+            expected: HashMap::new(),
+        };
+        receiving.watch_addresses(WINDOW);
+        if receiving.change.is_some() {
+            receiving.expect(None, 0);
+        }
+        receiving
+    }
+
+    fn read_output(
+        &mut self,
+        index: usize,
+        candidate: &Candidate<'_>,
+        tagged: bool,
+    ) -> Option<ReceivedOutput> {
+        let mut received = self.receive(candidate, tagged)?;
+        received.index = index;
+        self.move_window(received.at);
+        Some(received)
+    }
+
     fn receive(&mut self, candidate: &Candidate<'_>, tagged: bool) -> Option<ReceivedOutput> {
         let expected = self.meaning(candidate);
         let (received, key) = if tagged {
@@ -365,7 +454,11 @@ impl Receiving {
 
     fn watch_addresses(&mut self, count: u32) {
         for index in self.external.len() as u32..count {
-            let receiver = Receiver::new(&self.key, (Scope::External, index));
+            let receiver = Receiver::new(
+                self.network,
+                (Scope::External, index),
+                self.key.derive(index),
+            );
             (self.expected).insert(lookup(&receiver.first_tag), Expect::First(index));
             self.external.push(Arc::new(receiver));
         }
@@ -374,7 +467,13 @@ impl Receiving {
     fn expect(&mut self, channel: Option<usize>, first: u64) {
         let counters = match channel {
             Some(n) => &self.channels[n].1,
-            None => &self.change,
+            None => {
+                &self
+                    .change
+                    .as_ref()
+                    .expect("only a full tracker expects change")
+                    .counters
+            }
         };
         for counter in first..counters.window_end() {
             let meaning = match channel {
@@ -382,13 +481,13 @@ impl Receiving {
                 None => Expect::Change(counter),
             };
             self.expected
-                .insert(counters.lookup(&self.key.network, counter), meaning);
+                .insert(counters.lookup(&self.network, counter), meaning);
         }
     }
 
     /// The watched address that `to` is.
     fn own(&self, to: &orchard::Address) -> Option<AddressIndex> {
-        let mut all = std::iter::once(&self.change_address).chain(&self.external);
+        let mut all = self.change.iter().map(|c| &c.address).chain(&self.external);
         all.find(|own| own.address.ironwood() == to)
             .map(|own| own.at)
     }
@@ -400,10 +499,13 @@ impl Receiving {
         let expect = *self.expected.get(&lookup(&tag))?;
         let whole = match expect {
             Expect::First(index) => self.external.get(index as usize)?.first_tag,
-            Expect::Channel(n, counter) => {
-                (self.channels[n].1).tag(&self.key.network, counter, &cmx)
+            Expect::Channel(n, counter) => (self.channels[n].1).tag(&self.network, counter, &cmx),
+            Expect::Change(counter) => {
+                self.change
+                    .as_ref()?
+                    .counters
+                    .tag(&self.network, counter, &cmx)
             }
-            Expect::Change(counter) => self.change.tag(&self.key.network, counter, &cmx),
         };
         (whole == tag).then_some(expect)
     }
@@ -432,16 +534,21 @@ impl Receiving {
             }
             Expect::Channel(n, counter) => {
                 let channel = &mut self.channels[n].1;
-                let seen = channel.lookup(&self.key.network, counter);
+                let seen = channel.lookup(&self.network, counter);
                 let next = channel.window_end();
                 channel.advance(counter);
                 self.expected.remove(&seen);
                 self.expect(Some(n), next);
             }
             Expect::Change(counter) => {
-                let seen = self.change.lookup(&self.key.network, counter);
-                let next = self.change.window_end();
-                self.change.advance(counter);
+                let change = &mut self
+                    .change
+                    .as_mut()
+                    .expect("only a full tracker expects change")
+                    .counters;
+                let seen = change.lookup(&self.network, counter);
+                let next = change.window_end();
+                change.advance(counter);
                 self.expected.remove(&seen);
                 self.expect(None, next);
             }
@@ -460,8 +567,11 @@ impl Receiving {
         at: AddressIndex,
     ) -> Option<(ReceivedOutput, NoteKey)> {
         let (ivk, receiver) = match at.0 {
-            Scope::External => (&self.ivks[0], self.external.get(at.1 as usize)?),
-            Scope::Internal => (&self.ivks[1], &self.change_address),
+            Scope::External => (&self.ivk, self.external.get(at.1 as usize)?),
+            Scope::Internal => {
+                let change = self.change.as_ref()?;
+                (&change.ivk, &change.address)
+            }
         };
         let (note, memo, key) =
             candidate.receive(ivk, &receiver.kem, receiver.address.ironwood())?;

@@ -27,11 +27,14 @@ def sha256(*parts):
 
 
 def unified_address(receiver):
-    """Encode the single Testnet item independently of the wallets' shared ZIP 316 codec."""
-    prefix = b"zutest"
-    size = len(receiver)
+    return unified_item(b"zutest", receiver)
+
+
+def unified_item(prefix, payload):
+    """Encode a single type 5 item independently of the shared ZIP 316 codec."""
+    size = len(payload)
     length = bytes([size]) if size < 253 else b"\xfd" + struct.pack("<H", size)
-    item = b"\x05" + length + receiver
+    item = b"\x05" + length + payload
     padded = item + prefix.ljust(16, b"\0")
 
     # F4Jumble splits short messages in half, with at most 64 bytes on the left.
@@ -331,11 +334,20 @@ class Vectors(unittest.TestCase):
         for account in self.all["accounts"]:
             root = blake2b(32, b"ZakuraIwHybRoot1", account["payment_viewing_key"])
             self.assertEqual(root, account["root"])
+            external = blake2b(32, b"ZakuraIwHybExt01", root)
+            self.assertEqual(external, account["external_root"])
+            incoming = account["hybrid_ivk"]
+            self.assertEqual(len(incoming), 97)
+            self.assertEqual(incoming[0], 0)
+            self.assertEqual(incoming[65:], external)
+            encoded = unified_item(b"uvitest", incoming)
+            self.assertEqual(sha256(encoded), account["uivk_text_sha256"])
             self.assertEqual(blake2b(32, b"ZakuraIwChgTagKy", root), account["change_key"])
             for address in account["addresses"]:
                 with self.subTest(scope=address["scope"], index=address["index"]):
                     at = struct.pack("<BI", address["scope"], address["index"])
-                    seed = blake2b(64, b"ZakuraIwDivKemSd", root, at)
+                    branch = external if address["scope"] == 0 else root
+                    seed = blake2b(64, b"ZakuraIwDivKemSd", branch, at)
                     self.assertEqual(seed, address["kem_seed"])
                     ek, _ = kem_keys(seed)
                     self.assertEqual(address["scheme"], 0)
@@ -373,6 +385,7 @@ class Vectors(unittest.TestCase):
         ek, private = kem_keys(output["recipient_kem_seed"])
         ss = kem_open(ek, private, kemeleon_decode(payload[:1920]))
         self.assertEqual(ss, output["ss"])
+        self.assertEqual(output["recipient_ivk"], self.all["accounts"][1]["hybrid_ivk"][33:65])
         ivk = int.from_bytes(output["recipient_ivk"], "little")
         shared = encode_point(multiply_point(ivk, decode_point(epk)))
         native = blake2b(32, b"Zcash_OrchardKDF", shared, epk)

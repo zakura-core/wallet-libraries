@@ -69,7 +69,9 @@ have two.
 
 ```text
 root           = BLAKE2b-256("ZakuraIwHybRoot1", fvk)
-kem_seed(s, j) = BLAKE2b-512("ZakuraIwDivKemSd", root || u8(s) || u32(j))
+external_root  = BLAKE2b-256("ZakuraIwHybExt01", root)
+kem_seed(0, j) = BLAKE2b-512("ZakuraIwDivKemSd", external_root || u8(0) || u32(j))
+kem_seed(1, j) = BLAKE2b-512("ZakuraIwDivKemSd", root || u8(1) || u32(j))
 change_key     = BLAKE2b-256("ZakuraIwChgTagKy", root)
 ```
 
@@ -88,6 +90,39 @@ payment that the account receives and sends, as it does for ordinary payments. I
 `root` takes all of `fvk` because a quantum attacker can work out the incoming viewing key from any
 address, but not the rest. Whoever learns the payment viewing key reads all hybrid payments too:
 ML-KEM does not protect against that.
+
+### External incoming viewing authority
+
+A wallet can delegate receipt to a watcher without disclosing its payment full
+viewing key. Use a standalone Revision 2 Unified Incoming Viewing Key (UIVK)
+with typecode `0x05` and no metadata. The only supported scheme is inline ML-KEM-1024.
+
+```text
+UIVK item = 05 61 || 00 || external_orchard_ivk (64) || external_root (32)
+external_orchard_ivk = external_diversifier_key (32) || external_ivk_scalar (32)
+```
+
+The CompactSize length is 97 bytes. The first payload byte selects the scheme,
+unlike the address where the scheme follows the Ironwood address. Use ZIP 316
+padding, F4Jumble and Bech32m with `uvi`, `uvitest` or `uviregtest` respectively.
+Reject a wrong network or revision, extra items, a missing scheme, an incorrect
+inline length or an invalid Orchard incoming key. Preserve an unknown scheme
+as opaque data without deriving addresses or reporting incoming scan coverage.
+
+Both components come from the **post-switch** payment FVK. An ordinary legacy
+UFVK alone does not supply it. The UFVK encoding and ordinary UFVK to UIVK
+conversion do not change. The hybrid UIVK is a separate, explicit export.
+Treat it as secret. It reveals ordinary incoming payments on the same external
+Ironwood key as well as hybrid ones. It carries no parent root, internal IVK,
+outgoing viewing key, change tag key or nullifier key. A watcher cannot report a
+spendable balance. Payments back to an external address remain visible as receipts.
+
+A watcher derives external addresses with the same indices and discovery window
+as the full wallet. Coordinate address issuance with the owner to avoid gaps.
+Scan only external first-payment and channel tags, never change or sent history.
+Rebuild the watcher by replaying the canonical chain after a rollback.
+Changing the external root changes the experimental receiving addresses and
+their discovery tags. Reissue previous addresses. Internal derivation is unchanged.
 
 ## Addresses
 
@@ -389,7 +424,9 @@ implementation of ML-KEM, Kemeleon, the curve and the cipher, and does not call 
 Rust code.
 
 - `accounts` are the first Testnet accounts of two 32-byte seeds. `payment_viewing_key` is `ak`,
-  `nk` and `rivk`. `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the address text,
+  `nk` and `rivk`. `external_root` is the delegated branch. `hybrid_ivk` is the
+  97-byte item payload and `uivk_text_sha256` hashes the canonical Testnet UIVK.
+  `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the address text,
   and `ek_digest` is `D`.
 - `unknown_schemes` uses the first account's first external receiver. Replace
   the identifier with `scheme` and retain the first `data_len` key bytes.

@@ -47,6 +47,16 @@ fn accounts_and_addresses() {
         assert_eq!(spending.payment_viewing_key().unwrap().to_bytes(), payment);
         let keys = account(vector);
         assert_eq!(keys.root(), &bytes(vector, "root"));
+        let incoming = keys.incoming_key_bytes();
+        assert_eq!(incoming, bytes(vector, "hybrid_ivk"));
+        assert_eq!(&incoming[65..], &bytes::<32>(vector, "external_root"));
+        let delegated =
+            zcash_keys::hybrid::HybridIncomingViewingKey::from_bytes(&incoming).unwrap();
+        let encoded = delegated.to_uivk().encode(&TEST_NETWORK).unwrap();
+        assert_eq!(
+            sha256(&[encoded.as_bytes()]),
+            bytes(vector, "uivk_text_sha256")
+        );
         assert_eq!(keys.change_key(), bytes(vector, "change_key"));
         for vector in vector["addresses"].as_array().unwrap() {
             let scope =
@@ -54,6 +64,9 @@ fn accounts_and_addresses() {
             let index = vector["index"].as_u64().unwrap() as u32;
             assert_eq!(keys.kem_seed(scope, index), bytes(vector, "kem_seed"));
             let address = keys.address(scope, index).address;
+            if scope == Scope::External {
+                assert_eq!(delegated.receiver_at(index).to_bytes(), address.to_raw());
+            }
             let ironwood: [u8; 43] = bytes(vector, "ironwood");
             assert_eq!(address.ironwood().to_raw_address_bytes(), ironwood);
             assert_eq!(vector["scheme"], address.to_raw()[43]);
