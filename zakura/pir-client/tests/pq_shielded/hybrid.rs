@@ -6,13 +6,14 @@ fn payment_pair(
     st: &Wallet,
     index: u8,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
-    mixed_payment(st, index, false)
+    payment_outputs(st, index, false, None)
 }
 
-fn mixed_payment(
+fn payment_outputs(
     st: &Wallet,
     index: u8,
     sent_by_wallet: bool,
+    second_hybrid: Option<&Address>,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
     use orchard::{
         Note, Proof,
@@ -72,13 +73,16 @@ fn mixed_payment(
     let pair = [2 * index + 1, 2 * index + 2];
     let first = note(pair[0], &hybrid_to);
     let (hybrid, payload) = encrypt(&first, "hybrid", &hybrid_to);
-    let (other, other_payload) = JoinSplitOutput::encrypt(
-        Some(&ovk),
-        note(pair[1], &to),
-        *memo("ordinary").as_array(),
-        rng,
-    )
-    .unwrap();
+    let (other, other_payload) = match second_hybrid {
+        Some(address) => encrypt(&note(pair[1], address), "second account", address),
+        None => JoinSplitOutput::encrypt(
+            Some(&ovk),
+            note(pair[1], &to),
+            *memo("ordinary").as_array(),
+            rng,
+        )
+        .unwrap(),
+    };
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
         nullifiers: pair
@@ -323,6 +327,74 @@ fn ready_wallet() -> Wallet {
 }
 
 #[tokio::test]
+async fn public_enhancement_uses_each_accounts_switched_key() {
+    let mut st = wallet();
+    let params = *st.network();
+    let first = st.test_account().unwrap().id();
+    let (second, _) = st.create_account_from_test_seed("second");
+    store_switched_key(&mut st);
+    let key = SpendingKeys::from_seed(
+        &params,
+        st.test_seed().unwrap().expose_secret(),
+        zip32::AccountId::try_from(1u32).unwrap(),
+    )
+    .unwrap()
+    .payment_viewing_key()
+    .unwrap();
+    st.wallet_mut()
+        .db_mut()
+        .set_switched_ironwood_key(second, &key)
+        .unwrap();
+    st.generate_and_scan_empty_blocks(5);
+
+    let address = ViewingKey::new(key).receiver_at(0u32, zip32::Scope::External);
+    let (tx, _) = payment_outputs(&st, 9, false, Some(&address));
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
+
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let mut body = Some(tx);
+    let applied = enhance_public(&params, NETWORK, db, async |requested, mined| {
+        assert_eq!((requested, mined), (id, Some(height)));
+        body.take().ok_or("duplicate download")
+    })
+    .await
+    .unwrap();
+    assert_eq!(applied, 1);
+    assert!(body.is_none());
+
+    for (index, account, text) in [(0, first, "hybrid"), (1, second, "second account")] {
+        let owner: bool = st
+            .wallet()
+            .conn()
+            .query_row(
+                "SELECT a.uuid = ?1 FROM ironwood_received_notes n
+             JOIN accounts a ON a.id = n.account_id
+             JOIN transactions t ON t.id_tx = n.transaction_id
+             WHERE t.txid = ?2 AND n.action_index = ?3",
+                (account.expose_uuid(), id.as_ref(), index),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(owner);
+        let note = NoteId::new(id, ShieldedPool::Ironwood, index);
+        assert_eq!(
+            st.wallet().get_memo(note).unwrap(),
+            Some(text.parse::<Memo>().unwrap())
+        );
+        assert_eq!(
+            st.get_total_balance(account),
+            Zatoshis::const_from_u64(50_000)
+        );
+    }
+}
+
+#[tokio::test]
 async fn mixed_receipt_uses_one_public_download_and_keeps_both_notes() {
     let mut st = ready_wallet();
     let params = *st.network();
@@ -389,7 +461,7 @@ async fn private_enhancement_never_falls_back_to_public_transport() {
 async fn a_recovered_send_does_not_invent_a_payment_address() {
     let mut st = ready_wallet();
     let params = *st.network();
-    let (tx, _) = mixed_payment(&st, 9, true);
+    let (tx, _) = payment_outputs(&st, 9, true, None);
     let id = tx.txid();
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     st.wallet_mut().update_chain_tip(height).unwrap();
