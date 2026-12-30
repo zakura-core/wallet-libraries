@@ -21,6 +21,14 @@ fn compact_block(st: &Wallet, height: u32) -> CompactBlock {
     read.unwrap();
     let mut block = found.unwrap();
     block.ironwood_opaque_payloads_included = true;
+    // Synthetic funding actions have no transaction body. Give those test
+    // outputs the same framing as unrelated JoinSplit outputs.
+    for tx in &mut block.vtx {
+        if !tx.ironwood_actions.is_empty() && tx.ironwood_bundle_variant == 0 {
+            tx.ironwood_bundle_variant = 1;
+            tx.ironwood_opaque_payloads = vec![vec![0; 1690]; tx.ironwood_actions.len()];
+        }
+    }
     block
 }
 
@@ -188,9 +196,6 @@ fn compact_lookup_reads_only_nullifiers_in_the_block() {
     let id = block.vtx[0].txid();
     let plan = scanner.plan_block(db, &block, ScanMode::Compact).unwrap();
     assert!(plan.required_txids().is_empty());
-    block.vtx[0].ironwood_bundle_variant = 1;
-    block.vtx[0].ironwood_opaque_payloads =
-        vec![vec![0; 1690]; block.vtx[0].ironwood_actions.len()];
     block.vtx[0].ironwood_spend_nullifiers.push(owned.clone());
     let plan = scanner.plan_block(db, &block, ScanMode::Compact).unwrap();
     assert_eq!(plan.required_txids(), &[id]);

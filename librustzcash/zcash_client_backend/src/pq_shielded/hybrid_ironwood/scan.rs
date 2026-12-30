@@ -1,5 +1,6 @@
 //! Select full transactions once per block, then advance all wallet accounts together.
 use super::*;
+use crate::proto::service::{BlockId, BlockRange, LightdInfo, PoolType};
 use crate::{
     data_api::{
         AtomicBlockWrite, HybridAddressStore, IronwoodSpendLookup,
@@ -18,6 +19,37 @@ pub enum ScanMode {
     Compact,
     /// Explicit recovery by downloading every Ironwood transaction.
     Full,
+}
+
+/// Prepare a normal sync request only after checking both variant 1 capabilities.
+/// Pass the successful stream to [`validate_compact_range`] before scanning.
+pub fn compact_request(
+    info: &LightdInfo,
+    start: BlockHeight,
+    end: BlockHeight,
+) -> Result<BlockRange, &'static str> {
+    if !info.ironwood_join_split_payload_support || !info.pq_shielded_support {
+        return Err("Normal sync requires Ironwood JoinSplit payloads and unpaired spends");
+    }
+    if start > end {
+        return Err("Invalid compact block range");
+    }
+    let at = |h: BlockHeight| {
+        Some(BlockId {
+            height: u32::from(h).into(),
+            hash: vec![],
+        })
+    };
+    Ok(BlockRange {
+        start: at(start),
+        end: at(end),
+        pool_types: vec![
+            PoolType::Sapling as i32,
+            PoolType::Orchard as i32,
+            PoolType::Ironwood as i32,
+            PoolType::IronwoodOpaquePayloads as i32,
+        ],
+    })
 }
 
 /// Check a fully received, successfully terminated range before writing any block.
@@ -53,7 +85,12 @@ fn validate_payloads(block: &CompactBlock) -> Result<(), &'static str> {
     for tx in &block.vtx {
         let payloads = &tx.ironwood_opaque_payloads;
         match tx.ironwood_bundle_variant {
-            0 if payloads.is_empty() && tx.ironwood_spend_nullifiers.is_empty() => (),
+            0 if tx.ironwood_actions.is_empty()
+                && payloads.is_empty()
+                && tx.ironwood_spend_nullifiers.is_empty() =>
+            {
+                ()
+            }
             1 if !tx.ironwood_actions.is_empty()
                 && payloads.len() == tx.ironwood_actions.len()
                 && payloads.iter().all(|p| p.len() == OPAQUE_PAYLOAD_LEN) =>
@@ -203,8 +240,7 @@ impl<A: Copy + Eq> WalletScanner<A> {
                     !tx.ironwood_actions.is_empty() || !tx.ironwood_spend_nullifiers.is_empty()
                 }
                 ScanMode::Compact => {
-                    let receipt = trial_transaction(&mut windows, tx).map_err(Error::Invalid)?;
-                    receipt || ironwood_spends(tx).any(|nf| owned.contains(nf))
+                    trial_transaction(&mut windows, tx, &owned).map_err(Error::Invalid)?
                 }
             };
             if wanted {
@@ -267,6 +303,7 @@ pub(super) fn follows(block: &CompactBlock, height: BlockHeight, hash: BlockHash
 pub(super) fn trial_transaction(
     windows: &mut [tracker::TrialWindow<'_>],
     tx: &CompactTx,
+    owned: &HashSet<[u8; 32]>,
 ) -> Result<bool, &'static str> {
     use orchard::{bundle::opaque_payloads::OpaquePayload, note::Rho};
     let mut found = false;
@@ -290,7 +327,7 @@ pub(super) fn trial_transaction(
             found |= window.matches(&candidate, prefix);
         }
     }
-    Ok(found)
+    Ok(found || ironwood_spends(tx).any(|nf| owned.contains(nf)))
 }
 
 /// One block bound to the wallet and scanner that selected its transactions.
