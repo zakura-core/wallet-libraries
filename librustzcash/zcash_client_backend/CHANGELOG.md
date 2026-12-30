@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Hybrid trackers recover payments in chain order. Tagged scans must fetch spends of
+  wallet notes even when no tag matches. Debug output omits decrypted notes and memos.
 - Hybrid watchers request a standalone receiver when importing an incoming key.
 - Hybrid wallets use Common's shared note delivery and delegated external viewing key derivation.
   Reissue experimental receiving addresses. Both receiving and change keys now use 11-byte ZIP 32 indices.
