@@ -293,8 +293,15 @@ fn a_key_switch_needs_no_switched_key() {
     let switch = Request::KeySwitch(OldPool::Ironwood);
     assert_eq!(review(switch.clone(), MIN).unwrap(), [380_000, 0]);
     assert_eq!(review(pays(100_000), MIN).unwrap(), [100_000, 280_000]);
-    let largest = largest_key_switch_payment(st.wallet().db(), account, MIN).unwrap();
-    assert_eq!(largest.map(u64::from), Some(380_000));
+    let largest = |network| largest_key_switch_payment(st.wallet().db(), network, account, MIN);
+    assert_eq!(largest(st.network()).unwrap().map(u64::from), Some(380_000));
+    // The note is in the pool before NU9, but no key switch can spend it then.
+    let later = LocalNetwork {
+        nu9: Some(tip + 3),
+        ..*st.network()
+    };
+    let why = "Transaction requires a NU9 target height";
+    assert!(matches!(largest(&later), Err(TransactionError::Invalid(e)) if e == why));
     let why = "Invalid transaction amount or insufficient funds";
     let result = review(pays(380_001), MIN);
     assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));

@@ -928,16 +928,17 @@ where
 }
 
 /// The largest amount that a [`Request::KeySwitchPayment`] can pay now, or `None` if the
-/// account's old Ironwood notes don't cover a fee.
+/// account's old Ironwood notes don't cover a fee. It fails before NU9, as [`propose`] does.
 pub fn largest_key_switch_payment<D, A, E>(
     db: &D,
+    params: &impl Parameters,
     account: A,
     confirmations: ConfirmationsPolicy,
 ) -> Result<Option<Zatoshis>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
 {
-    let tip = scanned_tip(db)?;
+    let tip = nu9_tip(db, params)?;
     let (pools, unlocked) = (&[ShieldedPool::Ironwood], LockedInputPolicy::Exclude);
     let notes = spendable_old_notes(db, account, pools, tip, confirmations, &unlocked)?;
     let amount = largest_switched_amount(&values(&notes));
