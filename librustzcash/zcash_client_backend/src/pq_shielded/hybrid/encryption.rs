@@ -120,7 +120,7 @@ pub(super) fn encrypt(
     tag: Tag,
     rng: &mut impl CryptoRng,
 ) -> Option<(JoinSplitOutput, OpaquePayload, NoteKey)> {
-    if note.recipient() != to.ironwood {
+    if note.recipient() != *to.ironwood() {
         return None;
     }
     let esk = IronwoodDomain::derive_esk(note)?;

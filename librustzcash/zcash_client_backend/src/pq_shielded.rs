@@ -293,7 +293,10 @@ pub enum Request {
 
 /// The Ironwood receiver that `payment` pays on this network, or why it can't. Refuses the same
 /// addresses as an ordinary send.
-fn receiver(params: &impl Parameters, payment: &Payment) -> Result<orchard::Address, &'static str> {
+fn receiver(
+    params: &impl Parameters,
+    payment: &Payment,
+) -> Result<Box<UnifiedAddress>, &'static str> {
     const MISSING: &str = "The address has no Ironwood receiver on this network";
     let address = payment.recipient_address().clone();
     let address = Address::try_from_zcash_address(params, address).map_err(|_| MISSING)?;
@@ -302,7 +305,9 @@ fn receiver(params: &impl Parameters, payment: &Payment) -> Result<orchard::Addr
             Err("Addresses that expire aren't supported")
         }
         _ => match address {
-            Address::Unified(address) => address.orchard().copied().ok_or(MISSING),
+            #[cfg(feature = "hybrid-kem")]
+            Address::Unified(address) if address.hybrid_ironwood().is_some() => Ok(address),
+            Address::Unified(address) if address.has_orchard() => Ok(address),
             _ => Err(MISSING),
         },
     }
@@ -1101,6 +1106,15 @@ where
     A: Copy,
 {
     let terms = proposal.terms();
+    #[cfg(feature = "hybrid-kem")]
+    if let Request::IronwoodPayment(payment) = &terms.request {
+        let ua = receiver(params, payment).map_err(Error::Invalid)?;
+        if ua.hybrid_ironwood().is_some() != delivery.is_some() {
+            return Err(Error::Invalid(
+                "Delivery must match the reviewed Ironwood receiver",
+            ));
+        }
+    }
     let (legacy, switched) = (&keys.legacy, Some(&keys.switched));
     let ironwood = Some(ironwood);
     let inputs = read_inputs(db, params, legacy, switched, proposal, ironwood, frozen)?;
@@ -1344,7 +1358,13 @@ fn ironwood_outputs(
             // Every JoinSplit but the last makes this many notes, in the order that `pay` lists.
             Request::IronwoodPayment(payment) if index % JOINSPLIT_NOTES == 0 => {
                 let mut paid = to(
-                    receiver(params, payment).ok()?,
+                    {
+                        let ua = receiver(params, payment).ok()?;
+                        let to = ua.orchard();
+                        #[cfg(feature = "hybrid-kem")]
+                        let to = to.or_else(|| ua.hybrid_ironwood().map(|r| r.ironwood()));
+                        *to?
+                    },
                     Some(zip32::Scope::External),
                     prove::OutputRole::Payment,
                 );

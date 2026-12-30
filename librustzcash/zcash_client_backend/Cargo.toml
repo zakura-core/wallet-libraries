@@ -274,6 +274,7 @@ pq-shielded-transactions = ["recovery-trees", "orchard", "dep:bonsai-reference",
 ## `docs/hybrid-delivery.md`. The receiver typecode is provisional.
 hybrid-kem = [
     "zcash_address/hybrid-kem",
+    "zcash_keys/hybrid-kem",
     "pq-shielded-transactions",
     "dep:blake2b_simd",
     "dep:chacha20poly1305",

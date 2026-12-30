@@ -34,18 +34,18 @@ fn vectors() -> Value {
             json!({
                 "scope": u8::from(at.0 == Scope::Internal),
                 "index": at.1,
-                "ironwood": text(address.ironwood.to_raw_address_bytes()),
-                "kem_seed": text(key.kem_seed(at)),
+                "ironwood": text(address.ironwood().to_raw_address_bytes()),
+                "kem_seed": text(key.key.test_seed(at)),
                 "raw_sha256": text(sha256(&[&address.to_bytes()])),
                 "text_sha256": text(sha256(&[address.encode().as_bytes()])),
-                "ek_digest": text(key_digest(&NETWORK, &address.ek)),
+                "ek_digest": text(key_digest(&NETWORK, address.receiver.encapsulation_key())),
                 "first_tag": text(first_tag(&address)),
             })
         });
         json!({
             "seed": text([byte; 32]),
-            "payment_viewing_key": text(key.payment.to_bytes()),
-            "root": text(key.root()),
+            "payment_viewing_key": text(key.payment_viewing_key().to_bytes()),
+            "root": text(key.key.test_root()),
             "change_key": text(key.change_key()),
             "addresses": addresses,
         })
@@ -69,7 +69,7 @@ fn vectors() -> Value {
 
     let [alice, bob] = [1, 2].map(derived);
     let (at, to) = ((Scope::External, 0), bob.address(0));
-    let note = random_note(to.ironwood, 123_456, rng);
+    let note = random_note(*to.ironwood(), 123_456, rng);
     let tag = first_tag(&to);
     let memo = core::array::from_fn(|i| i as u8);
     let (output, payload, note_key) = encrypt(&note, &memo, &to, &alice.ovk(), tag, rng).unwrap();
@@ -88,16 +88,16 @@ fn vectors() -> Value {
     let rho = note.rho().to_bytes();
     let plaintext = IronwoodDomain::note_plaintext_bytes(&note, &memo);
     // An incoming viewing key is the diversifier key and then the scalar.
-    let ivk = bob.payment.to_ivk(at.0).to_bytes();
+    let ivk = bob.payment_viewing_key().to_ivk(at.0).to_bytes();
     json!({
         "genesis_hash": text(NETWORK.genesis),
         "accounts": accounts,
         "kemeleon": kemeleon,
         "tags": { "channel": tags(Sequence::Channel), "change": tags(Sequence::Change) },
         "output": {
-            "recipient": text(to.ironwood.to_raw_address_bytes()),
+            "recipient": text(to.ironwood().to_raw_address_bytes()),
             "recipient_ivk": text(&ivk[32..]),
-            "recipient_kem_seed": text(bob.kem_seed(at)),
+            "recipient_kem_seed": text(bob.key.test_seed(at)),
             "sender_ovk": text(alice.ovk().as_ref()),
             "rho": text(rho),
             "note_plaintext": text(plaintext.0),

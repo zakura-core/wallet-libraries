@@ -351,13 +351,11 @@ impl<P: Parameters + Clone + Send + Sync + 'static> MiniWallet<P> {
             return Err(Error::Invalid("The last payment is not mined yet"));
         }
         let network = self.params.network_type();
+        let unified = UnifiedAddress::decode(&self.params, to).map_err(failed)?;
         let to = HybridAddress::from_text(network, to)?;
         if to.ironwood() == self.account.watch.internal().address.ironwood() {
             return Err(Error::Invalid("This is the wallet's change address"));
         }
-        let ironwood = Some(*to.ironwood());
-        let unified = UnifiedAddress::from_receivers(ironwood, None, None, None, None)
-            .ok_or(Error::Invalid("Invalid address"))?;
         let value = Zatoshis::from_u64(value)
             .ok()
             .filter(|value| *value != Zatoshis::ZERO)

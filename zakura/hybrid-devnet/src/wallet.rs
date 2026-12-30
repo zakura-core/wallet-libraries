@@ -16,7 +16,7 @@ use zcash_client_backend::{
     },
     pq_shielded::{
         self, Funding, IronwoodPayment, IronwoodReceiver, Payment, Request, SpendingKeys,
-        hybrid::{self, HybridAddress, Scanner},
+        hybrid::{self, Scanner},
     },
     pq_transparent::{PqExportedReceiver, export_pq_receivers},
     proto::compact_formats::{CompactBlock, CompactTx},
@@ -228,11 +228,21 @@ impl Wallet for Library {
     }
 
     fn pay(&mut self, to: &str, value: u64, memo: &str, tree: &TreeState) -> Result<Transaction> {
-        let to = HybridAddress::parse(hybrid::Network::TESTNET, to).context("Bad address")?;
+        let to = UnifiedAddress::decode(&Fork, to)
+            .context("Bad address")?
+            .to_zcash_address(NetworkType::Test);
         let memo = MemoBytes::from(memo.parse::<Memo>()?);
         let value = Zatoshis::from_u64(value)?;
         let db = &mut self.db;
-        let proposal = hybrid::propose(db, &Fork, self.account, &to, value, Some(memo), ONE)?;
+        let payment = Payment::new(to, Some(value), Some(memo), None, None, vec![])
+            .map_err(|_| anyhow::anyhow!("Invalid payment"))?;
+        let proposal = pq_shielded::propose(
+            db,
+            &Fork,
+            self.account,
+            Request::IronwoodPayment(payment),
+            ONE,
+        )?;
         let id = hybrid::create(db, &Fork, &self.keys, &proposal, tree, &self.scanner)?;
         stored(db, id)
     }

@@ -83,7 +83,7 @@ impl Sending {
     fn read(&mut self, key: &ViewingKey, note: &orchard::Note, note_key: &NoteKey, tag: Tag) {
         let cmx = commitment(note);
         let to = note.recipient();
-        if to == key.payment.address_at(CHANGE.1, CHANGE.0) {
+        if to == key.payment_viewing_key().address_at(CHANGE.1, CHANGE.0) {
             self.change.follow(&key.network, &tag, &cmx);
         } else {
             let payments = self.payments.entry(to.to_raw_address_bytes()).or_default();
@@ -100,7 +100,7 @@ impl Sending {
 
     /// The channel that the last first payment to `to` opened, with its counters so far.
     fn channel(&self, to: &HybridAddress) -> Option<Counters> {
-        let payments = self.payments.get(&to.ironwood.to_raw_address_bytes())?;
+        let payments = self.payments.get(&to.ironwood().to_raw_address_bytes())?;
         let first = first_tag(to);
         let opened = payments.iter().rposition(|payment| payment.tag == first)?;
         let secret = channel_secret(&payments[opened].note_key);
@@ -113,7 +113,8 @@ impl Sending {
 
     /// Resolve history once for all outputs going to this address in a proposal.
     pub(super) fn tags_for(&self, key: &ViewingKey, to: &HybridAddress) -> OutputTags {
-        let counters = if to.ironwood == key.payment.address_at(CHANGE.1, CHANGE.0) {
+        let counters = if *to.ironwood() == key.payment_viewing_key().address_at(CHANGE.1, CHANGE.0)
+        {
             Some(self.change.clone())
         } else {
             self.channel(to)
@@ -187,20 +188,23 @@ pub struct Found {
 /// An address with the keys that read what it receives.
 struct Receiver {
     at: AddressIndex,
-    ironwood: orchard::Address,
+    address: HybridAddress,
     kem: MlKem1024KeyPair,
     first_tag: Tag,
 }
 
 impl Receiver {
     fn new(key: &ViewingKey, at: AddressIndex) -> Self {
-        let kem = key.kem(at);
-        let address = key.address_with_key(at, &kem);
+        let (receiver, kem) = key.key.derive(at);
+        let address = HybridAddress {
+            network: key.network,
+            receiver,
+        };
         Self {
             at,
-            ironwood: address.ironwood,
             kem,
             first_tag: first_tag(&address),
+            address,
         }
     }
 }
@@ -276,11 +280,7 @@ impl Tracker {
     /// Returns a receive address only inside the window a restored wallet watches.
     pub fn address(&self, index: u32) -> Option<HybridAddress> {
         let receiver = self.receiving.external.get(index as usize)?;
-        Some(
-            self.receiving
-                .key
-                .address_with_key(receiver.at, &receiver.kem),
-        )
+        Some(receiver.address.clone())
     }
 
     /// Whether a tagged scan should fetch this transaction.
@@ -332,7 +332,7 @@ impl Tracker {
                         memo,
                     });
                 }
-                if note.recipient() != self.receiving.change_address.ironwood {
+                if note.recipient() != *self.receiving.change_address.address.ironwood() {
                     found.sent.push(Sent { index, note, memo });
                 }
             }
@@ -389,7 +389,8 @@ impl Receiving {
     /// The watched address that `to` is.
     fn own(&self, to: &orchard::Address) -> Option<AddressIndex> {
         let mut all = std::iter::once(&self.change_address).chain(&self.external);
-        all.find(|own| own.ironwood == *to).map(|own| own.at)
+        all.find(|own| own.address.ironwood() == to)
+            .map(|own| own.at)
     }
 
     /// What the whole tag of an output means, if the account watches for it and it belongs to the
@@ -458,7 +459,8 @@ impl Receiving {
             Scope::External => (&self.ivks[0], self.external.get(at.1 as usize)?),
             Scope::Internal => (&self.ivks[1], &self.change_address),
         };
-        let (note, memo, key) = candidate.receive(ivk, &receiver.kem, &receiver.ironwood)?;
+        let (note, memo, key) =
+            candidate.receive(ivk, &receiver.kem, receiver.address.ironwood())?;
         let index = 0;
         Some((
             Received {
@@ -510,7 +512,7 @@ mod tests {
                 });
             }
             sender.payments.insert(
-                to.ironwood.to_raw_address_bytes(),
+                to.ironwood().to_raw_address_bytes(),
                 Arc::new(history.clone()),
             );
             assert_eq!(

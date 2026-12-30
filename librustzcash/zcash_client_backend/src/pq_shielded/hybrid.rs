@@ -3,7 +3,7 @@
 //! The `hybrid-kem` feature enables this experimental scheme on all networks.
 //! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
-//! A [`ViewingKey`] derives the account's [`HybridAddress`]es. [`propose`] and [`create`] pay
+//! A [`ViewingKey`] derives the account's [`HybridAddress`]es. [`propose`](crate::pq_shielded::propose) and [`create`] pay
 //! one. [`Scanner::plan_block`] selects the transactions to download for all accounts.
 //! Fetch [`BlockPlan::required_txids`], then use [`BlockPlan::scan_and_store`] for sync
 //! or [`BlockPlan::replay`] for stored history. Retry the same block after a failed
@@ -20,6 +20,8 @@ use orchard::{
 };
 use sha2::{Digest, Sha256};
 use zcash_address::unified::hybrid as ua;
+pub use zcash_keys::hybrid::AddressIndex;
+use zcash_keys::hybrid::{HybridReceiver, HybridViewingKey};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputRef};
 use zcash_protocol::{consensus::NetworkType, memo::MemoBytes};
@@ -40,7 +42,7 @@ mod tags;
 mod tests;
 mod tracker;
 
-pub use build::{HybridProposal, create, propose};
+pub use build::create;
 pub use scan::{BlockPlan, Discovery, ScanMode, Scanner};
 pub use tags::{TAG_LEN, Tag, tag};
 pub use tracker::{Found, Received, Sent, Tracker};
@@ -106,9 +108,6 @@ impl Network {
     }
 }
 
-/// The scope and the diversifier index of an address.
-pub type AddressIndex = (Scope, u32);
-
 /// Where an account's change goes.
 const CHANGE: AddressIndex = (Scope::Internal, 0);
 
@@ -116,8 +115,7 @@ const CHANGE: AddressIndex = (Scope::Internal, 0);
 #[derive(Clone, PartialEq, Eq)]
 pub struct HybridAddress {
     network: Network,
-    ironwood: orchard::Address,
-    ek: [u8; EK_LEN],
+    receiver: HybridReceiver,
 }
 
 impl fmt::Debug for HybridAddress {
@@ -133,35 +131,29 @@ impl HybridAddress {
     }
 
     /// Its Ironwood address. A payment to this alone would lack the ML-KEM secret, so pay it with
-    /// [`propose`] only.
+    /// [`propose`](crate::pq_shielded::propose) only.
     pub fn ironwood(&self) -> &orchard::Address {
-        &self.ironwood
+        self.receiver.ironwood()
     }
 
-    /// Its bytes, without the network.
+    /// The receiver bytes without a network prefix.
     pub fn to_bytes(&self) -> [u8; ADDRESS_LEN] {
-        let mut raw = [0; ADDRESS_LEN];
-        raw[..43].copy_from_slice(&self.ironwood.to_raw_address_bytes());
-        raw[43..].copy_from_slice(&self.ek);
-        raw
+        self.receiver.to_bytes()
     }
 
-    /// Reads what [`Self::to_bytes`] makes, or returns `None` if it is not an address that can be
-    /// paid.
+    /// Validates both components of a receiver.
     pub fn from_bytes(network: Network, raw: &[u8; ADDRESS_LEN]) -> Option<Self> {
-        let (ironwood, ek) = raw.split_first_chunk()?;
-        let ek: [u8; EK_LEN] = ek.try_into().ok()?;
-        let ironwood = orchard::Address::from_raw_address_bytes(ironwood).into_option()?;
-        mlkem1024::validate_public_key(&ek.into()).then_some(Self {
+        Some(Self {
             network,
-            ironwood,
-            ek,
+            receiver: HybridReceiver::from_bytes(raw)?,
         })
     }
 
     /// A shielded-only Revision 2 Unified Address for this experiment.
     pub fn encode(&self) -> String {
-        ua::encode(self.network.kind, &self.to_bytes())
+        UnifiedAddress::from_hybrid_ironwood_receiver(self.receiver.clone())
+            .to_zcash_address(self.network.kind)
+            .to_string()
     }
 
     /// Require the hybrid receiver alone and validate both keys before paying.
@@ -170,7 +162,7 @@ impl HybridAddress {
     }
 
     fn kem(&self) -> MlKem1024PublicKey {
-        self.ek.into()
+        (*self.receiver.encapsulation_key()).into()
     }
 }
 
@@ -179,14 +171,17 @@ impl HybridAddress {
 #[derive(Clone)]
 pub struct ViewingKey {
     network: Network,
-    payment: FullViewingKey,
+    key: HybridViewingKey,
 }
 
 impl ViewingKey {
     /// The key of the account whose payments after a key switch `payment` views, see
     /// [`SpendingKeys::payment_viewing_key`].
     pub fn new(network: Network, payment: FullViewingKey) -> Self {
-        Self { network, payment }
+        Self {
+            network,
+            key: HybridViewingKey::new(payment),
+        }
     }
 
     /// The network of its addresses.
@@ -196,7 +191,7 @@ impl ViewingKey {
 
     /// The account's viewing key for ordinary payments after a key switch, which this extends.
     pub fn payment_viewing_key(&self) -> &FullViewingKey {
-        &self.payment
+        self.key.payment_viewing_key()
     }
 
     /// Derive an address at any index for inspection. Issue addresses through
@@ -211,48 +206,29 @@ impl ViewingKey {
     }
 
     fn address_at(&self, at: AddressIndex) -> HybridAddress {
-        self.address_with_key(at, &self.kem(at))
-    }
-
-    fn address_with_key(&self, at: AddressIndex, pair: &MlKem1024KeyPair) -> HybridAddress {
         HybridAddress {
             network: self.network,
-            ironwood: self.payment.address_at(at.1, at.0),
-            ek: *pair.pk(),
+            receiver: self.key.receiver_at(at),
         }
     }
 
-    /// The root of the hybrid keys. It takes the whole viewing key, because an address tells a
-    /// quantum attacker the incoming viewing key, but not the rest.
-    fn root(&self) -> [u8; 32] {
-        blake2b(b"ZakuraIwHybRoot1", &[&self.payment.to_bytes()])
-    }
-
-    /// The ML-KEM keys of an address have nothing in common with those of another.
+    #[cfg(test)]
     fn kem(&self, at: AddressIndex) -> MlKem1024KeyPair {
-        mlkem1024::generate_key_pair(self.kem_seed(at))
-    }
-
-    fn kem_seed(&self, (scope, index): AddressIndex) -> [u8; 64] {
-        let scope = [u8::from(scope == Scope::Internal)];
-        blake2b(
-            b"ZakuraIwDivKemSd",
-            &[&self.root(), &scope, &index.to_le_bytes()],
-        )
+        self.key.kem(at)
     }
 
     fn ivk(&self, scope: Scope) -> PreparedIncomingViewingKey {
-        PreparedIncomingViewingKey::new(&self.payment.to_ivk(scope))
+        PreparedIncomingViewingKey::new(&self.payment_viewing_key().to_ivk(scope))
     }
 
     /// Recovers all that the account sends, its change included.
     fn ovk(&self) -> OutgoingViewingKey {
-        self.payment.to_ovk(Scope::External)
+        self.payment_viewing_key().to_ovk(Scope::External)
     }
 
     /// The secret of the counter that tags the account's change.
     fn change_key(&self) -> [u8; 32] {
-        blake2b(b"ZakuraIwChgTagKy", &[&self.root()])
+        self.key.change_key()
     }
 }
 

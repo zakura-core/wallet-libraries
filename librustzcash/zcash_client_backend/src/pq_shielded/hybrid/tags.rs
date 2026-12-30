@@ -38,8 +38,8 @@ pub(super) fn first_tag(to: &HybridAddress) -> Tag {
     sha256(&[
         b"zcash/ironwood/discovery/v1/first-contact\0",
         &to.network.genesis,
-        &to.ironwood.to_raw_address_bytes(),
-        &key_digest(&to.network, &to.ek),
+        &to.ironwood().to_raw_address_bytes(),
+        &key_digest(&to.network, to.receiver.encapsulation_key()),
     ])
 }
 

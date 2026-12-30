@@ -8,10 +8,8 @@ use zcash_client_backend::{
         PendingIronwoodSpends,
         chain::{BlockSource as _, DeliveredNote},
     },
-    pq_shielded::hybrid::{
-        Found, HybridAddress, HybridProposal, Network, ScanMode, Scanner, Tracker, ViewingKey,
-        create, propose,
-    },
+    pq_shielded::hybrid::{Found, Network, ScanMode, Scanner, Tracker, ViewingKey, create},
+    pq_shielded::{self, Payment, Proposal, Request, propose},
     proto::compact_formats::CompactBlock,
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
 };
@@ -120,12 +118,33 @@ fn a_wallet_spends_its_hybrid_change() {
     let mut sender = Scanner::new(st.wallet().db(), NETWORK).unwrap();
     read_empty(&mut st, &mut sender);
     let bob = view(&bob_keys);
-    let to = HybridAddress::parse(NETWORK, &bob.address(0).encode()).unwrap();
+    let to = bob.address(0).encode();
     let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
-    let review = |st: &Wallet, amount, text| -> HybridProposal<_> {
+    let review = |st: &Wallet, amount, text| -> Proposal<_> {
         let amount = Zatoshis::const_from_u64(amount);
         let db = st.wallet().db();
-        propose(db, &network, account, &to, amount, Some(memo(text)), MIN).unwrap()
+        let payment = Payment::new(
+            to.parse().unwrap(),
+            Some(amount),
+            Some(memo(text)),
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let proposal = propose(
+            db,
+            &network,
+            account,
+            Request::IronwoodPayment(payment),
+            MIN,
+        )
+        .unwrap();
+        let Request::IronwoodPayment(reviewed) = proposal.terms().request() else {
+            panic!()
+        };
+        assert_eq!(reviewed.recipient_address().to_string(), to);
+        proposal
     };
     let balance = |st: &Wallet| {
         let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
@@ -143,6 +162,19 @@ fn a_wallet_spends_its_hybrid_change() {
             assert!(inputs.iter().any(|(note, _)| *note.txid() == first.txid()));
         }
         let tree = store_tree(&mut st);
+        assert!(matches!(
+            pq_shielded::prepare(
+                st.wallet().db(),
+                &network,
+                &spending.viewing_keys().unwrap(),
+                &proposal,
+                &tree,
+                None
+            ),
+            Err(pq_shielded::Error::Invalid(
+                "Delivery must match the reviewed Ironwood receiver"
+            ))
+        ));
         let mut late = Scanner::new(st.wallet().db(), NETWORK).unwrap();
         let tip = st.wallet().chain_height().unwrap().unwrap();
         let last = compact_block(&st, tip.into());

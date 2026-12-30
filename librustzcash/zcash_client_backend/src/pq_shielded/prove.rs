@@ -125,8 +125,8 @@ fn orchard_witness(
 
 /// How a transaction encrypts its Ironwood notes.
 pub trait Delivery {
-    /// Encrypts `note` and `memo`, and makes the payload that goes with them. Returns `None` to
-    /// leave the note to ordinary encryption, which fills the payload with random bytes.
+    /// Encrypts `note` and `memo`, and makes the payload that goes with them. Only padding
+    /// may return `None` to keep ordinary encryption and a random payload.
     ///
     /// The wallet encrypts every note to its recipient with ECDH alone first, but publishes that
     /// only if this returns `None`. Each note has its own randomness and is delivered once, in
@@ -160,6 +160,10 @@ fn redeliver<const N: usize, const M: usize>(
                 return Err(Error::Invalid("The delivery is of another note"));
             }
             (*ciphertexts, *payload) = delivered;
+        } else if cfg!(feature = "hybrid-kem") && !matches!(output.role, OutputRole::Padding) {
+            return Err(Error::Invalid(
+                "Hybrid delivery omitted a payment or change output",
+            ));
         }
     }
     EncryptedJoinSplit::new(joinsplit, payloads).map_err(failed)
