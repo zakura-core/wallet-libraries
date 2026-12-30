@@ -79,6 +79,9 @@ const PAYMENT_NOTES: usize = 3 * JOINSPLIT_NOTES;
 /// The most JoinSplits that one key switch has, each for [`KEY_SWITCH_INPUTS`] old Ironwood notes.
 const KEY_SWITCH_JOINSPLITS: usize = 2;
 
+/// The most old Ironwood notes that one key switch spends.
+const KEY_SWITCH_NOTES: usize = KEY_SWITCH_JOINSPLITS * KEY_SWITCH_INPUTS;
+
 /// The most Orchard proofs that one key switch has beside its JoinSplit, each for
 /// [`KEY_SWITCH_ORCHARD_INPUTS`] old Orchard notes. A third makes the transaction larger than the
 /// 320,000 bytes that nodes relay.
@@ -505,16 +508,15 @@ fn largest_amount(values: &[u64]) -> Option<u64> {
 }
 
 /// Whether notes with these `values`, largest first, cover `amount` only in several payments. One
-/// can send up to `largest` of its notes, which go `size` to a JoinSplit.
+/// can send up to `largest` of its notes, and several send the most with one of these `sizes` each.
 fn needs_several_payments(
     values: &[u64],
     amount: u64,
-    size: usize,
+    sizes: &[usize],
     largest: fn(&[u64]) -> Option<u64>,
 ) -> bool {
-    // Payments of one JoinSplit each send the most, since they have no least part.
-    let all: u64 = values.chunks(size).filter_map(largest).sum();
-    largest(values).unwrap_or(0) < amount && amount <= all
+    let all = |size: &usize| values.chunks(*size).filter_map(largest).sum::<u64>();
+    largest(values).unwrap_or(0) < amount && sizes.iter().any(|size| amount <= all(size))
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
@@ -709,12 +711,15 @@ fn select<D: InputSource>(
         return Ok(notes);
     }
     let several = match request {
+        // Payments of one JoinSplit each send the most, since they have no least part.
         Request::IronwoodPayment(payment) => payment.amount().is_some_and(|amount| {
-            needs_several_payments(&held, amount.into(), JOINSPLIT_NOTES, largest_amount)
+            needs_several_payments(&held, amount.into(), &[JOINSPLIT_NOTES], largest_amount)
         }),
+        // Here full ones do, since a second JoinSplit costs less than another transaction. Ones
+        // of one JoinSplit do if the fee leaves the first of two too little to pay its part.
         Request::KeySwitchPayment(payment) => payment.amount().is_some_and(|amount| {
-            let largest = largest_switched_amount;
-            needs_several_payments(&held, amount.into(), KEY_SWITCH_INPUTS, largest)
+            let sizes = [KEY_SWITCH_NOTES, KEY_SWITCH_INPUTS];
+            needs_several_payments(&held, amount.into(), &sizes, largest_switched_amount)
         }),
         _ => false,
     };
@@ -1531,13 +1536,14 @@ mod tests {
         let notes = [[100_000; 15].as_slice(), &[17_000; 10]].concat();
         assert_eq!(largest_amount(&notes), Some(1_260_000));
         for (amount, several) in [(1_260_000, false), (1_270_000, true), (1_270_001, false)] {
-            let needed = needs_several_payments(&notes, amount, JOINSPLIT_NOTES, largest_amount);
+            let sizes = &[JOINSPLIT_NOTES];
+            let needed = needs_several_payments(&notes, amount, sizes, largest_amount);
             assert_eq!(needed, several);
         }
         assert!(!needs_several_payments(
             &[],
             1,
-            JOINSPLIT_NOTES,
+            &[JOINSPLIT_NOTES],
             largest_amount
         ));
     }
@@ -1588,11 +1594,24 @@ mod tests {
         ] {
             assert_eq!(largest_switched_amount(&notes), largest);
         }
-        for (amount, several) in [(20 * ZEC, true), (25 * ZEC, false), (ZEC, false)] {
-            let largest = largest_switched_amount;
-            let needed = needs_several_payments(&[ZEC; 25], amount, KEY_SWITCH_INPUTS, largest);
-            assert_eq!(needed, several);
+        let sizes = [KEY_SWITCH_NOTES, KEY_SWITCH_INPUTS];
+        let several = |notes: &[u64], amount| {
+            needs_several_payments(notes, amount, &sizes, largest_switched_amount)
+        };
+        // One of 20 notes and one of five send the most: two of ten cost another 48,000.
+        let most = 25 * ZEC - 192_000 - 120_000;
+        for (amount, needed) in [
+            (20 * ZEC, true),
+            (most, true),
+            (most + 1, false),
+            (ZEC, false),
+        ] {
+            assert_eq!(several(&[ZEC; 25], amount), needed);
         }
+        // One fee of two JoinSplits leaves the first too little to pay, so each ten go alone.
+        let small = [[19_700; 10], [19_000; 10]].concat();
+        assert_eq!(largest_switched_amount(&small), Some(77_000));
+        assert!(several(&small, 147_000) && !several(&small, 147_001));
     }
 
     /// The first JoinSplit takes in the Orchard notes and pays the whole fee.
