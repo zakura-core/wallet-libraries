@@ -94,7 +94,7 @@ impl Block {
 /// The ends of the Ironwood payloads of a transaction.
 fn tails_of(tx: &Transaction) -> Vec<Tail> {
     let end = |payload: &[u8]| *payload.last_chunk().expect("a payload is longer");
-    tx.ironwood_opaque_payloads().map(|p| end(p)).collect()
+    tx.ironwood_opaque_payloads().map(end).collect()
 }
 
 /// What a faucet claim paid.

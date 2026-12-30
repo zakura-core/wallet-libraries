@@ -144,6 +144,17 @@ impl Round {
             Self::Restored => "payment after a restore",
         }
     }
+
+    /// What each wallet pays, if that does not depend on its notes.
+    fn amount(self) -> Option<u64> {
+        match self {
+            Self::First => Some(TAZ / 2),
+            Self::Again => Some(TAZ / 4),
+            Self::Ordinary => Some(TAZ / 16),
+            Self::Restored => Some(TAZ / 8),
+            Self::Shield | Self::SpendReceived => None,
+        }
+    }
 }
 
 /// Which implementation a wallet uses.
@@ -163,6 +174,13 @@ fn restore(kind: Kind, seed: &Seed, start: &ChainState) -> Result<Box<dyn Wallet
         Kind::Library => Box::new(Library::restore(seed, start)?),
         Kind::Mini => Box::new(Mini::restore(seed, start)?),
     })
+}
+
+/// All that a wallet knows of its payments, and the notes that it can spend.
+type Known = (BTreeSet<Entry>, BTreeSet<Coin>);
+
+fn found(wallet: &mut dyn Wallet) -> Result<Known> {
+    Ok((wallet.history(), coins(wallet.db())?))
 }
 
 struct Run {
@@ -213,10 +231,15 @@ impl Run {
     async fn round(&mut self, round: Round) -> Result<()> {
         if !self.journal.state.sent.contains_key(round.name()) {
             if round == Round::Restored {
-                self.wallets = self.fresh(USED, &self.blocks[0].prior)?;
-                for wallet in &mut self.wallets {
-                    wallet.scan(&self.blocks, Scan::Tags)?;
+                let mut restored = self.fresh(USED, &self.blocks[0].prior)?;
+                for (new, old) in restored.iter_mut().zip(&mut self.wallets) {
+                    new.scan(&self.blocks, Scan::Tags)?;
+                    ensure!(
+                        found(new.as_mut())? == found(old.as_mut())?,
+                        "A restored wallet found something else than it knew before"
+                    );
                 }
+                self.wallets = restored;
             }
             let mut sent = vec![];
             for from in 0..2 {
@@ -283,9 +306,10 @@ impl Run {
         let memo = format!("{}: {}", NAMES[from], round.name());
         match round {
             Round::Shield => wallet::shield(wallet.db(), &self.seeds[from], &funding, &tree),
-            Round::First => wallet.pay(&address, TAZ / 2, &memo, &tree),
-            Round::Again => wallet.pay(&address, TAZ / 4, &memo, &tree),
-            Round::Restored => wallet.pay(&address, TAZ / 8, &memo, &tree),
+            Round::First | Round::Again | Round::Restored => {
+                let amount = round.amount().context("No amount")?;
+                wallet.pay(&address, amount, &memo, &tree)
+            }
             Round::SpendReceived => {
                 let coins = coins(wallet.db())?;
                 let sum = |hybrid| -> u64 {
@@ -298,7 +322,8 @@ impl Run {
             }
             Round::Ordinary => {
                 let (seed, to) = (&self.seeds[from], &self.seeds[to]);
-                wallet::pay_ordinary(wallet.db(), seed, to, TAZ / 16, &tree)
+                let amount = round.amount().context("No amount")?;
+                wallet::pay_ordinary(wallet.db(), seed, to, amount, &tree)
             }
         }
     }
@@ -312,16 +337,19 @@ impl Run {
 
     /// Restores every wallet from its seed with each implementation and each scan, compares what
     /// they find, and checks what the run was for.
-    fn verify(&self) -> Result<serde_json::Value> {
-        type Restored = (BTreeSet<Entry>, BTreeSet<Coin>);
-        let mut all: BTreeMap<(usize, Kind, Scan), Restored> = BTreeMap::new();
+    fn verify(&mut self) -> Result<serde_json::Value> {
+        // What the wallets that made the payments know. There are none if this run sends nothing.
+        let mut live = vec![];
+        for wallet in &mut self.wallets {
+            live.push(found(wallet.as_mut())?);
+        }
+        let mut all: BTreeMap<(usize, Kind, Scan), Known> = BTreeMap::new();
         for who in 0..2 {
             for kind in KINDS {
                 for how in [Scan::Full, Scan::Tags] {
                     let mut wallet = restore(kind, &self.seeds[who], &self.blocks[0].prior)?;
                     wallet.scan(&self.blocks, how)?;
-                    let found = (wallet.history(), coins(wallet.db())?);
-                    all.insert((who, kind, how), found);
+                    all.insert((who, kind, how), found(wallet.as_mut())?);
                 }
             }
         }
@@ -338,7 +366,7 @@ impl Run {
                     bytes += block.lengths.values().sum::<usize>();
                     wallet.scan(&[block], Scan::Tags)?;
                 }
-                let found = (wallet.history(), coins(wallet.db())?);
+                let found = found(wallet.as_mut())?;
                 fetching_is_enough &= found == all[&(who, KINDS[0], Scan::Full)];
                 fetching.push(json!({ "account": NAMES[who], "wallet": kind,
                     "transactions": count, "transaction_bytes": bytes }));
@@ -375,7 +403,9 @@ impl Run {
                             value.filter(|_| found.next().is_none())
                         };
                         let sent = one(tx.from, "sent");
-                        sent.is_some() && sent == one(1 - tx.from, "received at 0")
+                        let intended = |value| round.amount().is_none_or(|amount| amount == value);
+                        sent.is_some_and(|(_, value)| intended(value))
+                            && sent == one(1 - tx.from, "received at 0")
                     })
             })
         };
@@ -387,10 +417,18 @@ impl Run {
             "2. Repeat payments are found by their channel tags",
             delivered(Round::Again, Scan::Tags) && delivered(Round::SpendReceived, Scan::Tags),
         );
+        // What each wallet could spend when both had spent a received note.
+        let end = self.end_of(Round::SpendReceived);
+        let mut after = vec![];
+        for seed in &self.seeds {
+            let mut wallet = restore(KINDS[0], seed, &self.blocks[0].prior)?;
+            wallet.scan(&self.blocks[..end], Scan::Full)?;
+            after.push(coins(wallet.db())?);
+        }
         check(
             "3. Each wallet spends a hybrid note that it received, and gets hybrid change",
             (0..2).all(|who| {
-                let (history, coins) = of(who, Scan::Full);
+                let (history, coins) = (&of(who, Scan::Full).0, &after[who]);
                 let spends = self.txids_of(Round::SpendReceived, who);
                 let early = [Round::First, Round::Again].map(|r| self.journal.txids(r));
                 let mut received = history.iter().filter(|e| {
@@ -406,7 +444,9 @@ impl Run {
         );
         check(
             "4. Restored from their seeds, both wallets find the same and pay again",
-            same(Scan::Full, USED[1]) && delivered(Round::Restored, Scan::Tags),
+            same(Scan::Full, USED[1])
+                && delivered(Round::Restored, Scan::Tags)
+                && (live.iter().enumerate()).all(|(who, live)| live == of(who, Scan::Full)),
         );
         check(
             "4. No tag is used twice",
@@ -419,11 +459,6 @@ impl Run {
             "5. Each implementation restores the other's account",
             KINDS.iter().all(|&kind| same(Scan::Full, kind)),
         );
-        let ordinary = self.journal.txids(Round::Ordinary);
-        let until = self.blocks.iter().position(|block| {
-            let mined = block.compact.vtx.iter().map(|tx| tx.txid().to_string());
-            mined.filter(|id| ordinary.contains(id)).count() > 0
-        });
         let hybrid: BTreeSet<_> = [
             Round::First,
             Round::Again,
@@ -433,10 +468,9 @@ impl Run {
         .iter()
         .flat_map(|round| self.journal.txids(*round))
         .collect();
-        let mut plain = until.is_some();
+        let end = self.end_of(Round::Ordinary);
+        let mut plain = end > 0;
         for who in 0..2 {
-            // The payments of this round can be in two blocks.
-            let end = until.map_or(0, |at| (at + 3).min(self.blocks.len()));
             let found = ordinary_coins(&self.seeds[who], &self.blocks[..end])?;
             let other = self.txids_of(Round::Ordinary, 1 - who);
             plain &= found
@@ -481,6 +515,16 @@ impl Run {
             "transactions": sent.collect::<serde_json::Map<_, _>>(),
             "wallets": [found(0), found(1)],
         }))
+    }
+
+    /// The number of blocks up to the last one with a transaction of `round`.
+    fn end_of(&self, round: Round) -> usize {
+        let ids = self.journal.txids(round);
+        let of_round = |block: &Block| {
+            let mut mined = block.compact.vtx.iter().map(|tx| tx.txid().to_string());
+            mined.any(|id| ids.contains(&id))
+        };
+        (self.blocks.iter().rposition(of_round)).map_or(0, |last| last + 1)
     }
 
     fn txids_of(&self, round: Round, from: usize) -> BTreeSet<String> {
