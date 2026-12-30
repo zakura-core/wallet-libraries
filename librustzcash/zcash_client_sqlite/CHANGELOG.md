@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Hybrid sends wait for the scanner to confirm a payment or a conflicting spend.
+  Rewinding the confirming block makes the wallet check the payment again.
+
 - Require fresh hybrid payloads for blocks reopened after adding a switched viewing key or discovering more addresses.
 
 - When a newer block was scanned first, rescan it if a later spend link reveals a missing hybrid payment.

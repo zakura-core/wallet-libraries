@@ -2126,8 +2126,10 @@ pub trait HybridHistory: HybridAddressStore {
 /// Storage required to check for a pending payment before a hybrid send.
 #[cfg(feature = "orchard")]
 pub trait PendingIronwoodSpends: WalletRead {
-    /// Returns unmined transactions spending this account's Ironwood notes, including
-    /// expired transactions. A rollback can make an expired transaction valid again.
+    /// Returns transactions spending this account's Ironwood notes for which the
+    /// scanner has seen neither the transaction nor a conflicting spend on the
+    /// current chain. A reported mining height alone does not settle a payment.
+    /// Include expired transactions and reconsider conflicts after a rollback.
     fn get_unmined_ironwood_spends(
         &self,
         account: Self::AccountId,

@@ -709,12 +709,18 @@ pub(crate) fn get_unmined_ironwood_spends(
     conn: &Connection,
     account: AccountUuid,
 ) -> Result<Vec<zcash_protocol::TxId>, SqliteClientError> {
+    // A mining status can arrive before the scanner sees the payment. The spend
+    // journal follows scans and rewinds. Once any input appears there, either
+    // this transaction was scanned or another transaction spent that input.
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT t.txid FROM ironwood_received_note_spends s
+        "SELECT t.txid FROM ironwood_received_note_spends s
          JOIN transactions t ON t.id_tx = s.transaction_id
          JOIN ironwood_received_notes n ON n.id = s.ironwood_received_note_id
          JOIN accounts a ON a.id = n.account_id
-         WHERE a.uuid = ?1 AND t.mined_height IS NULL",
+         LEFT JOIN ironwood_spend_journal_nullifiers j ON j.nf = n.nf
+         WHERE a.uuid = ?1
+         GROUP BY t.id_tx
+         HAVING COUNT(j.nf) = 0",
     )?;
     let ids = stmt.query_map([account.0], |row| {
         Ok(zcash_protocol::TxId::from_bytes(row.get(0)?))

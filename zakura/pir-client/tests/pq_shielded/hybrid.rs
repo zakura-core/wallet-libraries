@@ -1231,3 +1231,67 @@ fn regular_payment_can_use_a_hybrid_note_before_enhancement() {
     assert_eq!(db.transaction_enhancement_work().unwrap(), pending);
     assert!(db.get_transaction(tx.txid()).unwrap().is_none());
 }
+
+fn rewound_spend() -> (Wallet, zcash_protocol::TxId, orchard::note::Nullifier) {
+    let mut st = ready_wallet();
+    let (receipt, note) = payment_pair(&st, 0);
+    let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
+    let (spend, _) = mixed_payment(&st, 1, Payment::SentWithoutChange(nf), false);
+    let (first, _) = st.generate_next_block_from_tx(1, &receipt);
+    let (tip, _) = st.generate_next_block_from_tx(1, &spend);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(first, 2);
+    assert!(
+        st.wallet()
+            .db()
+            .get_transaction(spend.txid())
+            .unwrap()
+            .is_none()
+    );
+    st.truncate_to_height(first);
+    let account = st.test_account().unwrap().id();
+    assert_eq!(
+        st.wallet()
+            .db()
+            .get_unmined_ironwood_spends(account)
+            .unwrap(),
+        [spend.txid()]
+    );
+    (st, spend.txid(), nf)
+}
+
+#[test]
+fn pending_spend_waits_for_scan_after_mined_status() {
+    use zcash_client_backend::data_api::TransactionStatus;
+
+    let (mut st, id, _) = rewound_spend();
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    let tip = db.get_max_height_hash().unwrap().unwrap();
+    db.set_transaction_status(id, TransactionStatus::Mined(tip.0 + 1))
+        .unwrap();
+    assert_eq!(db.get_max_height_hash().unwrap(), Some(tip));
+    assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
+}
+
+#[test]
+fn pending_spend_waits_again_when_a_conflicting_spend_is_rewound() {
+    let (mut st, id, nf) = rewound_spend();
+    let account = st.test_account().unwrap().id();
+    let (other, _) = mixed_payment(&st, 2, Payment::SentWithoutChange(nf), false);
+    let (height, _) = st.generate_next_block_from_tx(1, &other);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet().db();
+    assert!(db.get_transaction(id).unwrap().is_none());
+    assert!(db.get_unmined_ironwood_spends(account).unwrap().is_empty());
+
+    st.truncate_to_height(height - 1);
+    let pending = st
+        .wallet()
+        .db()
+        .get_unmined_ironwood_spends(account)
+        .unwrap();
+    assert!(pending.contains(&id));
+    assert!(pending.contains(&other.txid()));
+}
