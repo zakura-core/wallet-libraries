@@ -40,7 +40,7 @@ pub struct BlockId {
 /// returned to include only data relevant to the requested pool types. Clients MUST
 /// verify server support before setting `poolTypes`, and MUST check
 /// `LightdInfo.pqCompactSupport` before naming `PQ_TRANSPARENT` and
-/// `LightdInfo.ironwoodOpaquePayloadSupport` before naming
+/// `LightdInfo.ironwoodJoinSplitPayloadSupport` before naming
 /// `IRONWOOD_OPAQUE_PAYLOADS`.
 /// Clients scanning Orchard or Ironwood spends after NU9 MUST check
 /// `LightdInfo.pqShieldedSupport` before treating empty
@@ -179,9 +179,12 @@ pub struct LightdInfo {
     /// true if compact RPCs extract v7 PQ shielded operations, including `CompactTx.orchardSpendNullifiers` and `CompactTx.ironwoodSpendNullifiers`
     #[prost(bool, tag = "21")]
     pub pq_shielded_support: bool,
-    /// true iff compact RPCs have verified complete payload coverage and populate `CompactTx.ironwoodOpaquePayloads` and `CompactBlock.ironwoodOpaquePayloadsIncluded`
+    /// True iff the server has verified complete coverage for the heights it
+    /// serves and can return full 1,690-byte payloads for v7 Ironwood variant-1
+    /// JoinSplit outputs, including the range inclusion markers. Clients MUST
+    /// check this flag before scanning, even if the range may have no outputs.
     #[prost(bool, tag = "22")]
-    pub ironwood_opaque_payload_support: bool,
+    pub ironwood_join_split_payload_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -398,11 +401,11 @@ pub enum PoolType {
     /// Clients MUST check `pqCompactSupport`.
     PqTransparent = 5,
     /// Selects `CompactTx.ironwoodOpaquePayloads` only.
-    /// If `LightdInfo.ironwoodOpaquePayloadSupport` is false (or payload coverage
+    /// If `LightdInfo.ironwoodJoinSplitPayloadSupport` is false (or payload coverage
     /// is incomplete for served heights), `GetBlockRange` and `GetMempoolTx`
     /// MUST return `UNIMPLEMENTED` when the request includes
     /// `IRONWOOD_OPAQUE_PAYLOADS`. Ignored by `GetBlockRangeNullifiers`.
-    /// Clients MUST check `LightdInfo.ironwoodOpaquePayloadSupport` and verify
+    /// Clients MUST check `LightdInfo.ironwoodJoinSplitPayloadSupport` and verify
     /// `CompactBlock.ironwoodOpaquePayloadsIncluded` on every returned range block.
     IronwoodOpaquePayloads = 6,
 }
@@ -584,7 +587,7 @@ pub mod compact_tx_streamer_client {
         /// `CompactTx.ironwoodSpendNullifiers` when `LightdInfo.pqShieldedSupport`
         /// is true; clients MUST check that flag before treating empty lists as
         /// complete.
-        /// Unary `GetBlock` does NOT include `ironwoodOpaquePayloads` by default;
+        /// Unary `GetBlock` does NOT include `ironwoodOpaquePayloads`;
         /// callers use `GetBlockRange` with `[IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS]`.
         /// This differs from `GetBlockRange`, which supports filtering by pool type and
         /// defaults to returning only shielded (Sapling, Orchard, and Ironwood)
@@ -667,6 +670,13 @@ pub mod compact_tx_streamer_client {
         ///
         /// If range.start <= range.end, blocks are returned increasing height order;
         /// otherwise blocks are returned in decreasing height order.
+        ///
+        /// For a full Ironwood scan, request both `IRONWOOD` and
+        /// `IRONWOOD_OPAQUE_PAYLOADS` after checking `pqShieldedSupport` and
+        /// `ironwoodJoinSplitPayloadSupport`. Before advancing the scan position,
+        /// clients MUST verify every requested height in order, chain continuity,
+        /// the inclusion marker on every block, the bundle variant and payload
+        /// counts and lengths for each transaction, and successful stream completion.
         pub async fn get_block_range(
             &mut self,
             request: impl tonic::IntoRequest<super::BlockRange>,
@@ -707,7 +717,7 @@ pub mod compact_tx_streamer_client {
         /// included.
         /// Implementations MUST ignore `PoolType::TRANSPARENT`,
         /// `PoolType::PQ_TRANSPARENT`, and `PoolType::IRONWOOD_OPAQUE_PAYLOADS`, even
-        /// when `pqCompactSupport` or `ironwoodOpaquePayloadSupport` is false.
+        /// when `pqCompactSupport` or `ironwoodJoinSplitPayloadSupport` is false.
         ///
         /// Note: this method is deprecated; use `GetBlockRange` with the
         /// appropriate `poolTypes` instead.
