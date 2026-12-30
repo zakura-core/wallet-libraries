@@ -926,6 +926,88 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
     );
 }
 
+/// Scans `limit` blocks from `height` as a wallet that did not download the payloads.
+fn scan_without_payloads(
+    st: &mut Wallet,
+    height: BlockHeight,
+    limit: usize,
+    prior: &chain::ChainState,
+) {
+    let params = *st.network();
+    let mut ordinary = blocks(st, height, limit);
+    for block in &mut ordinary.0 {
+        block.ironwood_opaque_payloads_included = false;
+        for tx in &mut block.vtx {
+            tx.ironwood_opaque_payloads.clear();
+        }
+    }
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&params, &ordinary, db, height, prior, limit).unwrap();
+}
+
+#[tokio::test]
+async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    scan_without_payloads(&mut st, height, 1, &prior);
+    assert_eq!(receipt_count(&st, &tx), 1);
+
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let applied = enhance_public(&params, NETWORK, db, async |_, _| Ok::<_, ()>(tx.clone())).await;
+    assert_eq!(applied.unwrap(), 1);
+
+    db.queue_blocks_without_payloads().unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
+    let db = st.wallet_mut().db_mut();
+    let applied = enhance_public(&params, NETWORK, db, async |_, _| {
+        Err::<zcash_primitives::transaction::Transaction, _>("asked for a saved transaction")
+    })
+    .await;
+    assert_eq!(applied.unwrap(), 1);
+    for index in 0..2 {
+        let note = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
+        assert!(st.wallet().get_memo(note).unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_reorg_during_a_rescan_for_payloads_is_reported_for_a_rewind() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(1);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let first = prior.block_height() + 1;
+    for _ in 0..4 {
+        st.generate_empty_block();
+    }
+    let tip = first + 3;
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    scan_without_payloads(&mut st, first, 4, &prior);
+    let db = st.wallet_mut().db_mut();
+    assert!(db.suggest_scan_ranges().unwrap().is_empty());
+    db.queue_blocks_without_payloads().unwrap();
+
+    // Another block replaces the last one that the wallet stored.
+    let mut replaced = blocks(&st, first, 4);
+    replaced.0[3].hash = vec![9; 32];
+    let params = *st.network();
+    let db = st.wallet_mut().db_mut();
+    let result = chain::scan_cached_blocks(&params, &replaced, db, first, &prior, 4);
+    assert!(matches!(
+        result,
+        Err(chain::error::Error::Scan(e)) if e.is_continuity_error() && e.at_height() == tip
+    ));
+}
+
 #[tokio::test]
 async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() {
     use transparent::{

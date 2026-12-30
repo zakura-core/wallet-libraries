@@ -722,7 +722,11 @@ where
         Some(from_height),
         Some(limit),
         |block| {
-            blocks.push(DecryptedBlock::new(params, block));
+            blocks.push(DecryptedBlock::new(
+                params,
+                block,
+                scanning_keys.read_payloads(),
+            ));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -840,6 +844,16 @@ struct RangeKeys<A> {
     registered: HashMap<A, orchard::keys::FullViewingKey>,
 }
 
+impl<A> RangeKeys<A> {
+    /// Whether some key can open hybrid payments.
+    fn read_payloads(&self) -> bool {
+        #[cfg(feature = "orchard")]
+        return !self.registered.is_empty();
+        #[cfg(not(feature = "orchard"))]
+        false
+    }
+}
+
 /// The encoding of each account's unified and switched viewing keys, to compare.
 type EncodedKeys<AccountId> = HashMap<AccountId, (String, Option<[u8; 96]>)>;
 
@@ -928,11 +942,15 @@ struct DecryptedBlock {
 }
 
 impl DecryptedBlock {
-    fn new<ParamsT: consensus::Parameters>(params: &ParamsT, block: &CompactBlock) -> Self {
+    /// `_payloads` is whether some key reads the payloads, which are not kept otherwise.
+    fn new<ParamsT: consensus::Parameters>(
+        params: &ParamsT,
+        block: &CompactBlock,
+        _payloads: bool,
+    ) -> Self {
         DecryptedBlock {
             #[cfg(feature = "orchard")]
-            payload_block: block
-                .ironwood_opaque_payloads_included
+            payload_block: (_payloads && block.ironwood_opaque_payloads_included)
                 .then(|| prost::Message::encode_to_vec(block)),
             hash: block.hash(),
             zip212_enforcement: zip212_enforcement(params, block.height()),
@@ -970,7 +988,11 @@ where
         Some(from_height),
         Some(limit),
         |block| {
-            decrypted_blocks.push(DecryptedBlock::new(params, block));
+            decrypted_blocks.push(DecryptedBlock::new(
+                params,
+                block,
+                scanning_keys.read_payloads(),
+            ));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -1017,9 +1039,13 @@ enum ScanPass<AccountId> {
     Stale,
 }
 
-/// The wallet error with which [`scan_with_runners`] stops reading the block source at a
-/// block whose decryption the runners do not hold.
-struct StaleDecryption;
+/// Why [`scan_with_runners`] stops reading the block source.
+enum ScanStopped<E> {
+    /// The runners do not hold the decryption of this block.
+    StaleDecryption,
+    /// Reading the wallet failed.
+    Wallet(E),
+}
 
 /// The scanning half of [`scan_blocks`], with the blocks' trial decryption optionally already
 /// queued on `runners`.
@@ -1049,9 +1075,10 @@ where
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
+    let stored_tip = data_db.get_max_height_hash().map_err(Error::Wallet)?;
     #[cfg(feature = "orchard")]
     let mut hybrid = super::HybridScan {
-        tip: data_db.get_max_height_hash().map_err(Error::Wallet)?,
+        tip: stored_tip,
         keys: scanning_keys.registered.clone(),
         issued: data_db.hybrid_address_counts().map_err(Error::Wallet)?,
         discovered: HashMap::new(),
@@ -1084,14 +1111,31 @@ where
 
     let mut scanned_blocks = vec![];
     let mut scan_summary = ScanSummary::for_range(from_height..from_height);
-    let read = block_source.with_blocks::<_, StaleDecryption>(
+    let read = block_source.with_blocks::<_, ScanStopped<DbT::Error>>(
         Some(from_height),
         Some(limit),
         |block: &CompactBlock| {
             if decrypted_blocks.is_some_and(|decrypted| {
-                decrypted.get(scanned_blocks.len()) != Some(&DecryptedBlock::new(params, block))
+                decrypted.get(scanned_blocks.len())
+                    != Some(&DecryptedBlock::new(
+                        params,
+                        block,
+                        scanning_keys.read_payloads(),
+                    ))
             }) {
-                return Err(Error::Wallet(StaleDecryption));
+                return Err(Error::Wallet(ScanStopped::StaleDecryption));
+            }
+            // A rescan can start below a block that a reorg replaced, so the first block's link
+            // to its parent does not show the reorg. Report it here, so that the caller rewinds.
+            if stored_tip.is_some_and(|(tip, _)| block.height() <= tip)
+                && data_db
+                    .get_block_hash(block.height())
+                    .map_err(|e| Error::Wallet(ScanStopped::Wallet(e)))?
+                    .is_some_and(|stored| stored != block.hash())
+            {
+                return Err(Error::Scan(crate::scanning::ScanError::PrevHashMismatch {
+                    at_height: block.height(),
+                }));
             }
 
             scan_summary.scanned_range.end = block.height() + 1;
@@ -1187,7 +1231,8 @@ where
     );
     match read {
         Ok(()) => {}
-        Err(Error::Wallet(StaleDecryption)) => return Ok(ScanPass::Stale),
+        Err(Error::Wallet(ScanStopped::StaleDecryption)) => return Ok(ScanPass::Stale),
+        Err(Error::Wallet(ScanStopped::Wallet(e))) => return Err(Error::Wallet(e)),
         Err(Error::BlockSource(e)) => return Err(Error::BlockSource(e)),
         Err(Error::Scan(e)) => return Err(Error::Scan(e)),
     }

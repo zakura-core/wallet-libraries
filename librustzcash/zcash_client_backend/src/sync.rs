@@ -233,6 +233,9 @@ where
     // 5) Get the suggested scan ranges from the wallet database
     let mut scan_ranges = db_data.suggest_scan_ranges().map_err(Error::Wallet)?;
 
+    // Whether the server sent every block that was asked for.
+    let mut complete = true;
+
     // Store the handles to cached block deletions (which we spawn into separate
     // tasks to allow us to continue downloading and scanning other ranges).
     let mut block_deletions = vec![];
@@ -246,7 +249,7 @@ where
             Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                 // Download the blocks in `scan_range` into the block source,
                 // overwriting any existing blocks in this range.
-                download_blocks(client, params, db_cache, scan_range, options).await?;
+                complete &= download_blocks(client, params, db_cache, scan_range, options).await?;
 
                 let chain_state =
                     download_chain_state(client, scan_range.block_range().start - 1).await?;
@@ -301,7 +304,7 @@ where
         })
     }) {
         // Download the blocks in `scan_range` into the block source.
-        download_blocks(client, params, db_cache, &scan_range, options).await?;
+        complete &= download_blocks(client, params, db_cache, &scan_range, options).await?;
 
         let chain_state = download_chain_state(client, scan_range.block_range().start - 1).await?;
 
@@ -328,8 +331,10 @@ where
         deletion.await.map_err(Error::Cache)?;
     }
     // Discovering another hybrid address can reopen a range we already visited
-    // at the same or a lower priority. Drain that work before reporting completion.
+    // at the same or a lower priority. Drain that work before reporting completion, unless
+    // the server left blocks out: asking again at once could repeat without end.
     Ok(options.fetch_payloads()
+        && complete
         && !db_data
             .suggest_scan_ranges()
             .map_err(Error::Wallet)?
@@ -438,6 +443,7 @@ where
     Ok(())
 }
 
+/// Returns whether the server sent the whole range.
 #[cfg(feature = "sync")]
 async fn download_blocks<ChT, CaT, DbErr, TrErr>(
     client: &mut CompactTxStreamerClient<ChT>,
@@ -445,7 +451,7 @@ async fn download_blocks<ChT, CaT, DbErr, TrErr>(
     db_cache: &CaT,
     scan_range: &ScanRange,
     options: SyncOptions,
-) -> Result<(), Error<CaT::Error, DbErr, TrErr>>
+) -> Result<bool, Error<CaT::Error, DbErr, TrErr>>
 where
     ChT: GrpcService<TonicBody>,
     ChT::Error: Into<StdError>,
@@ -481,13 +487,14 @@ where
     };
     let stream = client.get_block_range(range).await?.into_inner();
     let compact_blocks = payloads::receive(stream, heights, payloads).await?;
+    let complete = compact_blocks.len() == scan_range.len();
 
     db_cache
         .insert(compact_blocks)
         .await
         .map_err(Error::Cache)?;
 
-    Ok(())
+    Ok(complete)
 }
 
 #[cfg(feature = "sync")]

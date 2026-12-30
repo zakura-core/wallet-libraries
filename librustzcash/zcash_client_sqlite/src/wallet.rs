@@ -5843,6 +5843,37 @@ pub(crate) fn queue_tx_retrieval(
     Ok(())
 }
 
+/// Queues transactions whose full data is saved but in which a scan has since found a note without
+/// its memo, as a rescan with hybrid payloads does. Enhancement reads the saved data.
+#[cfg(feature = "orchard")]
+pub(crate) fn queue_saved_transactions_without_memos(
+    conn: &rusqlite::Transaction<'_>,
+    txids: impl Iterator<Item = TxId>,
+) -> Result<(), SqliteClientError> {
+    let generation = transparent_ledger::capture_policy_generation(conn)?;
+    // In the private mode this row waits, since that mode never lists it as public work.
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO tx_retrieval_queue (txid, query_type, policy_generation)
+         SELECT t.txid, :enhancement, :generation FROM transactions t
+         WHERE t.txid = :txid AND t.raw IS NOT NULL
+         AND EXISTS (
+            SELECT 1 FROM ironwood_received_notes n
+            WHERE n.transaction_id = t.id_tx AND n.memo IS NULL
+         )
+         ON CONFLICT (txid, query_type) DO NOTHING",
+    )?;
+    for txid in txids {
+        stmt.execute(named_params! {
+            ":txid": txid.as_ref(),
+            ":enhancement": TxQueryType::Enhancement.code(),
+            ":generation": i64::try_from(generation).map_err(|_| {
+                SqliteClientError::CorruptedData("policy_generation does not fit i64".into())
+            })?,
+        })?;
+    }
+    Ok(())
+}
+
 /// Records that the wallet must query by txid in order to learn the mined status of a
 /// transaction. The entry is durable across mined states so that it can become active again
 /// following a chain rewind.

@@ -11,6 +11,8 @@ and this library adheres to Rust's notion of
 
 - Rescan NU9 blocks that were read without hybrid payloads once sync downloads payloads.
 
+- Show the memo of a hybrid payment that is found after its transaction was saved.
+
 - Hybrid payments reserve the SQLite writer while checking for concurrent scans and sends and saving the transaction.
 
 - Scans recognize Ironwood payments without change even when a mining report or

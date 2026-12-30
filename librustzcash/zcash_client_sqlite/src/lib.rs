@@ -3886,12 +3886,14 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
 
         #[cfg(feature = "orchard")]
         if let Some(scan) = blocks.first().and_then(|block| block.hybrid_scan()) {
-            if self.get_max_height_hash()? != scan.tip
-                || self.get_switched_ironwood_keys()? != scan.keys
-                || self.hybrid_address_counts()? != scan.issued
-                || self
-                    .get_block_hash(from_state.block_height())?
-                    .is_some_and(|hash| hash != from_state.block_hash())
+            // Without a key the scan looked for no hybrid payment, so only a new key matters.
+            if self.get_switched_ironwood_keys()? != scan.keys
+                || !scan.keys.is_empty()
+                    && (self.get_max_height_hash()? != scan.tip
+                        || self.hybrid_address_counts()? != scan.issued
+                        || self
+                            .get_block_hash(from_state.block_height())?
+                            .is_some_and(|hash| hash != from_state.block_hash()))
             {
                 return Err(SqliteClientError::BadAccountData(
                     "Chain, keys or issued addresses changed during scanning. Retry the range."
@@ -3968,6 +3970,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                 rusqlite::params![u32::from(height), hash.0],
             )?;
         }
+        #[cfg(feature = "orchard")]
+        wallet::queue_saved_transactions_without_memos(
+            self.conn.0,
+            compact.iter().map(|(txid, ..)| *txid),
+        )?;
         #[cfg(feature = "orchard")]
         for (txid, height, hash, bytes) in compact {
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
