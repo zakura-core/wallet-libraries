@@ -31,6 +31,11 @@ pub struct DiscoverySession<A> {
 impl<A: Copy + Eq + Hash> DiscoverySession<A> {
     /// Goes on from the blocks that the wallet has searched, by tag or in full. Returns `None` if
     /// the wallet has no hybrid address.
+    ///
+    /// Restore the number of issued addresses from a backup before this, as before any replay. See
+    /// [`HybridAddressStore::retain_hybrid_addresses`].
+    ///
+    /// [`HybridAddressStore::retain_hybrid_addresses`]: crate::data_api::HybridAddressStore::retain_hybrid_addresses
     pub fn resume<D: DiscoveryStore + WalletRead<AccountId = A>>(
         db: &D,
         network: Network,
@@ -145,7 +150,8 @@ impl DiscoveryAnswer {
 
     /// Records that the wallet searched up to `limit` blocks of `source` from `from_height` on.
     /// Call it after a scan of them succeeded. Returns `false`, and records nothing, if the answer
-    /// does not fit the wallet any more. Then start a new session.
+    /// does not fit the wallet any more. Then start a new session. This also happens when blocks
+    /// are read from the last one down and a payment shows that more addresses are in use.
     #[allow(clippy::type_complexity)]
     pub fn record<D: DiscoveryStore, S: BlockSource>(
         &self,

@@ -618,6 +618,10 @@ pub(super) const TABLE_HYBRID_DISCOVERED: &str = "CREATE TABLE hybrid_discovered
                 awaits_hash BLOB,
                 CHECK ((awaits_height IS NULL) = (awaits_hash IS NULL))
             )";
+pub(super) const INDEX_HYBRID_DISCOVERED_AWAITS: &str = "
+CREATE INDEX idx_hybrid_discovered_blocks_awaits ON hybrid_discovered_blocks (
+    awaits_height ASC
+) WHERE awaits_height IS NOT NULL";
 pub(super) const TABLE_HYBRID_COMPACT: &str = "CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,
                 height INTEGER NOT NULL REFERENCES blocks(height) ON DELETE CASCADE,

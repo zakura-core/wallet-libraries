@@ -43,6 +43,9 @@ impl RusqliteMigration for Migration {
                 awaits_hash BLOB,
                 CHECK ((awaits_height IS NULL) = (awaits_hash IS NULL))
             );
+            CREATE INDEX idx_hybrid_discovered_blocks_awaits ON hybrid_discovered_blocks (
+                awaits_height ASC
+            ) WHERE awaits_height IS NOT NULL;
             CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,
                 height INTEGER NOT NULL REFERENCES blocks(height) ON DELETE CASCADE,

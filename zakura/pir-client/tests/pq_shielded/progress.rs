@@ -250,6 +250,23 @@ fn a_new_answer_takes_over_what_an_earlier_one_did_not_finish() {
 }
 
 #[test]
+fn a_server_that_is_always_ahead_does_not_hold_progress_back() {
+    let (mut st, _, height, mut prior) = paid_wallet();
+    for n in 0..4 {
+        let (_, next) = empty_block(&mut st);
+        let ahead = answer(resume(&st), &blocks(&st, height, n + 2).0);
+        assert!(queue(&mut st, &ahead));
+        // The block source does not have the last block of the answer yet.
+        let read = height + n as u32;
+        let ordinary = ordinary_blocks(&st, read, 1);
+        assert!(search(&mut st, &ahead, &ordinary, &prior));
+        // This block is the last one of the answer before.
+        assert_eq!(first_undiscovered(&st), read);
+        prior = next;
+    }
+}
+
+#[test]
 fn an_answer_counts_only_for_the_blocks_that_lead_to_its_last_one() {
     let (mut st, tx, height, prior) = paid_wallet();
     let account = st.test_account().unwrap().id();

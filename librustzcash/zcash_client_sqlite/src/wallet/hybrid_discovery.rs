@@ -102,7 +102,8 @@ pub(crate) fn queue<P: consensus::Parameters>(
         )?
         .query_map(range, |row| row.get(0))?
         .collect::<Result<BTreeSet<u32>, _>>()?;
-    for output in answer.payloads().outputs() {
+    let outputs = answer.payloads().outputs();
+    for output in outputs.filter(|output| (first..=last).contains(&output.height)) {
         // A payment in a block that was searched before can belong to a channel that is new.
         if block_is_stored(conn, output.height)? && !is_stored(conn, output)? {
             heights.insert(output.height.into());
@@ -115,10 +116,16 @@ pub(crate) fn queue<P: consensus::Parameters>(
         )?;
         queue_rescan(conn, range)?;
     }
-    // The rest of an earlier answer that the wallet did not finish. This one covers it too.
+    // The rest of an earlier answer that the wallet did not finish. This one covers it too, but
+    // takes over only if the wallet can't reach the end of the earlier one any more. The blocks
+    // could otherwise wait forever for a server that is always ahead of the wallet.
     conn.execute(
         "UPDATE hybrid_discovered_blocks SET awaits_height = ?2, awaits_hash = ?3
-         WHERE awaits_height IS NOT NULL AND height BETWEEN ?1 AND ?2",
+         WHERE awaits_height IS NOT NULL AND height BETWEEN ?1 AND ?2
+         AND (awaits_height >= ?2 OR EXISTS (
+             SELECT 1 FROM blocks b
+             WHERE b.height = hybrid_discovered_blocks.awaits_height
+             AND b.hash <> hybrid_discovered_blocks.awaits_hash))",
         params![range[0], range[1], last_hash.0],
     )?;
     confirm(conn, last, last)
@@ -193,7 +200,13 @@ fn confirm(
             row.get::<_, u32>(0)
         })
         .optional()?;
-    let end = next_break.map_or(u32::MAX, |height| height - 1);
+    // Without a break, the wallet can follow the chain to the highest block that it stored.
+    let end = match next_break {
+        Some(height) => height - 1,
+        None => conn
+            .prepare_cached("SELECT IFNULL(MAX(height), 0) FROM hybrid_discovered_blocks")?
+            .query_row([], |row| row.get(0))?,
+    };
     // In a scan from the bottom up, nothing waits for these blocks until the last batch.
     let waiting: Option<u32> = conn
         .prepare_cached(
@@ -229,7 +242,8 @@ fn block_is_stored(
         .query_row([u32::from(height)], |row| row.get(0))?)
 }
 
-/// Whether the wallet has the note of an output and also its payload.
+/// Whether the wallet has the note of an output and also a payload that opened it. It keeps the
+/// first one, see `keep_known_payloads`, so another one is no reason to read the block again.
 fn is_stored(
     conn: &rusqlite::Connection,
     output: &TaggedOutput,
@@ -258,5 +272,5 @@ fn is_stored(
     };
     let compact = decode(&compact)?;
     let payload = compact.ironwood_opaque_payloads.get(output.output_index);
-    Ok(payload.is_some_and(|payload| payload[..] == output.payload.as_bytes()[..]))
+    Ok(payload.is_some_and(|payload| !payload.is_empty()))
 }
