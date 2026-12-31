@@ -76,10 +76,14 @@ impl Server {
             files: BTreeMap::new(),
             tables: BTreeMap::new(),
         };
-        let spans: Vec<_> = (0..)
+        let mut spans: Vec<_> = (0..)
             .zip(ranges)
             .map(|(id, (blocks, outputs))| server.span(&genesis, id, blocks, outputs))
             .collect();
+        // Only the last span can still grow.
+        for span in spans.iter_mut().rev().skip(1) {
+            span["state"] = "closed".into();
+        }
         let mut digests = vec![];
         for (id, spans) in spans.chunks(256).enumerate() {
             let chunk = chunk(&hex::encode(genesis), id, &spans.into());
