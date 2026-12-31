@@ -801,7 +801,11 @@ impl App {
                 (coin.account, coin.value),
                 "{id:?}"
             );
-            assert_eq!(seen.position, expected.position, "{id:?}");
+            // After a rewind it only learns where a hybrid note is once it reads the payloads again.
+            let read_in_full = self.scanned.get(&expected.height) == Some(&true);
+            if seen.position.is_some() || read_in_full || !coin.hybrid {
+                assert_eq!(seen.position, expected.position, "{id:?}");
+            }
             assert_eq!(seen.nullifier, coin.nullifier, "{id:?}");
             assert!(
                 seen.spent_by.is_none() || seen.spent_by == expected.spent_by,
@@ -1943,6 +1947,75 @@ fn a_hybrid_note_found_long_after_its_spend_is_spent() {
     app.scan_blocks(chain, NU9..paid + 1, true);
     app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
     assert!(app.up_to_date(chain) && app.has_all_payloads());
+    app.receive_records(chain);
+    app.check(chain, tip);
+}
+
+/// After a reorg, a payment that the wallet sent can come after another one that takes its old place
+/// in the note tree. If the wallet then reads it without payloads, it knows it by what it spends, but
+/// can't see where the change is now. It must not take the old place for it.
+#[test]
+fn a_payment_that_moves_in_a_reorg_leaves_its_old_place() {
+    let mut world = World::new(0, false);
+    let to = |account, hybrid, value| (To::new(account, 0, hybrid), Scope::External, value);
+    world.pay_ironwood(vec![], 2, [to(0, false, 50_000), to(2, false, 50_000)]);
+    world.mine();
+    let paid = world.chain.height();
+    let spends = world.unspent(0, Kind::Ironwood);
+    let change = (To::new(0, 0, true), Scope::Internal, 29_200);
+    world.pay_ironwood(spends, 0, [change, to(2, true, 20_000)]);
+    world.mine();
+    let World {
+        chain,
+        app,
+        scan_rng,
+        ..
+    } = &mut world;
+    app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
+    assert_eq!(app.notes().len(), 2);
+
+    let moved = chain.rewind(paid);
+    app.rewind(&chain.tip, scan_rng);
+    world.pay_ironwood(vec![], 2, [to(0, false, 60_000), to(2, false, 50_000)]);
+    world.mine();
+    world.waiting = moved;
+    world.mine();
+    let World {
+        chain,
+        app,
+        scan_rng,
+        ..
+    } = &mut world;
+    let tip = chain.height();
+    app.scan(chain, Order::NewestFirst, false, 1_000, scan_rng);
+    app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
+    app.receive_records(chain);
+    app.check(chain, tip);
+}
+
+/// A wallet that goes back by more blocks than it can undo keeps some of them, and reads these again.
+/// It must still know where their hybrid notes are, since it may not get their payloads then.
+#[test]
+fn a_deep_rewind_keeps_the_places_of_hybrid_notes_in_blocks_that_stay() {
+    let mut world = World::new(0, false);
+    let to = |account, hybrid, value| (To::new(account, 0, hybrid), Scope::External, value);
+    let start = world.chain.tip.clone();
+    world.pay_ironwood(vec![], 2, [to(2, false, 50_000), to(0, true, 50_000)]);
+    world.mine();
+    let paid = world.chain.height();
+    world.mine_through(paid + LONG);
+
+    let tip = world.chain.height();
+    let World {
+        chain,
+        app,
+        scan_rng,
+        ..
+    } = &mut world;
+    app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
+    let db = app.st.wallet_mut();
+    db.rewind_to_chain_state(start, HashSet::new()).unwrap();
+    app.scan(chain, Order::OldestFirst, false, 1_000, scan_rng);
     app.receive_records(chain);
     app.check(chain, tip);
 }

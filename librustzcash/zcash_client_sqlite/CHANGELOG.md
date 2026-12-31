@@ -19,6 +19,9 @@ and this library adheres to Rust's notion of
 - Lowering the birthday of an account that has hybrid addresses makes the wallet search the blocks
   from there on again, by tag or in full.
 
+- After a reorganization, a scan without hybrid payloads no longer keeps the old tree position of a
+  hybrid note, or fails because another note is there now.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Added
