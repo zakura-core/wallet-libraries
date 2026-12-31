@@ -17,9 +17,9 @@ use zcash_client_backend::{
     },
     pq_shielded::{
         Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
-        Proposal, Request, ReviewedTerms, SpendingKeys, ViewingKeys, largest_key_switch_payment,
-        largest_payment, plan_sapling_withdrawals, plan_shielding, propose, propose_max_payment,
-        propose_mixed, propose_payment,
+        Proposal, Request, ReviewedTerms, Spendable, SpendingKeys, ViewingKeys,
+        largest_key_switch_payment, largest_payment, plan_sapling_withdrawals, plan_shielding,
+        propose, propose_max_payment, propose_mixed, propose_payment,
     },
     pq_transparent::PqTransparentReceiver,
     wallet::NoteId,
