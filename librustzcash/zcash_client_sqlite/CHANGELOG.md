@@ -13,6 +13,11 @@ and this library adheres to Rust's notion of
   payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
   so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
 
+### Fixed
+
+- A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
+  refused or marked as disputed when the wallet has the whole transaction.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed

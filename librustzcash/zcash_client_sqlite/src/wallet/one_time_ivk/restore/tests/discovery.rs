@@ -2688,6 +2688,64 @@ fn a_raw_transaction_without_the_claimed_action_disputes_the_label() {
     }
 }
 
+/// A transaction with several JoinSplits holds a claimed output only at its index across all
+/// of them, with the nullifier it is paired with in its own JoinSplit.
+#[test]
+fn a_joinsplit_output_is_held_at_its_index_in_the_transaction() {
+    use orchard::{
+        bundle::opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
+        note::{NoteVersion, Nullifier, RandomSeed, Rho},
+        note_encryption::JoinSplitOutput,
+        value::NoteValue,
+    };
+    use zcash_primitives::transaction::v7::{
+        Header,
+        ironwood_joinsplit::{
+            Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
+        },
+    };
+    let to = foreign_receiver();
+    let mut notes = vec![];
+    let joinsplits = [[1, 2], [3, 4]].map(|inputs| {
+        let nullifiers = inputs.map(|i| Nullifier::from_bytes(&[i; 32]).unwrap());
+        let outputs = nullifiers.map(|nullifier| {
+            let rho = Rho::from_nf_old(nullifier);
+            let seed = RandomSeed::from_bytes([5; 32], &rho).unwrap();
+            let value = NoteValue::from_raw(50_000);
+            let note = Note::from_parts(to, value, rho, seed, NoteVersion::V3).unwrap();
+            notes.push(encrypt_note(note));
+            JoinSplitOutput::rebuild(&[0; 32].into(), note, [4; 512]).unwrap()
+        });
+        let joinsplit = JoinSplit {
+            nullifiers: nullifiers.to_vec(),
+            value_balance: Zatoshis::const_from_u64(800).into(),
+            outputs: outputs.to_vec(),
+        };
+        let payload = OpaquePayload::from_bytes(vec![0; OPAQUE_PAYLOAD_LEN]).unwrap();
+        EncryptedJoinSplit::new(joinsplit, vec![payload; 2]).unwrap()
+    });
+    let header = Header {
+        consensus_branch_id: zcash_protocol::consensus::BranchId::Nu9.into(),
+        expiry_height: 100_040,
+    };
+    let fee = Zatoshis::const_from_u64(1_600);
+    let tx = Effects::new(header, fee, JoinSplitKind::Payment, joinsplits.into())
+        .unwrap()
+        .authorize(Authorization {
+            anchor: [0; 32],
+            proofs: vec![orchard::Proof::new(vec![1]); 2],
+            key_switch: None,
+        })
+        .unwrap();
+    for claimed in 0..5 {
+        let held = notes
+            .iter()
+            .map(|note| store::restore::payments::action_holds(&tx, claimed, note));
+        let expected = (0..4).map(|index| index == claimed);
+        assert!(held.eq(expected), "output {claimed}");
+    }
+}
+
 /// A build without Orchard stored the raw transaction a receipt's wrong label names, leaving
 /// the check pending (see `ironwood_hooks::defer_receipt_check`). The next blocks an Orchard
 /// build stores check those bytes, which disputes the label, and settle the pending check.
