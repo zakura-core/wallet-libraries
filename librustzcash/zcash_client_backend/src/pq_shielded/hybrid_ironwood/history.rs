@@ -20,6 +20,25 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
         network: Network,
         birthday: BlockHeight,
     ) -> Result<Self, Error<D::Error>> {
+        Self::replay(db, network, birthday, false)
+    }
+
+    /// The same for a wallet that finds its payments with a [`TagScan`]. The account can send
+    /// although the server does not have the last blocks yet, unless it sent something in them.
+    pub fn restore_by_tag<D: HybridHistory<AccountId = A>>(
+        db: &D,
+        network: Network,
+        birthday: BlockHeight,
+    ) -> Result<Self, Error<D::Error>> {
+        Self::replay(db, network, birthday, true)
+    }
+
+    fn replay<D: HybridHistory<AccountId = A>>(
+        db: &D,
+        network: Network,
+        birthday: BlockHeight,
+        by_tag: bool,
+    ) -> Result<Self, Error<D::Error>> {
         let tip = db.get_max_height_hash().map_err(Error::Wallet)?;
         let mut accounts = vec![];
         let counts = db.hybrid_address_counts().map_err(Error::Wallet)?;
@@ -29,8 +48,8 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
             }
             let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk));
             tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
-            let mut complete = db.hybrid_coverage(account).map_err(Error::Wallet)?;
-            for (compact, funded) in db.hybrid_transactions(account).map_err(Error::Wallet)? {
+            let mut complete = db.hybrid_coverage(account, by_tag).map_err(Error::Wallet)?;
+            for (_, compact, funded) in db.hybrid_transactions(account).map_err(Error::Wallet)? {
                 let Some(tx) = db.get_transaction(compact.txid()).map_err(Error::Wallet)? else {
                     // A missing receipt memo has no effect on outgoing counters.
                     complete &= !funded;

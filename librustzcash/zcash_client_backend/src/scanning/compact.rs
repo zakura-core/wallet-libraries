@@ -65,6 +65,10 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 .zip(&tx.ironwood_opaque_payloads)
                 .enumerate()
             {
+                // A scan by tags leaves out the payloads of outputs that are not the wallet's.
+                if bytes.is_empty() {
+                    continue;
+                }
                 let payload =
                     OpaquePayload::from_bytes(bytes.clone()).map_err(|_| invalid(index))?;
                 let candidate = CompactCandidate::new(

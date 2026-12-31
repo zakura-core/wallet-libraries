@@ -24,11 +24,13 @@ use zcash_protocol::{
 };
 use zip32::DiversifierIndex;
 
+mod tag_scan;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
-pub use tags::{TAG_LEN, Tag, tag};
+pub use tag_scan::{TagScan, TagScanError, TaggedBlocks, TaggedOutput};
+pub use tags::{Lookup, TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 
 /// The hash of Testnet's genesis block, in the byte order of block headers. Its forks have it too.
@@ -151,7 +153,8 @@ pub use enhance::{EnhancementError, decrypt_saved, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef;
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
-/// spends. The ID of a transaction covers all that this scheme reads.
+/// spends. The ID of a transaction covers all that this scheme reads, also the payloads, so one
+/// that a scan by tags left empty needs no check of its own.
 fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     let outputs = || {
         let bundle = transaction.ironwood_joinsplits().into_iter();
@@ -173,12 +176,14 @@ fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     };
     let listed = compact.ironwood_spend_nullifiers.iter();
     let mut actions = compact.ironwood_actions.iter();
+    let payloads = || outputs().map(|item| item.payload.as_bytes());
     compact.txid == transaction.txid().as_ref()
         && compact.ironwood_bundle_variant == 1
         && transaction.ironwood_joinsplits().is_some()
-        && outputs()
-            .map(|item| item.payload.as_bytes())
-            .eq(compact.ironwood_opaque_payloads.iter().map(Vec::as_slice))
+        && payloads().count() == compact.ironwood_opaque_payloads.len()
+        && payloads()
+            .zip(&compact.ironwood_opaque_payloads)
+            .all(|(payload, known)| known.is_empty() || payload == known)
         && transaction
             .ironwood_bundle()
             .into_iter()

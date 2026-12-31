@@ -2115,12 +2115,19 @@ pub trait HybridAddressStore: WalletRead {
 #[cfg(feature = "orchard")]
 pub trait HybridHistory: HybridAddressStore {
     /// Whether the hybrid scan covers the account from activation or birthday through the tip.
-    fn hybrid_coverage(&self, account: Self::AccountId) -> Result<bool, Self::Error>;
-    /// Each relevant compact transaction and whether it spent a note from this account.
+    ///
+    /// A wallet that finds payments `by_tag` is a few blocks behind the tip, like its server. The
+    /// last blocks may then be unchecked, if none of them has a transaction of the account.
+    fn hybrid_coverage(&self, account: Self::AccountId, by_tag: bool) -> Result<bool, Self::Error>;
+    /// Each relevant compact transaction with its height and whether it spent a note from this
+    /// account. Payloads that the wallet does not know are empty.
     fn hybrid_transactions(
         &self,
         account: Self::AccountId,
-    ) -> Result<Vec<(crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
+    ) -> Result<Vec<(BlockHeight, crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
+    /// The first block that can have hybrid payments of some account, but that was not checked
+    /// for them. `None` without a switched key or NU9.
+    fn first_block_without_hybrid_check(&self) -> Result<Option<BlockHeight>, Self::Error>;
 }
 
 /// Storage required to check for a pending payment before a hybrid send.
@@ -3012,6 +3019,18 @@ pub struct HybridScan<A> {
     pub discovered: HashMap<A, u32>,
 }
 
+/// How a block was checked for hybrid payments.
+#[cfg(feature = "orchard")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadCheck {
+    /// Not at all, or without a payload that the wallet needs.
+    Unchecked,
+    /// By tag: the wallet asked for its own payloads and does not know the others.
+    ByTag,
+    /// By trying every payload of the block, even if it has none.
+    Complete,
+}
+
 /// The subset of information that is relevant to this wallet that has been
 /// decrypted and extracted from a [`CompactBlock`].
 ///
@@ -3020,7 +3039,7 @@ pub struct ScannedBlock<AccountId> {
     #[cfg(feature = "orchard")]
     pub(crate) hybrid_scan: Option<HybridScan<AccountId>>,
     #[cfg(feature = "orchard")]
-    pub(crate) payloads_covered: bool,
+    pub(crate) payload_check: PayloadCheck,
     #[cfg(feature = "orchard")]
     pub(crate) compact_ironwood: Vec<crate::proto::compact_formats::CompactTx>,
     block_height: BlockHeight,
@@ -3037,10 +3056,10 @@ pub struct ScannedBlock<AccountId> {
 }
 
 impl<AccountId> ScannedBlock<AccountId> {
-    /// This block was scanned with complete JoinSplit payloads, even if empty.
+    /// How this block was checked for hybrid payments.
     #[cfg(feature = "orchard")]
-    pub fn payloads_covered(&self) -> bool {
-        self.payloads_covered
+    pub fn payload_check(&self) -> PayloadCheck {
+        self.payload_check
     }
 
     /// On the first block, the state that must still match when committing the range.
@@ -3079,7 +3098,7 @@ impl<AccountId> ScannedBlock<AccountId> {
             #[cfg(feature = "orchard")]
             hybrid_scan: None,
             #[cfg(feature = "orchard")]
-            payloads_covered: false,
+            payload_check: PayloadCheck::Unchecked,
             #[cfg(feature = "orchard")]
             compact_ironwood: vec![],
             transactions,
@@ -4059,12 +4078,23 @@ pub trait WalletWrite:
         Ok(addresses)
     }
 
-    /// Queues the blocks from NU9 on that were scanned without Ironwood payloads, if the wallet
-    /// has a key that can receive hybrid payments. Their hybrid payments are still missing.
+    /// Queues the blocks from NU9 on that were scanned without all of their Ironwood payloads, if
+    /// the wallet has a key that can receive hybrid payments. Hybrid payments in them can still
+    /// be missing. This includes the blocks that were only checked by tag.
     ///
     /// Call it before a sync that downloads payloads. It does nothing for a wallet that does
     /// not read hybrid payments.
     fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        Ok(())
+    }
+
+    /// Queues the same blocks up to `_last`, except those that were checked by tag.
+    ///
+    /// Call it before a sync that asks a tag server, with the last block that the server knows.
+    fn queue_blocks_without_tag_check(
+        &mut self,
+        _last: BlockHeight,
+    ) -> Result<(), <Self as WalletRead>::Error> {
         Ok(())
     }
 

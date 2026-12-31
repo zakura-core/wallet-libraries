@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
+use zcash_primitives::block::BlockHash;
+
 use orchard::{
     Note, Proof,
     bundle::opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
@@ -26,7 +28,7 @@ use super::{
     tracker::outputs,
     *,
 };
-use crate::decrypt_transaction_with_switched_keys;
+use crate::{decrypt_transaction_with_switched_keys, proto::compact_formats::CompactBlock};
 
 use zcash_address::unified::hybrid as ua;
 mod sequences;
@@ -1075,4 +1077,123 @@ fn a_wallet_that_only_reads_hybrid_payments_refuses_to_make_one() {
         crate::pq_shielded::receiver(&MAIN_NETWORK, &payment),
         Err("This wallet can't pay hybrid addresses")
     ));
+}
+
+/// A block with one transaction after its coinbase, with all payloads.
+fn compact_block(height: u32, tx: &Transaction) -> CompactBlock {
+    let compact = CompactTx {
+        index: 1,
+        txid: tx.txid().as_ref().to_vec(),
+        ironwood_bundle_variant: 1,
+        ironwood_actions: outputs(tx)
+            .map(|(_, item)| CompactOrchardAction {
+                nullifier: item.rho.to_bytes().to_vec(),
+                cmx: item.output.cmx().to_bytes().to_vec(),
+                ephemeral_key: item.output.ephemeral_key().0.to_vec(),
+                ciphertext: item.output.enc_ciphertext()[..COMPACT_NOTE_SIZE].to_vec(),
+            })
+            .collect(),
+        ironwood_opaque_payloads: outputs(tx)
+            .map(|(_, item)| item.payload.as_bytes().to_vec())
+            .collect(),
+        ..Default::default()
+    };
+    CompactBlock {
+        height: height.into(),
+        hash: vec![height as u8; 32],
+        vtx: vec![compact],
+        ironwood_opaque_payloads_included: true,
+        ..Default::default()
+    }
+}
+
+/// What a tag server indexes of a block.
+fn indexed(block: &CompactBlock) -> Vec<TaggedOutput> {
+    let outputs = block
+        .vtx
+        .iter()
+        .flat_map(|tx| TaggedOutput::known(block.height(), tx));
+    outputs.collect()
+}
+
+/// Asks a server for every lookup until an answer adds no more of them.
+fn ask(wallet: &mut TagScan<usize>, index: &[TaggedOutput]) -> Vec<TaggedOutput> {
+    let (mut asked, mut ours) = (BTreeSet::new(), vec![]);
+    loop {
+        let next: BTreeSet<_> = wallet.lookups().difference(&asked).copied().collect();
+        if next.is_empty() {
+            return ours;
+        }
+        let answers = index
+            .iter()
+            .filter(|o| next.contains(&tags::lookup(&o.tag())));
+        ours.extend(answers.filter(|o| wallet.read(o)).cloned());
+        asked.extend(next);
+    }
+}
+
+#[test]
+fn an_answer_that_its_block_does_not_confirm_is_refused() {
+    let mut rng = StdRng::seed_from_u64(72);
+    let mut sender = AccountTracker::new(NETWORK, account(1));
+    let to = account(2).receiver_at(0u32, Scope::External);
+    let other = Pay::Today(*to.ironwood(), 1);
+    let tx = pay(&mut sender, vec![vec![Pay::Hybrid(to, 7), other]], &mut rng);
+    let full = compact_block(5, &tx);
+    let output = indexed(&full).remove(0);
+    let mut bare = full.clone();
+    bare.vtx[0].ironwood_opaque_payloads.clear();
+    bare.ironwood_opaque_payloads_included = false;
+    let mut filled = full.clone();
+    filled.vtx[0].ironwood_opaque_payloads[1].clear();
+    let height = BlockHeight::from(5);
+    let fill = |last: u32, hash, output: TaggedOutput| {
+        let mut block = bare.clone();
+        TaggedBlocks::new(1.into(), (last.into(), BlockHash(hash)), [output])
+            .fill(&mut block)
+            .map(|()| block)
+    };
+    // The payload that nobody asked for stays unknown.
+    assert_eq!(fill(5, [5; 32], output.clone()), Ok(filled));
+    assert_eq!(
+        fill(5, [6; 32], output.clone()),
+        Err(TagScanError::WrongChain(height))
+    );
+    // A block past the last one that the server knows stays without payloads.
+    assert_eq!(fill(4, [4; 32], output.clone()), Ok(bare.clone()));
+
+    // Neither a wrong place nor a wrong field gets through, and a damaged output does not open.
+    let damage: [fn(&mut TaggedOutput); 7] = [
+        |o| o.tx_index += 1,
+        |o| o.output_index += 1,
+        |o| o.nullifier[0] ^= 1,
+        |o| o.cmx[0] ^= 1,
+        |o| o.ephemeral_key[0] ^= 1,
+        |o| o.prefix[0] ^= 1,
+        |o| {
+            let mut bytes = o.payload.as_bytes().to_vec();
+            bytes[0] ^= 1;
+            o.payload = OpaquePayload::from_bytes(bytes).unwrap();
+        },
+    ];
+    for (n, damage) in damage.into_iter().enumerate() {
+        let mut bad = output.clone();
+        damage(&mut bad);
+        // The block has no payload to compare, but only outputs that open are placed.
+        if n < 6 {
+            assert_eq!(
+                fill(9, [9; 32], bad.clone()),
+                Err(TagScanError::Mismatch(height))
+            );
+        }
+        if n >= 2 {
+            assert!(!TagScan::of(NETWORK, 2, account(2)).read(&bad));
+        }
+    }
+    assert!(TagScan::of(NETWORK, 2, account(2)).read(&output));
+    let answered = TaggedBlocks::new(1.into(), (height, BlockHash([5; 32])), [output]);
+    assert_eq!(
+        answered.fill(&mut full.clone()),
+        Err(TagScanError::HasPayloads(height))
+    );
 }

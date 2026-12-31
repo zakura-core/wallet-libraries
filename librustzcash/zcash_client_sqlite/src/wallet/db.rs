@@ -603,9 +603,11 @@ pub(super) const TABLE_SWITCHED_IRONWOOD_KEYS: &str = "CREATE TABLE switched_iro
                 fvk BLOB NOT NULL CHECK (length(fvk) = 96),
                 hybrid_address_count INTEGER NOT NULL DEFAULT 0 CHECK (hybrid_address_count BETWEEN 0 AND 4294967295)
             )";
+/// The blocks that were checked for hybrid payments: with every payload, or else by tag.
 pub(super) const TABLE_HYBRID_SCANNED: &str = "CREATE TABLE hybrid_scanned_blocks (
                 height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
-                block_hash BLOB NOT NULL
+                block_hash BLOB NOT NULL,
+                every_payload INTEGER NOT NULL CHECK (every_payload IN (0, 1))
             )";
 pub(super) const TABLE_HYBRID_COMPACT: &str = "CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,

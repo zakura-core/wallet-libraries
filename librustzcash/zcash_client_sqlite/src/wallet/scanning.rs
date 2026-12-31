@@ -108,14 +108,59 @@ pub(super) fn queue_hybrid_rescan(
     super::one_time_ivk::queue_rescan(conn, range)
 }
 
+/// The first block that some account's hybrid payments could be in.
+#[cfg(feature = "orchard")]
+fn first_hybrid_block<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+) -> Result<Option<BlockHeight>, SqliteClientError> {
+    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
+        return Ok(None);
+    };
+    // Without a switched key there is no hybrid address.
+    let birthday = conn.query_row(
+        "SELECT MIN(a.birthday_height) FROM accounts a
+         JOIN switched_ironwood_keys k ON k.account_id = a.id",
+        [],
+        |row| row.get::<_, Option<u32>>(0),
+    )?;
+    Ok(birthday.map(|height| nu9.max(height.into())))
+}
+
+/// The first of these blocks that was not checked for hybrid payments, scanned or not.
+#[cfg(feature = "orchard")]
+pub(crate) fn first_block_without_hybrid_check<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+) -> Result<Option<BlockHeight>, SqliteClientError> {
+    let Some(first) = first_hybrid_block(conn, params)? else {
+        return Ok(None);
+    };
+    let mut checked = conn.prepare_cached(
+        "SELECT h.height FROM hybrid_scanned_blocks h
+         JOIN blocks b ON b.height = h.height AND b.hash = h.block_hash
+         WHERE h.height >= ?1 ORDER BY h.height",
+    )?;
+    let mut next = first;
+    for height in checked.query_map([u32::from(first)], |row| row.get::<_, u32>(0))? {
+        if next != height?.into() {
+            break;
+        }
+        next = next + 1;
+    }
+    Ok(Some(next))
+}
+
 /// Reopen the blocks that some account's hybrid payments could be in, but that were scanned
-/// without the payloads that show them.
+/// without the payloads that show them. With `tags_until`, a check by tag is good enough and
+/// later blocks are left alone.
 #[cfg(feature = "orchard")]
 pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
+    tags_until: Option<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
-    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, params)?)
+    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, params, tags_until)?)
 }
 
 /// Reopens the blocks at `heights`, which are in order.
@@ -136,22 +181,28 @@ fn queue_hybrid_rescans(
 fn blocks_without_payloads<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
+    tags_until: Option<BlockHeight>,
 ) -> Result<Vec<u32>, SqliteClientError> {
-    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
+    let Some(first) = first_hybrid_block(conn, params)? else {
         return Ok(vec![]);
     };
-    // Without a switched key there is no hybrid address, and the query matches nothing.
     let heights = conn
         .prepare_cached(
             "SELECT b.height FROM blocks b
              LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
-             WHERE h.height IS NULL AND b.height >= MAX(?1, (
-                 SELECT MIN(a.birthday_height) FROM accounts a
-                 JOIN switched_ironwood_keys k ON k.account_id = a.id))
+             WHERE b.height BETWEEN ?1 AND ?2
+               AND (h.height IS NULL OR (?3 AND NOT h.every_payload))
              ORDER BY b.height",
         )?
-        .query_map([u32::from(nu9)], |row| row.get::<_, u32>(0))?
-        .collect::<Result<_, _>>()?;
+        .query_map(
+            rusqlite::params![
+                u32::from(first),
+                tags_until.map_or(u32::MAX, u32::from),
+                tags_until.is_none(),
+            ],
+            |row| row.get::<_, u32>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(heights)
 }
 
@@ -177,7 +228,7 @@ pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
         .filter(|range| range.priority() > Scanned)
         .filter_map(|range| range.truncate_start(nu9))
         .map(|range| range.block_range().start);
-    let without_payloads = blocks_without_payloads(conn, params)?;
+    let without_payloads = blocks_without_payloads(conn, params, None)?;
     let first_unread = (without_payloads.first())
         .map(|height| BlockHeight::from(*height))
         .into_iter()

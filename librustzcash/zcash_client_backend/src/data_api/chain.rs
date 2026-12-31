@@ -1267,7 +1267,14 @@ where
                     })
                     .cloned()
                     .collect();
-                scanned_block.payloads_covered = known.is_empty();
+                let every_payload = (block.vtx.iter())
+                    .flat_map(|tx| &tx.ironwood_opaque_payloads)
+                    .all(|payload| !payload.is_empty());
+                scanned_block.payload_check = match (known.is_empty(), every_payload) {
+                    (false, _) => crate::data_api::PayloadCheck::Unchecked,
+                    (true, false) => crate::data_api::PayloadCheck::ByTag,
+                    (true, true) => crate::data_api::PayloadCheck::Complete,
+                };
             }
             for wtx in &scanned_block.transactions {
                 scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();

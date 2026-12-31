@@ -1,7 +1,10 @@
 //! Hybrid receipts in the ordinary block scanner.
 use super::{single_note::fund_wallet, *};
+use orchard::bundle::opaque_payloads::OpaquePayload;
 use transparent::bundle::OutPoint;
-use zcash_client_backend::pq_shielded::hybrid_ironwood::{Address, ViewingKey};
+use zcash_client_backend::pq_shielded::hybrid_ironwood::{
+    Address, TagScan, TaggedBlocks, TaggedOutput, ViewingKey,
+};
 use zcash_primitives::transaction::Transaction;
 
 #[derive(Clone, Copy)]
@@ -860,12 +863,12 @@ fn tip_first_spend_without_change_needs_replay_before_sending() {
     st.scan_cached_blocks(tip, 1);
     let params = *st.network();
     let db = st.wallet_mut().db_mut();
-    assert!(db.hybrid_coverage(account).unwrap());
+    assert!(db.hybrid_coverage(account, false).unwrap());
     let history = db.hybrid_transactions(account).unwrap();
     assert_eq!(
         history
             .iter()
-            .map(|(tx, funded)| (tx.txid(), *funded))
+            .map(|(_, tx, funded)| (tx.txid(), *funded))
             .collect::<Vec<_>>(),
         [(receipt.txid(), false), (spend.txid(), true)]
     );
@@ -945,6 +948,18 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
     );
 }
 
+/// The blocks as a wallet gets them that does not download the payloads.
+fn ordinary_blocks(st: &Wallet, height: BlockHeight, limit: usize) -> Blocks {
+    let mut ordinary = blocks(st, height, limit);
+    for block in &mut ordinary.0 {
+        block.ironwood_opaque_payloads_included = false;
+        for tx in &mut block.vtx {
+            tx.ironwood_opaque_payloads.clear();
+        }
+    }
+    ordinary
+}
+
 /// Scans `limit` blocks from `height` as a wallet that did not download the payloads.
 fn scan_without_payloads(
     st: &mut Wallet,
@@ -953,13 +968,7 @@ fn scan_without_payloads(
     prior: &chain::ChainState,
 ) {
     let params = *st.network();
-    let mut ordinary = blocks(st, height, limit);
-    for block in &mut ordinary.0 {
-        block.ironwood_opaque_payloads_included = false;
-        for tx in &mut block.vtx {
-            tx.ironwood_opaque_payloads.clear();
-        }
-    }
+    let ordinary = ordinary_blocks(st, height, limit);
     let db = st.wallet_mut().db_mut();
     chain::scan_cached_blocks(&params, &ordinary, db, height, prior, limit).unwrap();
 }
@@ -993,6 +1002,99 @@ async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction()
         let note = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
         assert!(st.wallet().get_memo(note).unwrap().is_some());
     }
+}
+
+/// What a server's index of tags has for a block.
+fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
+    let outputs = block.vtx.iter().flat_map(|tx| {
+        let actions = tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads);
+        actions
+            .enumerate()
+            .map(|(n, (action, payload))| TaggedOutput {
+                height: block.height(),
+                tx_index: tx.index,
+                output_index: n,
+                nullifier: action.nullifier[..].try_into().unwrap(),
+                cmx: action.cmx[..].try_into().unwrap(),
+                ephemeral_key: action.ephemeral_key[..].try_into().unwrap(),
+                prefix: action.ciphertext[..].try_into().unwrap(),
+                payload: OpaquePayload::from_bytes(payload.clone()).unwrap(),
+            })
+    });
+    outputs.collect()
+}
+
+#[test]
+fn a_tag_check_finds_the_payment_that_a_scan_without_payloads_misses() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let account = st.test_account().unwrap().id();
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    scan_without_payloads(&mut st, height, 1, &prior);
+    assert_eq!(receipt_count(&st, &tx), 1);
+
+    let (mut scan, first) = TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
+    assert_eq!(first, height);
+    let block = blocks(&st, height, 1).0.remove(0);
+    let lookups = scan.lookups();
+    let ours: Vec<_> = tagged_outputs(&block)
+        .into_iter()
+        .filter(|output| {
+            // The lookup is the first half of the tag that ends a payload.
+            let payload = output.payload.as_bytes();
+            let tag = &payload[payload.len() - 32..];
+            lookups.iter().any(|lookup| lookup[..] == tag[..16])
+        })
+        .filter(|output| scan.read(output))
+        .collect();
+    assert_eq!(ours.len(), 1);
+
+    fn queued<D: WalletWrite>(db: &D) -> Vec<std::ops::Range<BlockHeight>> {
+        let ranges = db.suggest_scan_ranges().unwrap();
+        ranges.iter().map(|r| r.block_range().clone()).collect()
+    }
+    let db = st.wallet_mut().db_mut();
+    // A server that has not reached the block says nothing about it.
+    db.queue_blocks_without_tag_check(height - 1).unwrap();
+    assert!(queued(db).is_empty());
+    db.queue_blocks_without_tag_check(height).unwrap();
+    assert_eq!(queued(db), [height..height + 1]);
+
+    let mut ordinary = ordinary_blocks(&st, height, 1);
+    let answered = TaggedBlocks::new(first, (height, block.hash()), ours);
+    answered.fill(&mut ordinary.0[0]).unwrap();
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&params, &ordinary, db, height, &prior, 1).unwrap();
+    assert_eq!(receipt_count(&st, &tx), 2);
+
+    // The next block is newer than the server. That stops neither a send nor the next check.
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (next, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    scan_without_payloads(&mut st, next, 1, &prior);
+    let db = st.wallet_mut().db_mut();
+    let ready = |history: WalletHistory<_>| history.sender_ready(account);
+    assert!(ready(
+        WalletHistory::restore_by_tag(db, NETWORK, birthday).unwrap()
+    ));
+    assert!(!ready(
+        WalletHistory::restore(db, NETWORK, birthday).unwrap()
+    ));
+    let (resumed, first) = TagScan::resume(db, NETWORK).unwrap().unwrap();
+    assert_eq!(first, next);
+    assert_eq!(resumed.lookups(), scan.lookups());
+    db.queue_blocks_without_tag_check(height).unwrap();
+    assert!(queued(db).is_empty());
+
+    // A wallet that goes back to payloads reads them all.
+    db.queue_blocks_without_payloads().unwrap();
+    assert_eq!(queued(db), [height..next + 1]);
 }
 
 #[test]

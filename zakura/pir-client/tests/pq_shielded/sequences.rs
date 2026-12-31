@@ -811,8 +811,8 @@ impl App {
             if up_to_date && all_payloads {
                 // Whatever the order it read the blocks in, it knows what it must download.
                 let known = self.st.wallet().db().hybrid_transactions(account).unwrap();
-                let known = known.into_iter().filter(|(_, funded)| *funded);
-                let known: HashSet<_> = known.map(|(tx, _)| tx.txid()).collect();
+                let known = known.into_iter().filter(|(_, _, funded)| *funded);
+                let known: HashSet<_> = known.map(|(_, tx, _)| tx.txid()).collect();
                 assert_eq!(known, sent, "what account {index} has sent");
             }
             let missing = sent.difference(&self.bodies).count();

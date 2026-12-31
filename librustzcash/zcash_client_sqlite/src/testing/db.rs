@@ -887,6 +887,14 @@ impl WalletWrite for TestDb {
         self.wallet_db.queue_blocks_without_payloads()
     }
 
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_tag_check(
+        &mut self,
+        last: BlockHeight,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.wallet_db.queue_blocks_without_tag_check(last)
+    }
+
     fn update_chain_tip(
         &mut self,
         tip_height: BlockHeight,

@@ -33,7 +33,8 @@ impl RusqliteMigration for Migration {
         tx.execute_batch(
             "CREATE TABLE hybrid_scanned_blocks (
                 height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
-                block_hash BLOB NOT NULL
+                block_hash BLOB NOT NULL,
+                every_payload INTEGER NOT NULL CHECK (every_payload IN (0, 1))
             );
             CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,

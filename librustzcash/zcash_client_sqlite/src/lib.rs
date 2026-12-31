@@ -139,7 +139,7 @@ use wallet::{
 
 #[cfg(feature = "orchard")]
 use zcash_client_backend::data_api::{
-    IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, ll::ReceivedOrchardOutput,
+    IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, PayloadCheck, ll::ReceivedOrchardOutput,
 };
 
 #[cfg(feature = "transparent-inputs")]
@@ -1703,11 +1703,16 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
     }
 }
 
+/// How many of the last blocks may be unchecked by tag before a send has to wait.
+/// Tag servers stay a few blocks behind the tip, so that a short reorg does not reach them.
+#[cfg(feature = "orchard")]
+const TAG_SERVER_DELAY: u32 = 10;
+
 #[cfg(feature = "orchard")]
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridHistory
     for WalletDb<C, P, CL, R>
 {
-    fn hybrid_coverage(&self, id: AccountUuid) -> Result<bool, Self::Error> {
+    fn hybrid_coverage(&self, id: AccountUuid, by_tag: bool) -> Result<bool, Self::Error> {
         let Some(tip) = self.chain_height()? else {
             return Ok(false);
         };
@@ -1727,10 +1732,30 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         if first > tip {
             return Ok(true);
         }
-        let count:u64=self.conn.borrow().query_row(
-            "SELECT COUNT(*) FROM hybrid_scanned_blocks h JOIN blocks b ON b.height=h.height AND b.hash=h.block_hash
-             WHERE h.height BETWEEN ?1 AND ?2",rusqlite::params![u32::from(first),u32::from(tip)],|r|r.get(0))?;
-        Ok(count == u64::from(tip) - u64::from(first) + 1)
+        // A transaction of the account in an unchecked block can have used counters.
+        let last_unknown: Option<u32> = self.conn.borrow().query_row(
+            "SELECT MAX(b.height) FROM blocks b
+             LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
+             WHERE b.height BETWEEN ?1 AND ?2 AND h.height IS NULL AND (
+                 b.height <= ?3 OR EXISTS (
+                     SELECT 1 FROM transactions t
+                     JOIN ironwood_received_note_spends s ON s.transaction_id = t.id_tx
+                     JOIN ironwood_received_notes n ON n.id = s.ironwood_received_note_id
+                     JOIN accounts a ON a.id = n.account_id
+                     WHERE t.block = b.height AND a.uuid = ?4))",
+            rusqlite::params![
+                u32::from(first),
+                u32::from(tip),
+                u32::from(tip).saturating_sub(if by_tag { TAG_SERVER_DELAY } else { 0 }),
+                id.0,
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(last_unknown.is_none())
+    }
+
+    fn first_block_without_hybrid_check(&self) -> Result<Option<BlockHeight>, Self::Error> {
+        wallet::scanning::first_block_without_hybrid_check(self.conn.borrow(), &self.params)
     }
 
     fn hybrid_transactions(
@@ -1738,6 +1763,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         id: AccountUuid,
     ) -> Result<
         Vec<(
+            BlockHeight,
             zcash_client_backend::proto::compact_formats::CompactTx,
             bool,
         )>,
@@ -1748,7 +1774,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
             "SELECT h.compact,EXISTS(SELECT 1 FROM ironwood_received_note_spends s
                  JOIN ironwood_received_notes n ON n.id=s.ironwood_received_note_id
                  JOIN accounts a ON n.account_id=a.id
-                 WHERE a.uuid=?1 AND s.transaction_id=t.id_tx)
+                 WHERE a.uuid=?1 AND s.transaction_id=t.id_tx),h.height
              FROM hybrid_compact_transactions h JOIN blocks b ON b.height=h.height AND b.hash=h.block_hash
              JOIN transactions t ON t.txid=h.txid AND t.block=h.height
              WHERE h.height>=?2 ORDER BY h.height,t.tx_index")?;
@@ -1758,7 +1784,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
                 let bytes: Vec<u8> = r.get(0)?;
                 let tx = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*bytes)
                     .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
-                Ok::<_, SqliteClientError>((tx, r.get(1)?))
+                Ok::<_, SqliteClientError>((r.get::<_, u32>(2)?.into(), tx, r.get(1)?))
             },
         )?;
         rows.collect()
@@ -3528,6 +3554,14 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         self.transactionally(|wdb| wdb.queue_blocks_without_payloads())
     }
 
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_tag_check(
+        &mut self,
+        last: BlockHeight,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.queue_blocks_without_tag_check(last))
+    }
+
     fn update_chain_tip(
         &mut self,
         tip_height: BlockHeight,
@@ -3935,8 +3969,14 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         #[cfg(feature = "orchard")]
         let covered: Vec<_> = blocks
             .iter()
-            .filter(|block| block.payloads_covered())
-            .map(|block| (block.height(), block.block_hash()))
+            .filter_map(|block| {
+                let every_payload = match block.payload_check() {
+                    PayloadCheck::Unchecked => return None,
+                    PayloadCheck::ByTag => false,
+                    PayloadCheck::Complete => true,
+                };
+                Some((block.height(), block.block_hash(), every_payload))
+            })
             .collect();
         let scanned_block_identities: Vec<_> = blocks
             .iter()
@@ -3963,11 +4003,13 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         .map_err(SqliteClientError::from)?;
 
         #[cfg(feature = "orchard")]
-        for (height, hash) in covered {
+        for (height, hash, every_payload) in covered {
             self.conn.0.execute(
-                "INSERT INTO hybrid_scanned_blocks (height,block_hash) VALUES (?1,?2)
-                ON CONFLICT(height) DO UPDATE SET block_hash=excluded.block_hash",
-                rusqlite::params![u32::from(height), hash.0],
+                "INSERT INTO hybrid_scanned_blocks (height, block_hash, every_payload)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(height) DO UPDATE
+                 SET block_hash = excluded.block_hash, every_payload = excluded.every_payload",
+                rusqlite::params![u32::from(height), hash.0, every_payload],
             )?;
         }
         #[cfg(feature = "orchard")]
@@ -4267,7 +4309,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
 
     #[cfg(feature = "orchard")]
     fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params)
+        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params, None)
+    }
+
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_tag_check(
+        &mut self,
+        last: BlockHeight,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params, Some(last))
     }
 
     fn update_chain_tip(
