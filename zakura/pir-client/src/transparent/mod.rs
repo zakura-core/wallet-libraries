@@ -92,6 +92,9 @@ pub use txid::{
 pub use txid::{DisplayLookup, TxidDisplayService, map_sha256};
 #[cfg(feature = "recovery")]
 pub use zakura_pir_protocol::transparent::recovery as recovery_types;
+/// The network named by [`TransparentHistoryRecoveryConfig::network`].
+#[cfg(feature = "recovery")]
+pub use zcash_protocol::consensus::NetworkType;
 #[cfg(feature = "recovery")]
 mod wallet_boundary;
 #[cfg(feature = "recovery")]

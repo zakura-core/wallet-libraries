@@ -1,12 +1,11 @@
 //! A standalone consumer: opens and reopens a companion with no wallet backend.
 //! An empty watch set needs no publication I/O and grants no financial authority.
 use zakura_pir_client::transparent::{
-    BatchState, HttpExchange, HttpFailure, HttpReply, HttpRequest, Outcome,
+    BatchState, HttpExchange, HttpFailure, HttpReply, HttpRequest, NetworkType, Outcome,
     TransparentHistoryRecovery, TransparentHistoryRecoveryConfig,
     engine::{Acceptance, Anchor, ChainView},
     recovery_types::{AccountLifecycle, ChainPoint, RecoveryBlockHash, TransparentAddressWatchSet},
 };
-use zcash_protocol::consensus::NetworkType;
 
 struct LocalChain;
 impl ChainView for LocalChain {
