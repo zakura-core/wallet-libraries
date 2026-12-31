@@ -5843,12 +5843,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         )
     }
 
-    /// Returns every Ironwood note received by `height` that was unspent at that height,
-    /// including notes received by the account's switched key.
-    ///
-    /// The returned note retains its actual recipient. Callers that need the receiving
-    /// key should match the recipient and scope against the account's keys, including
-    /// [`WalletRead::get_switched_ironwood_keys`].
+    /// Returns every Ironwood note received by `height` that was unspent at that height, except
+    /// those of the account's switched key.
     ///
     /// This does not apply transaction construction filters or check witness availability.
     /// Use [`Self::generate_ironwood_witnesses_at_historical_height`] to check the latter.
@@ -5866,6 +5862,31 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             &self.params,
             account,
             height,
+            false,
+        )
+    }
+
+    /// Returns only notes received by the account's switched Ironwood key by
+    /// `height` and unspent at that height, in commitment tree order.
+    ///
+    /// Use [`WalletRead::get_switched_ironwood_keys`] for the corresponding viewing
+    /// key. Like [`Self::get_unspent_ironwood_notes_at_historical_height`], this
+    /// does not check witness availability or apply transaction construction filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a note cannot be reconstructed.
+    pub fn get_unspent_switched_ironwood_notes_at_historical_height(
+        &self,
+        account: AccountUuid,
+        height: BlockHeight,
+    ) -> Result<Vec<ReceivedNote<ReceivedNoteId, orchard::note::Note>>, SqliteClientError> {
+        wallet::orchard::get_unspent_ironwood_notes_at_historical_height(
+            self.conn.borrow(),
+            &self.params,
+            account,
+            height,
+            true,
         )
     }
 

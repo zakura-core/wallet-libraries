@@ -332,7 +332,7 @@ fn a_scan_finds_a_key_switch() {
 }
 
 #[test]
-fn historical_height_tracks_both_keys_across_a_partial_switch() {
+fn historical_height_separates_switched_notes_after_a_partial_switch() {
     let mut st = wallet();
     let account = st.test_account().unwrap().id();
     let switched = keys(&st).1;
@@ -346,14 +346,21 @@ fn historical_height_tracks_both_keys_across_a_partial_switch() {
     let snapshot = |at| {
         st.wallet()
             .db()
-            .get_unspent_ironwood_notes_at_historical_height(account, at)
+            .get_unspent_switched_ironwood_notes_at_historical_height(account, at)
             .unwrap()
             .into_iter()
             .map(|received| *received.note())
             .collect::<Vec<_>>()
     };
-    assert_eq!(snapshot(height - 1), [old[1], old[0]]);
-    assert_eq!(snapshot(height), [old[0], made[0], made[1]]);
+    assert!(snapshot(height - 1).is_empty());
+    assert_eq!(snapshot(height), [made[0], made[1]]);
+    let original = st
+        .wallet()
+        .db()
+        .get_unspent_ironwood_notes_at_historical_height(account, height)
+        .unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].note(), &old[0]);
     assert_eq!(spendable(&st)[0], [old[0]]);
 }
 
