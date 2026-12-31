@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zakura_pir_protocol::discovery::{
-    ENTRY_BYTES, Invalid, Map, PAYLOAD_BYTES, PROTOCOL, ROW_BYTES, ROW_ENTRIES, ROWS, Span,
+    ENTRY_BYTES, Invalid, MAX_MAP_BYTES, Map, PAYLOAD_BYTES, PROTOCOL, ROW_BYTES, ROW_ENTRIES,
+    ROWS, Span,
 };
 
 const GENESIS: [u8; 32] = [5; 32];
@@ -64,15 +65,56 @@ fn a_map_for_another_protocol_or_network_is_refused() {
     let mut empty = fixture();
     empty["activation_height"] = json!(202);
     empty["chunk_sha256s"] = json!([]);
+    empty["chunks_count"] = json!(0);
+    empty["tail_chunk_id"] = Value::Null;
+    empty["total_entries_count"] = json!(0);
     empty["epochs"] = json!([]);
     assert_eq!(parse(&empty), Err(Invalid::Coverage));
     let bytes = serde_json::to_vec(&empty).unwrap();
     assert!(Map::parse(&bytes, &GENESIS, 202).is_ok());
+    empty["total_entries_count"] = json!(1);
+    assert!(Map::parse(&serde_json::to_vec(&empty).unwrap(), &GENESIS, 202).is_err());
+}
+
+#[test]
+fn the_inline_chunk_must_match_its_digest_and_total() {
+    let mut map = fixture();
+    map["chunk_sha256s"][0] = json!("00".repeat(32));
+    assert_eq!(parse(&map), Err(Invalid::Malformed("tail chunk digest")));
+    for total in [2100, 2104] {
+        let mut map = fixture();
+        map["total_entries_count"] = json!(total);
+        assert_eq!(parse(&map), Err(Invalid::Malformed("map total")));
+    }
+    // Removing a whole table can leave every local count and block range consistent.
+    let mut map = fixture();
+    let last = &mut map["epochs"][1];
+    last["entries_count"] = json!(0);
+    last["pir_entries_count"] = json!(0);
+    last["tables"] = json!([]);
+    assert_eq!(parse(&map), Err(Invalid::Malformed("map total")));
+    map["total_entries_count"] = json!(2100);
+    assert_eq!(parse(&map), Err(Invalid::Malformed("tail chunk digest")));
+}
+
+#[test]
+fn discovery_map_size_is_bounded_before_decoding() {
+    let mut bytes = serde_json::to_vec(&fixture()).unwrap();
+    bytes.resize(MAX_MAP_BYTES, b' ');
+    assert!(Map::parse(&bytes, &GENESIS, 100).is_ok());
+    bytes.push(b' ');
+    assert_eq!(
+        Map::parse(&bytes, &GENESIS, 100),
+        Err(Invalid::Malformed("map size"))
+    );
 }
 
 #[test]
 fn a_map_that_could_hide_a_payment_is_refused() {
-    let changes: [fn(&mut Value); 9] = [
+    let changes: [fn(&mut Value); 12] = [
+        |map| map["chunk_size"] = json!(255),
+        |map| map["chunks_count"] = json!(2),
+        |map| map["tail_chunk_id"] = json!(1),
         // Blocks that no span has.
         |map| map["epochs"][1]["start_height"] = json!(201),
         |map| map["epochs"][0]["start_height"] = json!(101),
@@ -112,7 +154,7 @@ fn a_chunk_has_to_match_its_digest() {
 }
 
 #[test]
-fn an_older_chunk_has_to_join_the_later_one() {
+fn discovery_chunks_must_join_and_account_for_the_total() {
     let span = |n: u32| {
         json!({
             "epoch_id": n,
@@ -122,32 +164,48 @@ fn an_older_chunk_has_to_join_the_later_one() {
             "pir_entries_count": 0,
             "spill_entries_count": 0,
             "spill_sha256": hex::encode(Sha256::digest([])),
+            "state": "open",
             "n_buckets": 1,
             "scope_seed": 0,
             "tables": [],
         })
     };
     // A map of 257 blocks, one more than a chunk has spans.
-    let read = |change: fn(&mut Value)| {
+    let read = |change: fn(&mut Value), total: u64, size: usize| {
         let mut chunk = json!({
             "protocol": PROTOCOL,
             "genesis_hash": hex::encode(GENESIS),
             "chunk_id": 0,
+            "chunk_size": 256,
             "epochs": (0..256).map(span).collect::<Vec<_>>(),
         });
         change(&mut chunk);
-        let chunk = serde_json::to_vec(&chunk).unwrap();
+        let mut chunk = serde_json::to_vec(&chunk).unwrap();
+        if size > 0 {
+            chunk.resize(size, b' ');
+        }
         let mut map = fixture();
         map["anchor_height"] = json!(356);
-        map["chunk_sha256s"] = json!([hex::encode(Sha256::digest(&chunk)), "00".repeat(32)]);
+        map["chunks_count"] = json!(2);
+        map["total_entries_count"] = json!(total);
+        map["tail_chunk_id"] = json!(1);
+        // SHA-256 of the server's compact chunk encoding for the single span at 356.
+        let tail = "e2011947d34d3707c7d52fcc6014585b5887ecda21fc737cc5ca762499b892b1";
+        map["chunk_sha256s"] = json!([hex::encode(Sha256::digest(&chunk)), tail]);
         map["epochs"] = json!([span(256)]);
         let map = parse(&map).unwrap();
         map.parse_chunk(0, &chunk, &map.epochs[0])
     };
-    let spans = read(|_| ()).unwrap();
+    let spans = read(|_| (), 0, MAX_MAP_BYTES).unwrap();
+    assert_eq!(
+        read(|_| (), 0, MAX_MAP_BYTES + 1),
+        Err(Invalid::Malformed("chunk size"))
+    );
+    assert_eq!(read(|_| (), 1, 0), Err(Invalid::Malformed("map total")));
     assert_eq!((spans.len(), spans[255].end_height), (256, 355));
 
-    let changes: [fn(&mut Value); 5] = [
+    let changes: [fn(&mut Value); 6] = [
+        |chunk| chunk["chunk_size"] = json!(255),
         |chunk| chunk["chunk_id"] = json!(1),
         |chunk| chunk["genesis_hash"] = json!("04".repeat(32)),
         |chunk| chunk["epochs"][0]["start_height"] = json!(99),
@@ -157,7 +215,10 @@ fn an_older_chunk_has_to_join_the_later_one() {
         },
     ];
     for (n, change) in changes.into_iter().enumerate() {
-        assert!(matches!(read(change), Err(Invalid::Malformed(_))), "{n}");
+        assert!(
+            matches!(read(change, 0, 0), Err(Invalid::Malformed(_))),
+            "{n}"
+        );
     }
 }
 
