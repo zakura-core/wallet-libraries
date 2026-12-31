@@ -477,8 +477,10 @@ Go through the chain in order, one range of blocks at a time. For each range, as
 the table above and read the outputs that come back in the order described there. If that adds tags
 to the list, ask for those too, until nothing is added.
 
-The answers are candidates. Compare each with the compact block at its place before recording a
-payment. An output that is not there, or differs, is a server error.
+The answers are candidates. Put their payloads into ordinary compact blocks and scan these as usual.
+An output that is not in its block at the given place, or differs from it, is a server error. The
+other payloads stay unknown, so such a scan does not count as one of the whole block: a wallet that
+later downloads payloads reads it again. The wallet keeps the payloads that it knows with the block.
 
 ### When the chain rolls back
 

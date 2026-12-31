@@ -35,6 +35,8 @@ use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::Tx
 #[cfg(feature = "orchard")]
 impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>, (), (), ()> {
     /// Advance each address window in output order before the usual spend and position pass.
+    ///
+    /// In a block that does not claim to have every payload, an empty one is unknown.
     pub(crate) fn trial_payloads(
         &mut self,
         block: &CompactBlock,
@@ -65,6 +67,9 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 .zip(&tx.ironwood_opaque_payloads)
                 .enumerate()
             {
+                if bytes.is_empty() && !block.ironwood_opaque_payloads_included {
+                    continue;
+                }
                 let payload =
                     OpaquePayload::from_bytes(bytes.clone()).map_err(|_| invalid(index))?;
                 let candidate = CompactCandidate::new(

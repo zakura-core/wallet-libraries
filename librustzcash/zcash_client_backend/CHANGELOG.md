@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
+  conflicts.
+
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 
@@ -22,6 +25,10 @@ and this library adheres to Rust's notion of
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
+
+- `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
+  elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
+  in them and does not mark the block as fully scanned.
 
 - `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
   outputs that a tag server returns for them, so that a wallet can find payments that request a tag

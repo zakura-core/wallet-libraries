@@ -3803,6 +3803,40 @@ where
     }
 }
 
+/// Fills the payloads that a scan did not know from an earlier scan of the same block.
+#[cfg(feature = "orchard")]
+fn keep_known_payloads(
+    conn: &rusqlite::Transaction<'_>,
+    block: BlockHash,
+    tx: &mut zcash_client_backend::proto::compact_formats::CompactTx,
+) -> Result<(), SqliteClientError> {
+    use prost::Message;
+    use rusqlite::OptionalExtension;
+    if tx.ironwood_opaque_payloads.iter().all(|p| !p.is_empty()) {
+        return Ok(());
+    }
+    let saved = conn
+        .prepare_cached(
+            "SELECT compact FROM hybrid_compact_transactions WHERE txid = ?1 AND block_hash = ?2",
+        )?
+        .query_row(rusqlite::params![tx.txid().as_ref(), block.0], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .optional()?;
+    let Some(saved) = saved else {
+        return Ok(());
+    };
+    let saved = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*saved)
+        .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+    let slots = tx.ironwood_opaque_payloads.iter_mut();
+    for (slot, known) in slots.zip(saved.ironwood_opaque_payloads) {
+        if slot.is_empty() {
+            *slot = known;
+        }
+    }
+    Ok(())
+}
+
 impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P, CL, R> {
     /// Records `key` as the switched Ironwood viewing key of `account`, see
     /// [`WalletRead::get_switched_ironwood_keys`]. The blocks from NU9 on that the wallet has
@@ -3922,14 +3956,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         let compact: Vec<_> = blocks
             .iter()
             .flat_map(|block| {
-                block.compact_ironwood().iter().map(move |tx| {
-                    (
-                        tx.txid(),
-                        block.height(),
-                        block.block_hash(),
-                        prost::Message::encode_to_vec(tx),
-                    )
-                })
+                block
+                    .compact_ironwood()
+                    .iter()
+                    .map(move |tx| (tx.txid(), block.height(), block.block_hash(), tx.clone()))
             })
             .collect();
         #[cfg(feature = "orchard")]
@@ -3975,7 +4005,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             self.read_saved_transaction(*txid, *height)?;
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, hash, bytes) in compact {
+        for (txid, height, hash, mut tx) in compact {
+            keep_known_payloads(self.conn.0, hash, &mut tx)?;
+            let bytes = prost::Message::encode_to_vec(&tx);
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",
                  rusqlite::params![txid.as_ref(), u32::from(height), hash.0, bytes])?;

@@ -98,8 +98,9 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
     }
 }
 
-/// Populate the compact payloads for a trusted full replay. Call the ordinary
-/// compact scanner on the result, even if some messages cannot authenticate.
+/// Fill every missing payload from the full transactions, for a trusted full replay. Reject a
+/// disagreement with any known payload. Call the ordinary compact scanner on the result, even if
+/// some messages cannot authenticate.
 pub fn replay_block<'a>(
     block: &crate::proto::compact_formats::CompactBlock,
     full: impl IntoIterator<Item = &'a Transaction>,
@@ -118,13 +119,20 @@ pub fn replay_block<'a>(
         let tx = bodies
             .remove(&compact.txid())
             .ok_or(Error::Invalid("Missing JoinSplit transaction"))?;
-        if !block.ironwood_opaque_payloads_included {
-            compact.ironwood_opaque_payloads = tracker::outputs(tx)
-                .map(|(_, item)| item.payload.as_bytes().to_vec())
-                .collect();
+        // A block without payloads has no slots. One with supplemental payloads has them all.
+        if !block.ironwood_opaque_payloads_included && compact.ironwood_opaque_payloads.is_empty() {
+            compact
+                .ironwood_opaque_payloads
+                .resize(tracker::outputs(tx).count(), vec![]);
         }
         if !is_compact_form(compact, tx) {
             return Err(Error::Invalid("Replay does not match the compact block"));
+        }
+        let slots = compact.ironwood_opaque_payloads.iter_mut();
+        for (slot, (_, output)) in slots.zip(tracker::outputs(tx)) {
+            if slot.is_empty() {
+                slot.extend_from_slice(output.payload.as_bytes());
+            }
         }
     }
     if !bodies.is_empty() {

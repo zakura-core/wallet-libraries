@@ -39,6 +39,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved.
+
 - Store recovered Ironwood sends without inventing a destination or replacing an address saved when the payment was created.
 
 - Save compact Ironwood data and hybrid address progress with the scanned range.
