@@ -340,6 +340,55 @@ fn a_key_switch_needs_no_switched_key() {
     assert!(matches!(result, Err(TransactionError::NotesWaiting)));
 }
 
+/// The keys of this wallet are no secret, and it only looks for spends of its note.
+#[test]
+fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let request = Request::KeySwitchPayment(paid(&st, 380_000));
+    let review = |st: &Wallet, spendable: Spendable| {
+        let db = st.wallet().db();
+        let largest = largest_key_switch_payment(db, &network, account, spendable.clone())?;
+        assert_eq!(largest.map(u64::from), Some(380_000));
+        propose(db, &network, account, request.clone(), spendable)
+    };
+    let (note, _) = review(&st, MIN.into()).unwrap().terms().inputs()[0];
+    // It doesn't scan the first of these blocks.
+    st.generate_empty_block();
+    let (tip, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+    let result = review(&st, MIN.into());
+    assert!(matches!(result, Err(TransactionError::NotScanned)));
+    let proposal = review(&st, Spendable::Checked(vec![note])).unwrap();
+    let proposal = proposal.unreadable_by_sender();
+
+    let (tree, keys) = (store_head(&mut st), keys(&st));
+    let db = st.wallet_mut().db_mut();
+    let refused = draft(db, &network, None, &proposal, &tree, None);
+    assert!(matches!(refused, Err(TransactionError::Invalid(_))));
+    let id = create(db, &network, &keys, &proposal, Some(&tree), None).unwrap();
+    let tx = db.get_transaction(id).unwrap().unwrap();
+    let old = st.test_account_orchard().unwrap().clone();
+    let own = [old, keys.payment_viewing_key().unwrap()];
+    let scopes = [zip32::Scope::External, zip32::Scope::Internal];
+    let ovks = own.map(|key| scopes.map(|scope| key.to_ovk(scope)));
+    for made in tx.ironwood_joinsplits().unwrap().outputs() {
+        let recovers = |ovk| made.output.recover(ovk, made.rho).is_some();
+        assert!(!ovks.iter().flatten().any(recovers));
+    }
+    let recipient = HashMap::from([((), stranger(&st).payment_viewing_key().unwrap())]);
+    let accounts = HashMap::<(), _>::new();
+    let read =
+        decrypt_transaction_with_switched_keys(&network, None, None, &tx, &accounts, &recipient);
+    let values = read.ironwood_outputs().iter().map(|o| o.note().0.value());
+    assert_eq!(values.map(|v| v.inner()).collect::<Vec<_>>(), [380_000]);
+    // The note is spent now.
+    let spent = Spendable::Checked(vec![note]);
+    let result = propose(st.wallet().db(), &network, account, request, spent);
+    assert!(matches!(result, Err(TransactionError::Invalid(_))));
+}
+
 #[test]
 fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     let mut st = wallet();

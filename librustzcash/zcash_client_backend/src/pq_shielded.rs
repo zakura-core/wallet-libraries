@@ -448,6 +448,25 @@ impl ReviewedTerms {
     }
 }
 
+/// The notes that a transaction may spend.
+#[derive(Clone)]
+pub enum Spendable {
+    /// Those with the confirmations that this requires. The wallet must have scanned every block
+    /// through its current tip.
+    Confirmed(ConfirmationsPolicy),
+    /// Only these notes at old addresses, which a [`Request::KeySwitch`] or a
+    /// [`Request::KeySwitchPayment`] can spend. This is for a wallet that skips blocks. The caller
+    /// has checked that no block through the wallet's current tip spends them, and that they have
+    /// enough confirmations.
+    Checked(Vec<NoteId>),
+}
+
+impl From<ConfirmationsPolicy> for Spendable {
+    fn from(policy: ConfirmationsPolicy) -> Self {
+        Self::Confirmed(policy)
+    }
+}
+
 /// A single wallet's PQ shielded proposal. It holds for as long as its inputs are spendable,
 /// whatever blocks come after the review.
 #[derive(Clone)]
@@ -455,9 +474,11 @@ pub struct Proposal<A> {
     network: NetworkType,
     recipient: Option<IronwoodRecipient>,
     account: A,
-    confirmations: ConfirmationsPolicy,
+    spendable: Spendable,
     locks: LockedInputPolicy,
     terms: ReviewedTerms,
+    /// Whether the account's keys can read what the transaction pays.
+    readable: bool,
 }
 
 impl<A> Proposal<A> {
@@ -471,6 +492,16 @@ impl<A> Proposal<A> {
     pub fn locked_by(self, owner: LockOwner) -> Self {
         let locks = LockedInputPolicy::PreferLocked(NonEmptyBTreeSet::singleton(owner));
         Self { locks, ..self }
+    }
+
+    /// Lets only the recipients read what the transaction pays, for an account whose keys others
+    /// have too. Without this, whoever has them can see who was paid. A Keystone can't approve
+    /// such a transaction.
+    pub fn unreadable_by_sender(self) -> Self {
+        Self {
+            readable: false,
+            ..self
+        }
     }
 }
 
@@ -794,16 +825,19 @@ fn eligible<D: InputSource>(
     account: D::AccountId,
     request: &Request,
     tip: BlockHeight,
-    confirmations: ConfirmationsPolicy,
+    spendable: &Spendable,
     locks: &LockedInputPolicy,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
-    if matches!(
-        request,
-        Request::IronwoodPayment(_) | Request::MixedPayment(_)
-    ) {
-        return payment_notes(db, account, tip, confirmations, locks);
+    match (request, spendable) {
+        (Request::IronwoodPayment(_) | Request::MixedPayment(_), Spendable::Confirmed(policy)) => {
+            payment_notes(db, account, tip, *policy, locks)
+        }
+        (Request::KeySwitch(_) | Request::KeySwitchPayment(_), _)
+        | (Request::SaplingWithdrawal(_), Spendable::Confirmed(_)) => {
+            spendable_old_notes(db, account, old_pools(request), tip, spendable, locks)
+        }
+        (_, Spendable::Checked(_)) => Err(Error::Invalid("Only a key switch takes checked notes")),
     }
-    spendable_old_notes(db, account, old_pools(request), tip, confirmations, locks)
 }
 
 /// The notes in `pools` at the old addresses of `account`, [`in_proof_order`].
@@ -812,19 +846,32 @@ fn spendable_old_notes<D: InputSource>(
     account: D::AccountId,
     pools: &[ShieldedPool],
     tip: BlockHeight,
-    confirmations: ConfirmationsPolicy,
+    spendable: &Spendable,
     locks: &LockedInputPolicy,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
-    let notes = db.select_spendable_notes(
-        account,
-        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
-        pools,
-        (tip + 1).into(),
-        confirmations,
-        &[],
-        LockFilter::Policy(locks),
-    );
-    Ok(in_proof_order(old_notes(notes.map_err(Error::Wallet)?)))
+    let (target, locks) = ((tip + 1).into(), LockFilter::Policy(locks));
+    let notes = match spendable {
+        Spendable::Confirmed(policy) => db
+            .select_spendable_notes(
+                account,
+                TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+                pools,
+                target,
+                *policy,
+                &[],
+                locks,
+            )
+            .map(old_notes),
+        Spendable::Checked(notes) => {
+            let notes = notes.iter().filter(|id| pools.contains(&id.protocol()));
+            let find = |id: &NoteId| {
+                let index = id.output_index().into();
+                db.get_spendable_note(id.txid(), id.protocol(), index, target, locks)
+            };
+            notes.filter_map(|id| find(id).transpose()).collect()
+        }
+    };
+    Ok(in_proof_order(notes.map_err(Error::Wallet)?))
 }
 
 /// The pools of the old notes that `request` moves.
@@ -852,13 +899,13 @@ fn select<D: InputSource>(
     request: &Request,
     coins: Option<&IronwoodPayment>,
     tip: BlockHeight,
-    confirmations: ConfirmationsPolicy,
+    spendable: &Spendable,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     if coins.is_some_and(|c| c.funding() == Funding::CoinsOnly) {
         return Ok(vec![]);
     }
     let unlocked = LockedInputPolicy::Exclude;
-    let eligible = eligible(db, account, request, tip, confirmations, &unlocked)?;
+    let eligible = eligible(db, account, request, tip, spendable, &unlocked)?;
     let held = taken_in(request, &eligible);
     if let Some(notes) = choose(request, coins, eligible) {
         return Ok(notes);
@@ -1008,37 +1055,51 @@ fn scanned_tip<D: WalletRead>(db: &D) -> Result<BlockHeight, Error<D::Error>> {
     Ok(tip)
 }
 
-/// The scanned tip, if a transaction in the next block can be one of this module.
+/// The tip through which nothing spends the notes of `spendable`.
+fn checked_tip<D: WalletRead>(
+    db: &D,
+    spendable: &Spendable,
+) -> Result<BlockHeight, Error<D::Error>> {
+    match spendable {
+        Spendable::Confirmed(_) => scanned_tip(db),
+        Spendable::Checked(_) => {
+            let tip = db.chain_height().map_err(Error::Wallet)?;
+            tip.ok_or(Error::NotScanned)
+        }
+    }
+}
+
+/// The [`checked_tip`], if a transaction in the next block can be one of this module.
 fn nu9_tip<D: WalletRead>(
     db: &D,
     params: &impl Parameters,
+    spendable: &Spendable,
 ) -> Result<BlockHeight, Error<D::Error>> {
-    let tip = scanned_tip(db)?;
+    let tip = checked_tip(db, spendable)?;
     if BranchId::for_height(params, tip + 1) != BranchId::Nu9 {
         return Err(Error::Invalid("Transaction requires a NU9 target height"));
     }
     Ok(tip)
 }
 
-/// Review a transaction that spends notes with the confirmations that `confirmations` requires.
+/// Review a transaction that spends some of the `spendable` notes.
 /// A payment spends as few notes as cover it, largest first, but one that switches keys as many as
 /// that costs nothing more for. A key switch moves as much value as one can, and leaves notes
 /// behind that aren't worth their fee. The others spend up to two.
 /// If a key switch or a withdrawal finds nothing now, the error tells if notes are still waiting.
-/// The wallet must have scanned every block through its current tip.
 /// No spending keys are required for review.
 pub fn propose<D, A, E>(
     db: &D,
     params: &impl Parameters,
     account: A,
     request: Request,
-    confirmations: ConfirmationsPolicy,
+    spendable: impl Into<Spendable>,
 ) -> Result<Proposal<A>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    propose_inner(db, params, account, request, None, confirmations)
+    propose_inner(db, params, account, request, None, spendable.into())
 }
 
 /// The key switches that repeated calls of [`propose`] make of the old notes in `pool` that
@@ -1055,9 +1116,10 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let tip = nu9_tip(db, params)?;
+    let spendable = confirmations.into();
+    let tip = nu9_tip(db, params, &spendable)?;
     let (request, unlocked) = (Request::KeySwitch(pool), LockedInputPolicy::Exclude);
-    let mut notes = &eligible(db, account, &request, tip, confirmations, &unlocked)?[..];
+    let mut notes = &eligible(db, account, &request, tip, &spendable, &unlocked)?[..];
     let mut plan = vec![];
     while let Some(proofs) = next_key_switch(pool, &proof_values(notes)) {
         let (spent, rest) = notes.split_at(notes_in(notes, proofs));
@@ -1106,7 +1168,7 @@ impl<A> SaplingWithdrawal<A> {
             network: self.network,
             recipient: None,
             account: self.account,
-            confirmations: self.confirmations,
+            spendable: self.confirmations.into(),
             locks: LockedInputPolicy::Exclude,
             terms: ReviewedTerms {
                 request: Request::SaplingWithdrawal(receiver),
@@ -1117,6 +1179,7 @@ impl<A> SaplingWithdrawal<A> {
                 fee: self.fee,
                 outputs: vec![self.value - self.fee],
             },
+            readable: true,
         })
     }
 }
@@ -1135,9 +1198,10 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let tip = nu9_tip(db, params)?;
+    let spendable = confirmations.into();
+    let tip = nu9_tip(db, params, &spendable)?;
     let (pools, unlocked) = (&[ShieldedPool::Sapling], LockedInputPolicy::Exclude);
-    let mut notes = spendable_old_notes(db, account, pools, tip, confirmations, &unlocked)?;
+    let mut notes = spendable_old_notes(db, account, pools, tip, &spendable, &unlocked)?;
     let total = |values: &[u64]| values.iter().sum::<u64>();
     let covers = |values: &[u64]| withdraw(total(values)).is_some();
     let mut plan = vec![];
@@ -1203,11 +1267,12 @@ where
     if !matches!(from_old, Err(Error::Invalid(_))) {
         return from_old;
     }
-    let tip = nu9_tip(db, params)?;
+    let spendable = confirmations.into();
+    let tip = nu9_tip(db, params, &spendable)?;
     let mut most = 0;
     for request in [new, old] {
         let unlocked = LockedInputPolicy::Exclude;
-        let notes = eligible(db, account, &request, tip, confirmations, &unlocked)?;
+        let notes = eligible(db, account, &request, tip, &spendable, &unlocked)?;
         let (sizes, largest) = in_turn(&request);
         most += most_in_turn(&taken_in(&request, &notes), sizes, largest);
     }
@@ -1241,7 +1306,7 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    nu9_tip(db, params)?;
+    nu9_tip(db, params, &confirmations.into())?;
     let nothing = Payment::without_memo(to.clone(), Zatoshis::ZERO);
     let old_pay = old_notes_can_pay(params, &nothing).map_err(Error::Invalid)?;
     let mut most = largest_payment(db, account, confirmations)?;
@@ -1281,14 +1346,15 @@ pub fn largest_key_switch_payment<D, A, E>(
     db: &D,
     params: &impl Parameters,
     account: A,
-    confirmations: ConfirmationsPolicy,
+    spendable: impl Into<Spendable>,
 ) -> Result<Option<Zatoshis>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
 {
-    let tip = nu9_tip(db, params)?;
+    let spendable = spendable.into();
+    let tip = nu9_tip(db, params, &spendable)?;
     let (pools, unlocked) = (&[ShieldedPool::Ironwood], LockedInputPolicy::Exclude);
-    let notes = spendable_old_notes(db, account, pools, tip, confirmations, &unlocked)?;
+    let notes = spendable_old_notes(db, account, pools, tip, &spendable, &unlocked)?;
     let amount = largest_switched_amount(&proof_values(&notes));
     Ok(amount.and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
@@ -1324,7 +1390,7 @@ where
     }
     let request = Request::MixedPayment(receiver);
     let coins = Some(Arc::new(coins));
-    propose_inner(db, params, account, request, coins, confirmations)
+    propose_inner(db, params, account, request, coins, confirmations.into())
 }
 
 fn propose_inner<D, A, E>(
@@ -1333,13 +1399,13 @@ fn propose_inner<D, A, E>(
     account: A,
     request: Request,
     coins: Option<Arc<IronwoodPayment>>,
-    confirmations: ConfirmationsPolicy,
+    spendable: Spendable,
 ) -> Result<Proposal<A>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    let tip = nu9_tip(db, params)?;
+    let tip = nu9_tip(db, params, &spendable)?;
     if let Request::SaplingWithdrawal(receiver) = &request {
         check_withdrawal_receiver(receiver, params.network_type()).map_err(Error::widen)?;
     }
@@ -1362,14 +1428,15 @@ where
             return Err(Error::Invalid("Internal addresses are reserved for change"));
         }
     }
-    let notes = select(db, account, &request, coins.as_deref(), tip, confirmations)?;
+    let notes = select(db, account, &request, coins.as_deref(), tip, &spendable)?;
     Ok(Proposal {
         network: params.network_type(),
         recipient,
         account,
-        confirmations,
+        spendable,
         locks: LockedInputPolicy::Exclude,
         terms: review(request, coins, &notes)?,
+        readable: true,
     })
 }
 
@@ -1577,6 +1644,9 @@ where
     ) {
         return Err(Error::Invalid("A Keystone cannot approve hybrid delivery"));
     }
+    if !proposal.readable {
+        return Err(Error::Invalid("A Keystone needs to read what it pays"));
+    }
     match proposal.terms().request {
         Request::KeySwitch(_) | Request::KeySwitchPayment(_) => (),
         Request::IronwoodPayment(_) if keys.is_some() => (),
@@ -1665,7 +1735,7 @@ where
         proposal.account,
         &terms.request,
         tip,
-        proposal.confirmations,
+        &proposal.spendable,
         &proposal.locks,
     )?;
     let reviewed = |input: &(NoteId, u32)| {
@@ -1692,7 +1762,7 @@ where
     A: Copy,
 {
     let terms = proposal.terms();
-    let tip = scanned_tip(db)?;
+    let tip = checked_tip(db, &proposal.spendable)?;
     let activation = params.activation_height(NetworkUpgrade::Nu9);
     let (Some(last_before), BranchId::Nu9) = (
         activation.map(|height| u32::from(height) - 1),
@@ -1814,6 +1884,7 @@ fn one_time_key(id: KeyId) -> Result<OneTimeKeyId, &'static str> {
 /// The Ironwood notes that a transaction with these `terms` makes, one for each of its outputs. A
 /// hardware wallet builds each of them again, so change and padding have a key that recovers them
 /// as payments do. That also ties every transaction to the account's switched key.
+/// [`Proposal::unreadable_by_sender`] leaves that key out for all but change.
 ///
 /// If it spends notes of a `one_time` address, one of its notes goes to the account even if there
 /// is no change. A restored wallet needs that to find the spend, as after an ordinary send, see
@@ -1825,6 +1896,7 @@ fn ironwood_outputs<A>(
 ) -> Option<Vec<Output>> {
     let terms = proposal.terms();
     let padding = throwaway_address();
+    let sender = proposal.readable.then_some(zip32::Scope::External);
     let output = |(index, &value): (usize, &u64)| {
         let to = |to, sender| Output {
             to,
@@ -1848,11 +1920,11 @@ fn ironwood_outputs<A>(
             Request::IronwoodPayment(payment) => (Some(payment), JOINSPLIT_NOTES),
         };
         Some(match payment {
-            _ if value == 0 => to(To::Padding(padding), Some(zip32::Scope::External)),
+            _ if value == 0 => to(To::Padding(padding), sender),
             Some(payment) if index % size == 0 => {
                 let address = payment.recipient_address().clone();
                 let recipient = To::Address(proposal.recipient.as_ref()?.address(), address);
-                let mut paid = to(recipient, Some(zip32::Scope::External));
+                let mut paid = to(recipient, sender);
                 if let Some(memo) = payment.memo().filter(|_| index == 0) {
                     paid.memo = memo.clone();
                 }

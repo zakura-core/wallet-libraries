@@ -777,7 +777,7 @@ impl<A: Copy> Proven<A> {
         if height >= Some(tx.expiry_height()) {
             return Err(Error::Invalid("The transaction expired. Review again"));
         }
-        let tip = scanned_tip(db)?;
+        let tip = checked_tip(db, &record.proposal.spendable)?;
         // A rollback takes the block away until the wallet has scanned that height again.
         let block = db.get_block_hash(record.anchor.height.into());
         let block = block.map_err(Error::Wallet)?.ok_or(Error::NotScanned)?;
@@ -958,9 +958,10 @@ mod tests {
             network: MAIN_NETWORK.network_type(),
             recipient: None,
             account: (),
-            confirmations: ConfirmationsPolicy::MIN,
+            spendable: Spendable::Confirmed(ConfirmationsPolicy::MIN),
             locks: LockedInputPolicy::Exclude,
             terms: terms.clone(),
+            readable: true,
         };
         let viewing = keys.viewing_keys().unwrap();
         let made = ironwood_outputs(&MAIN_NETWORK, &proposal, false).unwrap();
