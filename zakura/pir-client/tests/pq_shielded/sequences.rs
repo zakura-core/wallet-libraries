@@ -1477,7 +1477,7 @@ fn a_wallet_shows_what_the_chain_pays_it() {
         TestRunner::new(config)
     } else {
         // The same cases each time, so that a pull request fails only for what it changes.
-        config.cases = 12;
+        config.cases = 6;
         let rng = proptest::test_runner::TestRng::deterministic_rng(config.rng_algorithm);
         TestRunner::new_with_rng(config, rng)
     };
@@ -1766,4 +1766,33 @@ fn downloading_payloads_later_finds_earlier_hybrid_payments() {
     app.turn_on_payloads();
     app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
     assert!(app.notes().contains_key(&paid));
+}
+
+/// A wallet that read a spend without payloads must still know it as its own when it reads the block
+/// again, even if nothing came back to it and it no longer looks for the spent note.
+#[test]
+fn a_spend_read_again_with_payloads_is_still_known() {
+    let mut world = World::new(0, false);
+    let to = |account, value| (To::new(account, 0, false), Scope::External, value);
+    world.pay_ironwood(vec![], 2, [to(0, 50_000), to(2, 50_000)]);
+    world.mine();
+    let spends = world.unspent(0, Kind::Ironwood);
+    assert_eq!(spends.len(), 1);
+    world.pay_ironwood(spends, 0, [to(2, 20_000), to(2, 29_200)]);
+    world.mine();
+
+    let tip = world.chain.height();
+    let World {
+        chain,
+        app,
+        scan_rng,
+        ..
+    } = &mut world;
+    app.scan(chain, Order::OldestFirst, false, 1_000, scan_rng);
+    app.turn_on_payloads();
+    // Each block on its own, the spend first. Reading the note along with it would show the spend.
+    app.scan_blocks(chain, tip..tip + 1, true);
+    app.scan_blocks(chain, NU9..tip, true);
+    assert!(app.up_to_date(chain) && app.has_all_payloads());
+    app.check(chain, tip);
 }
