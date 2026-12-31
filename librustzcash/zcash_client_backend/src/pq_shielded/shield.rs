@@ -242,7 +242,9 @@ fn plan(
             shielding(coins, most, Zatoshis::ZERO, without)
         });
     }
-    Err(if all || total(&offered)? <= amount {
+    // If these can shield nothing, no others can.
+    let nothing = most(&coins)?.is_none();
+    Err(if all || nothing || total(&offered)? <= amount {
         PaymentError::InsufficientFunds
     } else {
         PaymentError::TooLarge
@@ -751,6 +753,23 @@ mod tests {
             let more = (all.amount() + Zatoshis::const_from_u64(1)).unwrap();
             let more = plan(PaymentAmount::Exact(more)).map(|_| ());
             assert!(matches!(more, Err(PaymentError::TooLarge)));
+        }
+    }
+
+    /// Several transactions don't help if no coins cover the fee of one.
+    #[test]
+    fn coins_that_shield_nothing_are_not_too_large() {
+        let mut coins = vec![pq_coin(1, 2_000); 7];
+        for (index, (coin, _)) in (0..).zip(&mut coins) {
+            let SelectedCoin::PqTransparent { outpoint, .. } = coin else {
+                panic!()
+            };
+            *outpoint = OutPoint::new([2; 32], index);
+        }
+        coins.push(legacy_coin(1_000, false));
+        for amount in [None, Some(1), Some(13_000)] {
+            let made = plan(&coins, amount);
+            assert_eq!(made, Err("InsufficientFunds".into()), "{amount:?}");
         }
     }
 
