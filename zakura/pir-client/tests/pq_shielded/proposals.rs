@@ -512,7 +512,7 @@ fn old_notes_alone_can_need_several_payments() {
         let (db, payment) = (st.wallet().db(), paid(&st, amount));
         propose_payment(db, st.network(), account, payment, true, MIN).map(|_| ())
     };
-    assert!(review(20 * 500_000 - 192_000).is_ok());
+    assert!(review(10 * 500_000 - 120_000).is_ok());
     let result = review(22 * 500_000);
     assert!(matches!(result, Err(TransactionError::TooManyNotes)));
 }
