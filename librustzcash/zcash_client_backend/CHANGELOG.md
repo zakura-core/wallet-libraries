@@ -12,6 +12,17 @@ and this library adheres to Rust's notion of
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
+### Added
+
+- `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
+  elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
+  in them and does not mark the block as fully scanned. A store replaces such payloads with
+  `take_payloads` once it has the transaction.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Fixed
+
 - `HybridAddressStore::retain_hybrid_addresses` must queue again the scanned blocks above the lowest
   unread one when it raises the count. Custom stores must do the same.
 
@@ -31,11 +42,6 @@ and this library adheres to Rust's notion of
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
-
-- `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
-  elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
-  in them and does not mark the block as fully scanned. A store replaces such payloads with
-  `take_payloads` once it has the transaction.
 
 - `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
   outputs that a tag server returns for them, so that a wallet can find payments that request a tag
@@ -163,7 +169,7 @@ and this library adheres to Rust's notion of
 - Public enhancement now tries hybrid recovery only when an account cannot read an Ironwood JoinSplit output with its ordinary keys.
 
 - `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
-- Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
+- Use Common 8.0.0-alpha.10. The standard fee rule now takes `IronwoodFeeInputs`
   so fees account for opaque payloads as well as the number of actions.
 
 ## [0.2.0-rc.14] - 2026-12-22

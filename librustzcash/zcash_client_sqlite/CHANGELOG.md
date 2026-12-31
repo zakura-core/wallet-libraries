@@ -7,7 +7,21 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
+  payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
+  so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Fixed
+
+- Saving a payment now rejects reserved PQ transparent inputs. Pending spends
+  keep their coins out of the spendable balance and coin selection until they
+  expire or a mined spend takes their place.
+- Sending the maximum no longer fails with a database error while a payment to a
+  one-time address, whose block a reorganization removed, waits for its recovery.
 
 - When an app gives out a hybrid address while the wallet is still restoring, the blocks that it must
   read again come before older history. Notes in the newest blocks can be spent again sooner.
@@ -45,9 +59,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
-  payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
-  so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
+- `WalletDb::get_unspent_switched_ironwood_notes_at_historical_height` returns
+  the switched notes unspent at a snapshot. The existing query still excludes them.
 
 - The `pq-shielded-transactions` feature stores the keys that an account needs for NU9.
   `WalletDb::set_switched_viewing_keys` keeps those of a hardware account, with which the wallet
@@ -91,14 +104,6 @@ and this library adheres to Rust's notion of
 - `SqliteClientError::RecoveryTreesChanged`, behind the `recovery-trees` feature:
   a rollback or another update changed the wallet's blocks or the stored data
   during an update, which can be repeated.
-
-### Fixed
-
-- Saving a payment now rejects reserved PQ transparent inputs. Pending spends
-  keep their coins out of the spendable balance and coin selection until they
-  expire or a mined spend takes their place.
-- Sending the maximum no longer fails with a database error while a payment to a
-  one-time address, whose block a reorganization removed, waits for its recovery.
 
 ## [0.2.0-rc.14] - 2026-12-22
 
