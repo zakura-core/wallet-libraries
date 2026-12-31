@@ -71,7 +71,7 @@ pub(super) fn search(
     answer.record(db, source, from, limit).unwrap()
 }
 
-fn first_undiscovered(st: &Wallet) -> BlockHeight {
+pub(super) fn first_undiscovered(st: &Wallet) -> BlockHeight {
     let db = st.wallet().db();
     db.first_undiscovered_block().unwrap().unwrap()
 }

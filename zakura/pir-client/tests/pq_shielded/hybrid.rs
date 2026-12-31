@@ -20,6 +20,15 @@ pub(super) enum Delivery {
         secret: [u8; 32],
         counter: u64,
     },
+    /// The payment after the first one, which is the output before it.
+    SecondOfTwo,
+    /// Change with a tag, from the account with this secret.
+    Change {
+        secret: [u8; 32],
+        counter: u64,
+    },
+    /// To an address that does not ask for a tag.
+    Untagged,
 }
 
 pub(super) fn payment_pair(
@@ -134,6 +143,18 @@ pub(super) fn joinsplit(
     expiry_height: u32,
     rng: &mut impl rand_10::CryptoRng,
 ) -> (Transaction, [orchard::Note; 2]) {
+    let (tx, notes, _) = joinsplit_with_secrets(nullifiers, outputs, ovk, expiry_height, rng);
+    (tx, notes)
+}
+
+/// The same, with the secret of the channel that each output opens if it is a first payment.
+pub(super) fn joinsplit_with_secrets(
+    nullifiers: [orchard::note::Nullifier; 2],
+    outputs: [Output<'_>; 2],
+    ovk: &orchard::keys::OutgoingViewingKey,
+    expiry_height: u32,
+    rng: &mut impl rand_10::CryptoRng,
+) -> (Transaction, [orchard::Note; 2], [Option<[u8; 32]>; 2]) {
     use orchard::{
         Note, Proof,
         note::{NoteVersion, RandomSeed, Rho},
@@ -147,7 +168,8 @@ pub(super) fn joinsplit(
         },
     };
     let (mut notes, mut encrypted, mut payloads) = (vec![], vec![], vec![]);
-    for (nullifier, to) in nullifiers.iter().zip(outputs) {
+    let mut secrets = [None; 2];
+    for (index, (nullifier, to)) in nullifiers.iter().zip(outputs).enumerate() {
         let rho = Rho::from_bytes(&nullifier.to_bytes()).unwrap();
         let note = Note::from_parts(
             *to.to.ironwood(),
@@ -162,19 +184,34 @@ pub(super) fn joinsplit(
             Delivery::Regular => {
                 JoinSplitOutput::encrypt(Some(ovk), note, *text.as_array(), rng).unwrap()
             }
-            Delivery::Hybrid | Delivery::Repeat { .. } => {
+            _ => {
                 use zcash_keys::hybrid::delivery::{self, tags};
+                let numbered = |sequence: tags::Sequence, secret, counter| {
+                    let cmx = note.commitment().into();
+                    let cmx = orchard::note::ExtractedNoteCommitment::to_bytes(cmx);
+                    sequence.tag(&[5; 32], &secret, counter, &cmx)
+                };
                 let tag = match to.delivery {
                     Delivery::Repeat { secret, counter } => {
-                        let cmx = note.commitment().into();
-                        let cmx = orchard::note::ExtractedNoteCommitment::to_bytes(cmx);
-                        tags::Sequence::Channel.tag(&[5; 32], &secret, counter, &cmx)
+                        numbered(tags::Sequence::Channel, secret, counter)
                     }
+                    Delivery::SecondOfTwo => {
+                        numbered(tags::Sequence::Channel, secrets[0].unwrap(), 1)
+                    }
+                    Delivery::Change { secret, counter } => {
+                        numbered(tags::Sequence::Change, secret, counter)
+                    }
+                    // Encryption replaces this with random bytes.
+                    Delivery::Untagged => [0; 32],
                     _ => tags::first_tag(&[5; 32], to.to),
                 };
-                let asking = to.to.clone().with_pir_discovery(true);
-                let (output, payload, _) =
-                    delivery::encrypt(&note, text.as_array(), &asking, ovk, tag, rng).unwrap();
+                let asks = !matches!(to.delivery, Delivery::Untagged);
+                let address = to.to.clone().with_pir_discovery(asks);
+                let (output, payload, note_key) =
+                    delivery::encrypt(&note, text.as_array(), &address, ovk, tag, rng).unwrap();
+                if matches!(to.delivery, Delivery::Hybrid) {
+                    secrets[index] = Some(tags::channel_secret(&note_key));
+                }
                 (output, payload)
             }
         };
@@ -216,7 +253,7 @@ pub(super) fn joinsplit(
             key_switch: None,
         })
         .unwrap();
-    (tx, notes.try_into().unwrap())
+    (tx, notes.try_into().unwrap(), secrets)
 }
 
 use zcash_client_backend::{
