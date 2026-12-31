@@ -9,6 +9,10 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- With Private queries on, a wallet recovers whom it paid after NU9, and with what memo. Enhance
+  records of JoinSplit outputs were read as Actions, so each sent payment was `NotRecoverable`. An
+  `EnhancePirStorage` that stores switched keys must implement `get_switched_ironwood_key`.
+
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
