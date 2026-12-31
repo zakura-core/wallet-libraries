@@ -94,8 +94,7 @@ that address. After a bad row, the wallet goes on with the search as if the row 
 then reports it, so the search looks the same. A table that returns more outputs than it has counts
 as bad too, since a server could otherwise make up payments that keep the wallet asking. How much
 there is to fetch is still up to the server, so an app limits the time of a search. The next search
-after a bad row asks for everything again, which a
-server that placed the bad row can see.
+after a bad row asks for everything again, which a server that placed the bad row can see.
 
 ## Application transports
 

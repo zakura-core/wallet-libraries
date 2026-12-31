@@ -305,17 +305,21 @@ impl<T: Transport> Client<T> {
 
         let answers = self.answers.entry(table.session_id).or_default();
         let ours = |entry: &Entry| new.contains(&entry.lookup());
-        // Two lookups can share a row.
+        // Each payment can lead to a tag that the wallet asks for next. A server that makes them up
+        // as it goes could keep the wallet asking, so a table gives no more than it says it has.
         for entry in entries.into_iter().filter(ours) {
-            answers.found.entry(place(&entry)).or_insert(entry);
+            let at = place(&entry);
+            // Two lookups can share a row.
+            if answers.found.contains_key(&at) {
+                continue;
+            }
+            if answers.found.len() == table.entries_count as usize {
+                self.bad.get_or_insert(Invalid::Malformed("table size"));
+                break;
+            }
+            answers.found.insert(at, entry);
         }
         answers.asked.extend(new);
-        // Each payment can lead to a tag that the wallet asks for next. A server that makes them up
-        // as it goes could keep the wallet asking.
-        if answers.found.len() > table.entries_count as usize {
-            answers.found.clear();
-            self.bad.get_or_insert(Invalid::Malformed("table size"));
-        }
         Ok(())
     }
 
