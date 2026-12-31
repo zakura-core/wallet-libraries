@@ -2,12 +2,14 @@
 
 ## [Unreleased]
 
-## [0.3.0-alpha.1] - 2026-12-31
-
 ### Added
 
 - `discovery`, behind the `discovery` feature: finds a wallet's hybrid payments by their tags
   through a caller-supplied transport, without everyone's payloads.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Added
 
 - Update compact and private recovery paths through a configured Ztreamer channel after scanning.
 
