@@ -56,7 +56,9 @@ fn valid_payloads(tx: &CompactTx) -> bool {
     }
 }
 
-fn validate(block: &CompactBlock) -> Result<(), Status> {
+/// Validate the coverage marker, transaction ordering and Ironwood payloads of one compact block.
+/// Callers streaming ranges must also check heights, continuity and successful stream completion.
+pub fn validate(block: &CompactBlock) -> Result<(), Status> {
     if !block.ironwood_opaque_payloads_included {
         return Err(Status::data_loss(
             "Missing Ironwood payload coverage marker",

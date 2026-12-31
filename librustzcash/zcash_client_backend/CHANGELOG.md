@@ -17,6 +17,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Wallets with their own transport can validate compact Ironwood payloads and apply a single authorized public response using the same checks as the shared queue.
+
 - Wallet stores can report previously linked Ironwood spends through `WalletRead::known_ironwood_spends` so repeat scans retain outgoing payments without change.
 
 - Public enhancement uses the mined height or transaction evidence to read older payments. Legacy payments with neither a height nor an expiry stay pending.
