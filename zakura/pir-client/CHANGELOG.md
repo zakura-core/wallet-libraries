@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Enhance accepts Testnet publications in a Testnet wallet. A wallet still refuses a publication of
+  any network but its own, and all of them on Regtest.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Added

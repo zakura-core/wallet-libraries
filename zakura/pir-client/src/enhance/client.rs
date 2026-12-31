@@ -70,9 +70,9 @@ impl GenerationAcceptance {
     }
     pub fn validate(&self, manifest: &Manifest) -> Result<(), ClientError> {
         manifest.validate().map_err(ClientError::Generation)?;
-        if self.network != "main" || manifest.network != self.network {
+        if manifest.network != self.network {
             return Err(ClientError::Generation(
-                "Enhance PIR is only defined for mainnet".into(),
+                "manifest is for another network".into(),
             ));
         }
         if manifest.anchor_height < self.activation_height {

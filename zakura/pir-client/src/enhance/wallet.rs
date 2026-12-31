@@ -296,9 +296,12 @@ mod tests {
 mod acceptance_tests {
     use super::*;
     use crate::enhance::*;
-    use zcash_client_backend::data_api::{WalletRead, testing::TestBuilder};
+    use zcash_client_backend::data_api::{
+        WalletRead,
+        testing::{AddressType, IronwoodFvk, TestBuilder},
+    };
     use zcash_client_sqlite::testing::{BlockCache, db::TestDbFactory};
-    use zcash_protocol::local_consensus::LocalNetwork;
+    use zcash_protocol::{local_consensus::LocalNetwork, value::Zatoshis};
     #[test]
     fn snapshot_anchor_uses_v4_coverage_and_scanned_wallet_state() {
         let activation = BlockHeight::from_u32(100_000);
@@ -354,8 +357,8 @@ mod acceptance_tests {
             state.wallet().db().enhance_pir_snapshot_status(actual),
             Ok(EnhancePirSnapshotStatus::Accepted)
         ));
-        // The v4 wire contract is mainnet-only, so a local test network cannot
-        // accept even an anchor that its database recognizes.
+        // Only mainnet and testnet have publications, so a local test network
+        // cannot accept even an anchor that its database recognizes.
         assert!(
             acceptance(
                 state.wallet().db(),
@@ -393,5 +396,68 @@ mod acceptance_tests {
             snapshot_anchor(&manifest),
             Err(ClientError::Generation(_))
         ));
+    }
+
+    /// The heights of a local network under the name of another.
+    #[derive(Clone)]
+    struct Named(NetworkType, LocalNetwork);
+    impl Parameters for Named {
+        fn network_type(&self) -> NetworkType {
+            self.0
+        }
+        fn activation_height(&self, upgrade: NetworkUpgrade) -> Option<BlockHeight> {
+            self.1.activation_height(upgrade)
+        }
+    }
+
+    #[test]
+    fn a_wallet_accepts_only_publications_of_its_own_public_network() {
+        let activation = Some(BlockHeight::from_u32(100_000));
+        let network = LocalNetwork {
+            nu6: activation,
+            nu6_1: activation,
+            nu6_2: activation,
+            nu6_3: activation,
+            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
+        };
+        let mut state = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account = state.test_account().unwrap();
+        let fvk = IronwoodFvk(account.usk().orchard().into());
+        let value = Zatoshis::const_from_u64(50_000);
+        let (height, _, _) = state.generate_next_block(&fvk, AddressType::DefaultExternal, value);
+        state.scan_cached_blocks(height, 1);
+        let block = state.wallet().db().block_metadata(height).unwrap().unwrap();
+
+        let records = u64::from(block.ironwood_tree_size().unwrap());
+        let mut manifest = crate::enhance::test_support::synthetic_manifest(
+            records,
+            |_| "00".repeat(32),
+            &"00".repeat(32),
+        );
+        manifest.anchor_height = u64::from(u32::from(height));
+        manifest.anchor_block_hash = block.block_hash().to_string();
+        for wallet in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+            for published in ["main", "test", "regtest", "testnet"] {
+                manifest.network = published.into();
+                let limits = ClientResourceLimits::new(65_536);
+                let params = Named(wallet, network);
+                let result = acceptance(state.wallet().db(), &manifest, &params, limits).unwrap();
+                let own = matches!(
+                    (wallet, published),
+                    (NetworkType::Main, "main") | (NetworkType::Test, "test")
+                );
+                assert_eq!(
+                    matches!(result, Ok(Acceptance::Accepted(_))),
+                    own,
+                    "{wallet:?} {published}"
+                );
+                assert_eq!(result.is_err(), !own);
+            }
+        }
     }
 }
