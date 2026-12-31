@@ -4024,10 +4024,10 @@ fn keep_known_payloads(
     };
     let saved = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*saved)
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
-    let slots = tx.ironwood_opaque_payloads.iter_mut();
-    for (slot, known) in slots.zip(saved.ironwood_opaque_payloads) {
-        if !known.is_empty() {
-            *slot = known;
+    let slots = tx.ironwood_payloads_mut();
+    for (slot, known) in slots.zip(saved.ironwood_outputs()) {
+        if !known.opaque_payload.is_empty() {
+            *slot = known.opaque_payload.to_vec();
         }
     }
     Ok(())

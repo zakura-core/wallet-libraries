@@ -933,7 +933,8 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
 #[cfg(feature = "orchard")]
 fn has_payloads(block: &CompactBlock) -> bool {
     let mut txs = block.vtx.iter();
-    block.ironwood_opaque_payloads_included || txs.any(|tx| !tx.ironwood_opaque_payloads.is_empty())
+    block.ironwood_opaque_payloads_included
+        || txs.any(|tx| tx.ironwood_outputs().any(|o| !o.opaque_payload.is_empty()))
 }
 
 /// What the trial decryption of a block depends on besides the viewing keys.
@@ -1259,7 +1260,14 @@ where
             .map_err(Error::Scan)?;
 
             #[cfg(feature = "orchard")]
-            if has_payloads(block) {
+            // A spend can be relevant even when no payload was fetched for this block.
+            // Only the coverage marker below can make that history complete.
+            if block.ironwood_opaque_payloads_included
+                || block
+                    .vtx
+                    .iter()
+                    .any(|tx| !tx.ironwood_join_splits.is_empty())
+            {
                 let mut known = known_spends.remove(&block.height()).unwrap_or_default();
                 let relevant: std::collections::HashSet<_> = scanned_block
                     .transactions

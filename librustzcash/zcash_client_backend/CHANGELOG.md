@@ -219,6 +219,12 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- NU9 sync reads [direct Ironwood JoinSplits](https://github.com/zcashlabs/lightwallet-protocol/pull/6)
+  in `CompactTx::ironwood_join_splits`. Use `ironwood_outputs()` for leaves and
+  `ironwood_nullifiers()` for spends. Each output carries its own optional payload.
+  Replace servers and wallets using the previous unreleased flat encoding together.
+  Rebuild compact caches and rescan NU9 blocks stored in that encoding.
+
 - Experimental typecode 5 addresses now default to full scanning. Reissue older addresses
   and use `with_pir_discovery(true)` to request discovery tags without changing keys.
 

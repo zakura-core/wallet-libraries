@@ -262,12 +262,27 @@ fn compact_receipt_and_next_block_spend_need_no_full_transaction() {
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     let (tip, _) = st.generate_empty_block();
     let mut source = blocks(&st, height, 2);
+    let mut output = source.0[0].vtx[0].ironwood_join_splits[0].outputs[0].clone();
+    output.ciphertext.fill(0);
     let spend = &mut source.0[1];
+    spend
+        .chain_metadata
+        .as_mut()
+        .unwrap()
+        .ironwood_commitment_tree_size += 2;
+    let mut inputs = vec![vec![1; 32]; 10];
+    inputs[9] = nf.to_bytes().to_vec();
     spend.ironwood_opaque_payloads_included = true;
     spend.vtx.push(CompactTx {
         txid: vec![33; 32],
         index: 1,
-        ironwood_spend_nullifiers: vec![nf.to_bytes().to_vec()],
+        ironwood_bundle_variant: 1,
+        ironwood_join_splits: vec![
+            zcash_client_backend::proto::compact_formats::CompactIronwoodJoinSplit {
+                nullifiers: inputs,
+                outputs: vec![output; 2],
+            },
+        ],
         ..Default::default()
     });
     st.wallet_mut().update_chain_tip(tip).unwrap();
@@ -621,8 +636,8 @@ async fn the_transaction_corrects_a_wrong_payload_that_a_server_supplied() {
     // The other output pays the wallet too, so it saves the transaction with the wrong payload.
     scan(db);
     assert_ne!(
-        saved(db, account).ironwood_opaque_payloads[0],
-        full.vtx[0].ironwood_opaque_payloads[0]
+        saved(db, account).ironwood_join_splits[0].outputs[0].opaque_payload,
+        full.vtx[0].ironwood_join_splits[0].outputs[0].opaque_payload
     );
 
     db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
@@ -853,7 +868,13 @@ async fn damaged_suffix_preserves_compact_and_replayed_notes() {
     st.wallet_mut().update_chain_tip(height).unwrap();
     let mut stripped = blocks(&st, height, 1).0.remove(0);
     stripped.ironwood_opaque_payloads_included = false;
-    stripped.vtx[0].ironwood_opaque_payloads.clear();
+    for output in stripped.vtx[0]
+        .ironwood_join_splits
+        .iter_mut()
+        .flat_map(|r| &mut r.outputs)
+    {
+        output.opaque_payload.clear();
+    }
     assert!(replay_block(&stripped, []).is_err());
     let full = replay_block(&stripped, [&tx]).unwrap();
     let notes = |st: &Wallet| {
@@ -1003,7 +1024,13 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
     store_switched_key(&mut st);
     let mut ordinary = blocks(&st, height, 1);
     ordinary.0[0].ironwood_opaque_payloads_included = false;
-    ordinary.0[0].vtx[0].ironwood_opaque_payloads.clear();
+    for output in ordinary.0[0].vtx[0]
+        .ironwood_join_splits
+        .iter_mut()
+        .flat_map(|r| &mut r.outputs)
+    {
+        output.opaque_payload.clear();
+    }
     chain::scan_cached_blocks(
         &params,
         &ordinary,
@@ -1052,7 +1079,7 @@ pub(super) fn ordinary_blocks(st: &Wallet, height: BlockHeight, limit: usize) ->
     for block in &mut ordinary.0 {
         block.ironwood_opaque_payloads_included = false;
         for tx in &mut block.vtx {
-            tx.ironwood_opaque_payloads.clear();
+            tx.ironwood_payloads_mut().for_each(Vec::clear);
         }
     }
     ordinary
@@ -1067,6 +1094,7 @@ pub(super) fn scan_without_payloads(
 ) {
     let params = *st.network();
     let ordinary = ordinary_blocks(st, height, limit);
+
     let db = st.wallet_mut().db_mut();
     chain::scan_cached_blocks(&params, &ordinary, db, height, prior, limit).unwrap();
 }
@@ -1105,19 +1133,17 @@ async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction()
 /// The outputs of a block with their payloads, as a server returns them.
 pub(super) fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
     let outputs = block.vtx.iter().flat_map(|tx| {
-        let actions = tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads);
-        actions
-            .enumerate()
-            .map(|(n, (action, payload))| TaggedOutput {
-                height: block.height(),
-                tx_index: tx.index,
-                output_index: n,
-                nullifier: action.nullifier[..].try_into().unwrap(),
-                cmx: action.cmx[..].try_into().unwrap(),
-                ephemeral_key: action.ephemeral_key[..].try_into().unwrap(),
-                prefix: action.ciphertext[..].try_into().unwrap(),
-                payload: OpaquePayload::from_bytes(payload.clone()).unwrap(),
-            })
+        let actions = tx.ironwood_outputs();
+        actions.enumerate().map(|(n, action)| TaggedOutput {
+            height: block.height(),
+            tx_index: tx.index,
+            output_index: n,
+            nullifier: action.nullifier[..].try_into().unwrap(),
+            cmx: action.cmx[..].try_into().unwrap(),
+            ephemeral_key: action.ephemeral_key[..].try_into().unwrap(),
+            prefix: action.ciphertext[..].try_into().unwrap(),
+            payload: OpaquePayload::from_bytes(action.opaque_payload.to_vec()).unwrap(),
+        })
     });
     outputs.collect()
 }
@@ -1151,7 +1177,7 @@ fn supplemental_payloads_give_a_scan_the_notes_but_not_the_coverage_of_a_full_on
     let known = |st: &Wallet| {
         let history = st.wallet().db().hybrid_transactions(account).unwrap();
         let known = history.into_iter().map(|(tx, funded)| {
-            let payloads = tx.ironwood_opaque_payloads.iter();
+            let payloads = tx.ironwood_outputs().map(|o| o.opaque_payload);
             let known: Vec<_> = payloads.map(|payload| !payload.is_empty()).collect();
             (tx.txid(), funded, known)
         });
@@ -1299,7 +1325,9 @@ fn a_block_that_withholds_a_payload_is_refused() {
     st.wallet_mut().update_chain_tip(height).unwrap();
     let mut withheld = blocks(&st, height, 1);
     assert!(withheld.0[0].ironwood_opaque_payloads_included);
-    withheld.0[0].vtx[0].ironwood_opaque_payloads[0].clear();
+    withheld.0[0].vtx[0].ironwood_join_splits[0].outputs[0]
+        .opaque_payload
+        .clear();
     let db = st.wallet_mut().db_mut();
     let result = chain::scan_cached_blocks(&params, &withheld, db, height, &base, 1);
     use zcash_client_backend::scanning::ScanError::EncodingInvalid;
@@ -1353,11 +1381,13 @@ fn a_full_replay_fills_the_payloads_that_a_block_lacks() {
     let full = blocks(&st, height, 1).0.remove(0);
     let mut partial = full.clone();
     partial.ironwood_opaque_payloads_included = false;
-    partial.vtx[0].ironwood_opaque_payloads[0].clear();
+    partial.vtx[0].ironwood_join_splits[0].outputs[0]
+        .opaque_payload
+        .clear();
     assert_eq!(replay_block(&partial, [&tx]).unwrap(), full);
 
     // A missing payload does not excuse a mismatch in a known one.
-    partial.vtx[0].ironwood_opaque_payloads[1][0] ^= 1;
+    partial.vtx[0].ironwood_join_splits[0].outputs[1].opaque_payload[0] ^= 1;
     assert!(replay_block(&partial, [&tx]).is_err());
 }
 
@@ -1552,7 +1582,7 @@ fn store_tree(st: &mut Wallet) -> TreeState {
     for height in first..=height {
         let block = blocks_at(st, height);
         let first_position = leaves.len() as u32;
-        for action in block.vtx.iter().flat_map(|tx| &tx.ironwood_actions) {
+        for action in block.vtx.iter().flat_map(|tx| tx.ironwood_outputs()) {
             let leaf = Leaf::ironwood(
                 action.cmx[..].try_into().unwrap(),
                 action.nullifier[..].try_into().unwrap(),
@@ -2301,7 +2331,11 @@ async fn a_sender_restored_from_its_seed_continues_with_the_same_recipient() {
     let hybrid = bodies.iter().zip(&chain[3..]).filter(|(tx, (_, block))| {
         let received = tracker.read_tagged(tx).received;
         for output in &received {
-            let payload = &block.vtx[0].ironwood_opaque_payloads[output.index];
+            let payload = block.vtx[0]
+                .ironwood_outputs()
+                .nth(output.index)
+                .unwrap()
+                .opaque_payload;
             assert!(tags.insert(payload[payload.len() - TAG_LEN..].to_vec()));
         }
         !received.is_empty()

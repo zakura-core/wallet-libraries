@@ -55,6 +55,7 @@ use orchard::tree::MerkleHashOrchard;
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[allow(clippy::doc_overindented_list_items)]
 pub mod compact_formats;
+pub mod ironwood;
 
 #[rustfmt::skip]
 #[allow(unknown_lints)]
@@ -249,7 +250,6 @@ impl TryFrom<&compact_formats::CompactOrchardAction> for orchard::note_encryptio
     }
 }
 
-#[cfg(feature = "orchard")]
 pub(crate) fn orchard_nullifier(
     bytes: &[u8],
 ) -> Result<orchard::note::Nullifier, CompactFormatError> {

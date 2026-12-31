@@ -185,7 +185,7 @@ pub(crate) fn rebuild(
     }
 
     let count = block.vtx.iter().try_fold(0u32, |sum, tx| {
-        sum.checked_add(u32::try_from(tx.ironwood_actions.len()).ok()?)
+        sum.checked_add(u32::try_from(tx.ironwood_output_count()).ok()?)
     });
     let Some(mut position) = count.and_then(|n| end.checked_sub(n)) else {
         return Ok(Rejected);
@@ -212,7 +212,10 @@ pub(crate) fn rebuild(
     let mut transactions = HashMap::new();
     let mut previous_index = None;
     for compact_tx in &block.vtx {
-        if compact_tx.txid.len() != 32
+        if compact_tx
+            .validate_ironwood(block.ironwood_opaque_payloads_included, false)
+            .is_err()
+            || compact_tx.txid.len() != 32
             || transactions
                 .insert(compact_tx.txid.as_slice(), (position, compact_tx))
                 .is_some()
@@ -221,7 +224,7 @@ pub(crate) fn rebuild(
             return Ok(Rejected);
         }
         previous_index = Some(compact_tx.index);
-        position += u32::try_from(compact_tx.ironwood_actions.len()).expect("checked total");
+        position += u32::try_from(compact_tx.ironwood_output_count()).expect("checked total");
     }
 
     let mut metadata_plans = vec![];
@@ -249,7 +252,7 @@ pub(crate) fn rebuild(
             // Every action position covers every outgoing candidate, so ownership is checked
             // before mixed transactions discard their candidates. A locally contradictory
             // reconstruction must not change routing to LWD.
-            for index in 0..compact_tx.ironwood_actions.len() {
+            for index in 0..compact_tx.ironwood_output_count() {
                 if outgoing_position_owned_by_other(
                     conn,
                     tx_ref,
@@ -258,7 +261,7 @@ pub(crate) fn rebuild(
                     return Ok(Rejected);
                 }
             }
-            if !compact_tx.ironwood_actions.is_empty() {
+            if compact_tx.ironwood_output_count() != 0 {
                 metadata_plans.push((tx_ref, *position, is_ironwood_pir_candidate(compact_tx)));
             }
         }
@@ -269,7 +272,7 @@ pub(crate) fn rebuild(
                 NoFundingAccounts
             }
             Some((_, compact_tx, reconstructed))
-                if !needs_outgoing && !compact_tx.ironwood_actions.is_empty() =>
+                if !needs_outgoing && compact_tx.ironwood_output_count() != 0 =>
             {
                 received_context_plans.push((tx_ref, reconstructed.received_context));
                 metadata_rebuilt += 1;
@@ -390,7 +393,7 @@ fn candidates(
         })?
         .collect::<Result<HashMap<_, _>, _>>()?;
     if received.iter().any(|(index, (pos, _))| {
-        *index as usize >= compact_tx.ironwood_actions.len()
+        *index as usize >= compact_tx.ironwood_output_count()
             || *pos != Some(u64::from(position) + u64::from(*index))
     }) {
         return Ok(None);
@@ -398,22 +401,23 @@ fn candidates(
     let mut candidates = vec![];
     let mut received_context = vec![];
     let mut nullifiers = HashSet::new();
-    for (index, raw) in compact_tx.ironwood_actions.iter().enumerate() {
+    for nf in compact_tx.ironwood_nullifiers() {
+        let Ok(bytes) = <[u8; 32]>::try_from(nf) else {
+            return Ok(None);
+        };
+        nullifiers.insert(bytes);
+    }
+    for (index, raw) in compact_tx.ironwood_outputs().enumerate() {
         let Ok(action) = CompactAction::try_from(raw) else {
             return Ok(None);
         };
-        nullifiers.insert(action.nullifier().to_bytes());
         if received.contains_key(&(index as u32)) {
             received_context.push((
                 index as u32,
                 raw.ephemeral_key
-                    .as_slice()
                     .try_into()
                     .expect("validated CompactAction"),
-                raw.ciphertext
-                    .as_slice()
-                    .try_into()
-                    .expect("validated CompactAction"),
+                raw.ciphertext.try_into().expect("validated CompactAction"),
             ));
         }
         if !received
@@ -426,13 +430,9 @@ fn candidates(
                 action.nullifier().to_bytes(),
                 action.cmx().to_bytes(),
                 raw.ephemeral_key
-                    .as_slice()
                     .try_into()
                     .expect("validated CompactAction"),
-                raw.ciphertext
-                    .as_slice()
-                    .try_into()
-                    .expect("validated CompactAction"),
+                raw.ciphertext.try_into().expect("validated CompactAction"),
                 accounts.iter().copied().collect(),
             ));
         }

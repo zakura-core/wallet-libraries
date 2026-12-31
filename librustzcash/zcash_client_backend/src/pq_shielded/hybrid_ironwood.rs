@@ -156,32 +156,30 @@ pub use build::create_with_before_store;
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub use build::{create, draft, store};
 mod enhance;
-use crate::{
-    DecryptedOutput, TransferType,
-    proto::compact_formats::{CompactOrchardAction, CompactTx},
-};
+use crate::{DecryptedOutput, TransferType, proto::compact_formats::CompactTx};
 pub use enhance::{EnhancementError, apply_public_transaction, decrypt_saved, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
-use zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef;
 
-/// Replaces the payloads in `compact` by those of the transaction that it summarizes. Does nothing
-/// if `transaction` is another one, or if `compact` has no payloads.
+/// Replace untrusted payloads only after matching the transaction and its compact records.
 pub fn take_payloads(compact: &mut CompactTx, transaction: &Transaction) {
-    if compact.ironwood_opaque_payloads.is_empty() || !is_compact_form(compact, transaction) {
+    if !is_compact_form(compact, transaction) {
         return;
     }
-    let slots = compact.ironwood_opaque_payloads.iter_mut();
-    for (slot, (_, output)) in slots.zip(tracker::outputs(transaction)) {
+    for (slot, (_, output)) in compact
+        .ironwood_payloads_mut()
+        .zip(tracker::outputs(transaction))
+    {
         *slot = output.payload.as_bytes().to_vec();
     }
 }
 
-/// Whether every payload that `compact` has is the one of `transaction`.
 fn has_payloads_of(compact: &CompactTx, transaction: &Transaction) -> bool {
-    let known = compact.ironwood_opaque_payloads.iter();
-    known
+    compact
+        .ironwood_outputs()
         .zip(tracker::outputs(transaction))
-        .all(|(known, (_, output))| known.is_empty() || known[..] == output.payload.as_bytes()[..])
+        .all(|(known, (_, output))| {
+            known.opaque_payload.is_empty() || known.opaque_payload == output.payload.as_bytes()
+        })
 }
 
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
@@ -189,40 +187,38 @@ fn has_payloads_of(compact: &CompactTx, transaction: &Transaction) -> bool {
 /// that `compact` lacks or has with other contents, which a server can have supplied, is no reason
 /// to doubt the transaction.
 fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
-    let outputs = || {
-        let bundle = transaction.ironwood_joinsplits().into_iter();
-        bundle.flat_map(|bundle| bundle.outputs())
+    let Some(bundle) = transaction.ironwood_joinsplits() else {
+        return false;
     };
-    let same = |(item, action): (OutputRef<'_>, &CompactOrchardAction)| {
-        let output = item.output;
-        action.nullifier == item.rho.to_bytes()
-            && action.cmx == output.cmx().to_bytes()
-            && action.ephemeral_key == output.ephemeral_key().0
-            && output.enc_ciphertext().starts_with(&action.ciphertext)
-            && action.ciphertext.len() == COMPACT_NOTE_SIZE
-    };
-    // The nullifiers that no output is paired with.
-    let spends = || {
-        let bundle = transaction.ironwood_joinsplits().into_iter();
-        let joinsplits = bundle.flat_map(|bundle| bundle.joinsplits());
-        joinsplits.flat_map(|j| j.nullifiers.iter().skip(j.outputs.len()))
-    };
-    let listed = compact.ironwood_spend_nullifiers.iter();
-    let mut actions = compact.ironwood_actions.iter();
-    compact.txid == transaction.txid().as_ref()
-        && compact.ironwood_bundle_variant == 1
-        && transaction.ironwood_joinsplits().is_some()
-        && outputs().count() == compact.ironwood_opaque_payloads.len()
-        && transaction
-            .ironwood_bundle()
-            .into_iter()
-            .flat_map(|bundle| bundle.actions())
-            .all(|action| actions.next() == Some(&CompactOrchardAction::from(action)))
-        && spends()
-            .map(|nf| nf.to_bytes().to_vec())
-            .eq(listed.cloned())
-        && outputs().count() == actions.len()
-        && outputs().zip(actions).all(same)
+    if compact.txid != transaction.txid().as_ref()
+        || compact.ironwood_bundle_variant != 1
+        || compact.validate_ironwood_scan(false).is_err()
+        || compact.ironwood_join_splits.len() != bundle.joinsplits().len()
+    {
+        return false;
+    }
+
+    compact
+        .ironwood_join_splits
+        .iter()
+        .zip(bundle.joinsplits())
+        .all(|(record, full)| {
+            record
+                .nullifiers
+                .iter()
+                .map(Vec::as_slice)
+                .eq(full.nullifiers.iter().map(|nf| nf.to_bytes()))
+                && record.outputs.len() == full.outputs.len()
+                && record
+                    .outputs
+                    .iter()
+                    .zip(&full.outputs)
+                    .all(|(out, output)| {
+                        out.cmx == output.cmx().to_bytes()
+                            && out.ephemeral_key == output.ephemeral_key().0
+                            && out.ciphertext == output.enc_ciphertext()[..COMPACT_NOTE_SIZE]
+                    })
+        })
 }
 
 fn memo_output<A>(
