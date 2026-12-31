@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `KeyId::switched` identifies a one-time key under an account's switched key, and
+  `KeyId::is_switched` tells it from one under the account's own key.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Changed

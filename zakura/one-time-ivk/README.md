@@ -10,7 +10,9 @@ and incoming addresses.
 
 1. Reserve a purpose-specific index durably before exposing an address.
 2. Call `KeyId::new(purpose, index).derive(account_external_fvk)` and select
-   `address_at(0u32, Scope::External)` for the receiver.
+   `address_at(0u32, Scope::External)` for the receiver. A key under the account's
+   switched key is `KeyId::switched(purpose, index).derive(switched_fvk)` instead
+   (see [Derivation](#derivation)).
 3. Register the receiver identity for PIR and retain its purpose/index with authenticated received notes.
 4. For a refund, encode `swap::RefundMemo` in an ordinary internal note in the
    funding transaction, whose only transparent output pays the P2PKH or P2SH
@@ -56,6 +58,13 @@ and a 9-byte suffix. The input fits one BLAKE2b block, as the internal key's doe
 so a ZIP 2005 recovery circuit could accept one-time keys as one more `rivk` case
 with purpose and index as private inputs. Network and pool identify stored keys
 but are not derivation inputs.
+
+An account's switched key is the FVK of its addresses that commit to a Bonsai public
+key. It has the account's `ak` and `nk` and another `rivk`. One-time keys can derive
+from it by the same formula with that `rivk`, which the NU9 payment proof checks.
+They differ from the account's own keys at the same purpose and index, so a wallet
+records which parent each key has and gives each kind its own indexes. No wallet
+issues addresses of the second kind yet.
 
 `0x85` was unused by the protocol specification and ZIPs when chosen, and it isn't
 reserved yet. Parsing the result validates

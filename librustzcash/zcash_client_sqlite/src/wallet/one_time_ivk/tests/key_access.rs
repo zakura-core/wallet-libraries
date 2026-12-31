@@ -71,3 +71,59 @@ fn key_lookups_validate_only_the_requested_key() {
     assert!(found.is_err());
     assert!(note_key(&db.conn, id, &parent).is_err());
 }
+
+/// A key under the account's switched key derives from that key and has its own indexes.
+/// The wallet finds a payment to it as a note that only the switched key spends.
+#[test]
+fn keys_under_the_switched_key_have_their_own_indexes_and_notes() {
+    let mut st = ironwood_wallet();
+    let account = st.test_account().unwrap().id();
+    let start = st.sapling_activation_height();
+    let own = KeyId::new(Purpose::Receive, 0);
+    let switched = KeyId::switched(Purpose::Receive, 0);
+    let mut parent = parent(&st).to_bytes();
+    parent[64..].copy_from_slice(&[7; 32]);
+    let parent = FullViewingKey::from_bytes(&parent).unwrap();
+
+    let db = st.wallet_mut().db_mut();
+    let no_parent = tx(db, |c, p| register(c, p, account, switched));
+    assert!(matches!(
+        no_parent,
+        Err(SqliteClientError::InvalidOneTimeIvkInput(_))
+    ));
+    db.set_switched_ironwood_key(account, &parent).unwrap();
+    let keys = [own, switched].map(|key| recover(db, account, key, start));
+    let derived = switched.derive(&parent).unwrap();
+    assert_eq!(keys[1].full_viewing_key().to_bytes(), derived.to_bytes());
+    let registered = all_keys(db, account).unwrap();
+    let registered: Vec<_> = registered.iter().map(OneTimeKey::key_id).collect();
+    assert_eq!(registered, [own, switched]);
+    for id in [own, switched] {
+        assert_eq!(get_key(db, account, id).unwrap().unwrap().key_id(), id);
+    }
+
+    for (key, value) in keys.iter().zip([2_000_000, 3_000_000]) {
+        let to = IronwoodFvk(key.full_viewing_key().clone());
+        let value = Zatoshis::const_from_u64(value);
+        st.generate_next_block(&to, AddressType::DefaultExternal, value);
+    }
+    scan_and_recover(&mut st, start, 2);
+    let tip = tip(&st).height;
+    let held = |notes: Vec<zcash_client_backend::wallet::ReceivedNote<_, Note>>| {
+        let held = notes.iter().map(|n| {
+            let (id, to) = (n.one_time_key_id().unwrap(), n.note().recipient());
+            (id, to, n.note().value().inner())
+        });
+        held.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        held(notes(&st, tip)),
+        [(own, keys[0].receiver(), 2_000_000)]
+    );
+    let db = st.wallet().db();
+    let payable = db.get_unspent_switched_ironwood_notes_at_historical_height(account, tip);
+    assert_eq!(
+        held(payable.unwrap()),
+        [(switched, keys[1].receiver(), 3_000_000)]
+    );
+}

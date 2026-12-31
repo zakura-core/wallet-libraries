@@ -1,9 +1,9 @@
 //! An account's switched Ironwood key: the viewing key of its addresses that commit to a
 //! Bonsai public key. It has the account's `ak` and `nk` and another `rivk`.
 //!
-//! A note that it received stores its whole address, since the account's own viewing key
-//! cannot derive it. That address also marks the note as one that ordinary transactions
-//! cannot spend.
+//! A note that it or a one-time key under it received stores its whole address, since the
+//! account's own viewing key cannot derive it. That address also marks the note as one that
+//! ordinary transactions cannot spend.
 
 use std::collections::HashMap;
 
@@ -47,7 +47,7 @@ pub(crate) fn get_keys(
 }
 
 /// The switched key of `account`, if it has one.
-fn get_key(
+pub(super) fn get_key(
     conn: &Connection,
     account: AccountRef,
 ) -> Result<Option<FullViewingKey>, SqliteClientError> {
@@ -207,7 +207,8 @@ pub(super) fn ivk(
         .ok_or_else(|| corrupt("missing switched Ironwood key"))
 }
 
-/// The address of `output` if the switched key of `account` received it.
+/// The address of `output` if the switched key of `account`, or a one-time key under it,
+/// received it.
 pub(super) fn received_note_recipient(
     conn: &Connection,
     pool: ShieldedPool,
@@ -218,9 +219,10 @@ pub(super) fn received_note_recipient(
         return Ok(None);
     }
     let recipient = output.note().recipient();
-    Ok(get_key(conn, account)?
-        .is_some_and(|key| key.scope_for_address(&recipient).is_some())
-        .then_some(recipient))
+    let one_time = output.one_time_key_id();
+    let received = one_time.is_some_and(|key| key.is_switched())
+        || get_key(conn, account)?.is_some_and(|key| key.scope_for_address(&recipient).is_some());
+    Ok(received.then_some(recipient))
 }
 
 /// Marks stored note `note` as received by a switched key at `recipient`.

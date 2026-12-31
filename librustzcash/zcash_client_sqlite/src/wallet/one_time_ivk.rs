@@ -6,7 +6,7 @@ pub(crate) mod journal;
 pub(crate) mod restore;
 pub mod swap;
 
-use std::{ops::Range, time::UNIX_EPOCH};
+use std::{borrow::Cow, ops::Range, time::UNIX_EPOCH};
 
 use orchard::keys::{FullViewingKey, Scope};
 use rusqlite::{Connection, OptionalExtension};
@@ -54,7 +54,7 @@ fn keys_where<P: Parameters>(
     predicate: &str,
     bindings: impl rusqlite::Params,
 ) -> Result<Vec<OneTimeKey>, SqliteClientError> {
-    let (_, parent) = account_key(conn, params, account)?;
+    let (owner, account) = account_key(conn, params, account)?;
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT k.purpose, k.key_index, k.receiver
          FROM ironwood_one_time_keys k JOIN accounts a ON a.id = k.account_id
@@ -63,7 +63,7 @@ fn keys_where<P: Parameters>(
     let mut rows = stmt.query(bindings)?;
     let mut keys = Vec::new();
     while let Some(row) = rows.next()? {
-        keys.push(registered_key(row, &parent)?);
+        keys.push(registered_key(conn, owner, &account, row)?);
     }
     Ok(keys)
 }
@@ -98,15 +98,35 @@ fn key_by_id<P: Parameters>(
     .ok_or_else(|| corrupt("missing one-time key"))
 }
 
-/// The key of a registry row selecting purpose, key_index and receiver, checked.
+/// The key of a registry row of account `owner` selecting purpose, key_index and receiver,
+/// checked. `account` is the Orchard FVK of `owner`.
 fn registered_key(
+    conn: &Connection,
+    owner: super::AccountRef,
+    account: &FullViewingKey,
     row: &rusqlite::Row<'_>,
-    parent: &FullViewingKey,
 ) -> Result<OneTimeKey, SqliteClientError> {
     let key_id = stored_key_id(row)?;
-    let fvk = key_id.derive(parent)?;
+    let parent = parent_key(conn, owner, account, key_id)?;
+    let fvk = key_id.derive(&parent)?;
     check_receiver(row.get(2)?, &fvk)?;
     Ok(OneTimeKey { key_id, fvk })
+}
+
+/// The viewing key that `key` derives from: `account`, the Orchard FVK of account `owner`,
+/// or that account's switched key.
+pub(super) fn parent_key<'a>(
+    conn: &Connection,
+    owner: super::AccountRef,
+    account: &'a FullViewingKey,
+    key: KeyId,
+) -> Result<Cow<'a, FullViewingKey>, SqliteClientError> {
+    if !key.is_switched() {
+        return Ok(Cow::Borrowed(account));
+    }
+    let switched = super::switched_key::get_key(conn, owner)?;
+    let switched = switched.ok_or_else(|| invalid("the account has no switched Ironwood key"))?;
+    Ok(Cow::Owned(switched))
 }
 
 /// Checks a stored receiver against the one `fvk` derives, which also rejects a key
@@ -122,12 +142,18 @@ fn check_receiver(stored: Vec<u8>, fvk: &FullViewingKey) -> Result<(), SqliteCli
 
 /// The key identity of a registry row selecting purpose and key_index first.
 fn stored_key_id(row: &rusqlite::Row<'_>) -> Result<KeyId, SqliteClientError> {
-    let purpose = match row.get::<_, u8>(0)? {
+    let code = row.get::<_, u8>(0)?;
+    let purpose = match code & !SWITCHED {
         0 => Purpose::Refund,
         1 => Purpose::Receive,
         _ => return Err(corrupt("unsupported one-time key purpose")),
     };
-    Ok(KeyId::new(purpose, decode_index(row.get(1)?)?))
+    let index = decode_index(row.get(1)?)?;
+    Ok(if code & SWITCHED == 0 {
+        KeyId::new(purpose, index)
+    } else {
+        KeyId::switched(purpose, index)
+    })
 }
 
 /// `account`'s database reference and the Orchard FVK its one-time keys derive from.
@@ -170,11 +196,7 @@ fn key_ref(conn: &Connection, account: AccountUuid, key: KeyId) -> Result<i64, S
     conn.query_row(
         "SELECT k.id FROM ironwood_one_time_keys k JOIN accounts a ON a.id = k.account_id
          WHERE a.uuid = ?1 AND k.purpose = ?2 AND k.key_index = ?3",
-        rusqlite::params![
-            account.0,
-            purpose_code(key.purpose())?,
-            key.index().to_be_bytes()
-        ],
+        rusqlite::params![account.0, sequence_code(key)?, key.index().to_be_bytes()],
         |r| r.get(0),
     )
     .optional()?
@@ -191,6 +213,7 @@ fn register<P: Parameters>(
     let (owner, parent) = account_key(conn, params, account)?;
     // Only flows that enabling recovery started register keys (see `ensure_account`).
     restore::queue::ensure_account(conn, owner.0)?;
+    let parent = parent_key(conn, owner, &parent, key_id)?;
     let fvk = key_id.derive(&parent)?;
     let receiver = fvk.address_at(0u32, Scope::External).to_raw_address_bytes();
     let inserted = conn.execute(
@@ -198,7 +221,7 @@ fn register<P: Parameters>(
         (account_id, purpose, key_index, receiver) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![
             owner.0,
-            purpose_code(key_id.purpose())?,
+            sequence_code(key_id)?,
             key_id.index().to_be_bytes(),
             receiver
         ],
@@ -243,23 +266,22 @@ pub(crate) fn unix_now(clock: &impl Clock) -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Re-derives registered key `id` from `parent`, the viewing key of its note's account.
+/// Re-derives registered key `id`, given `account`, the Orchard FVK of its note's account.
 pub(super) fn note_key(
     conn: &Connection,
     id: i64,
-    parent: &FullViewingKey,
+    account: &FullViewingKey,
 ) -> Result<(KeyId, FullViewingKey), SqliteClientError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT purpose, key_index, receiver FROM ironwood_one_time_keys WHERE id = ?1",
+        "SELECT purpose, key_index, receiver, account_id FROM ironwood_one_time_keys
+         WHERE id = ?1",
     )?;
     let mut rows = stmt.query([id])?;
     let row = rows
         .next()?
         .ok_or_else(|| corrupt("missing one-time note key"))?;
-    let key_id = stored_key_id(row)?;
-    let fvk = key_id.derive(parent)?;
-    check_receiver(row.get(2)?, &fvk)?;
-    Ok((key_id, fvk))
+    let key = registered_key(conn, super::AccountRef(row.get(3)?), account, row)?;
+    Ok((key.key_id, key.fvk))
 }
 
 /// The key identity and recipient of a stored note that registered key `id` received at
@@ -386,6 +408,16 @@ pub(super) fn validate_received_key<
         ));
     }
     Ok(Some(id))
+}
+
+/// Set in the stored purpose of a key under the account's switched key, which gives each
+/// of that key's sequences its own indexes.
+const SWITCHED: u8 = 0x80;
+
+/// The stored purpose of `key`: the code of its purpose, marked [`SWITCHED`] if it is.
+fn sequence_code(key: KeyId) -> Result<u8, SqliteClientError> {
+    let switched = if key.is_switched() { SWITCHED } else { 0 };
+    Ok(purpose_code(key.purpose())? | switched)
 }
 
 /// The stored code of `purpose`, or an error for a purpose this store does not support.

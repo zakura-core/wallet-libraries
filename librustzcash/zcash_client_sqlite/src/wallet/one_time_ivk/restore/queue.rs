@@ -1296,7 +1296,7 @@ fn manual_progress<P: Parameters>(
             WHERE account_id = ?1 AND purpose = ?2 AND key_index = ?3)",
             params![
                 owner.0,
-                super::super::purpose_code(key.purpose())?,
+                super::super::sequence_code(key)?,
                 key.index().to_be_bytes()
             ],
             |r| r.get(0),

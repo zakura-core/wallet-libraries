@@ -31,12 +31,34 @@ pub enum Purpose {
 pub struct KeyId {
     purpose: Purpose,
     index: u64,
+    switched: bool,
 }
 
 impl KeyId {
     /// Identifies the v1 key at `index` in the selected purpose's sequence.
     pub fn new(purpose: Purpose, index: u64) -> Self {
-        Self { purpose, index }
+        Self {
+            purpose,
+            index,
+            switched: false,
+        }
+    }
+
+    /// Identifies the v1 key at `index` in the selected purpose's sequence under the
+    /// account's switched key: the FVK of its addresses that commit to a Bonsai public
+    /// key, which keeps the account's `ak` and `nk`. These sequences are independent of
+    /// those of [`Self::new`], so the two kinds of key share no index.
+    pub fn switched(purpose: Purpose, index: u64) -> Self {
+        Self {
+            purpose,
+            index,
+            switched: true,
+        }
+    }
+
+    /// Whether the key derives from the account's switched key, see [`Self::switched`].
+    pub fn is_switched(self) -> bool {
+        self.switched
     }
 
     /// The independent sequence containing this key.
@@ -49,7 +71,8 @@ impl KeyId {
         self.index
     }
 
-    /// Derives this key's v1 FVK from the account's **external** FVK.
+    /// Derives this key's v1 FVK from `parent`: the account's **external** FVK, or its
+    /// switched key if the key [`Self::is_switched`]. The caller selects the parent.
     ///
     /// The result keeps the account's `ak` and `nk` and replaces `rivk` with
     /// `ToScalar(PRF^expand_rivk([RIVK_DOMAIN] || ak || nk || [purpose] || index))`,
@@ -58,13 +81,13 @@ impl KeyId {
     /// another domain byte and a suffix, so a ZIP 2005 recovery circuit can check
     /// it the same way.
     ///
-    /// Use external diversifier index zero for the key's receiver. The account FVK
+    /// Use external diversifier index zero for the key's receiver. The parent FVK
     /// is sufficient; this never needs a spending key. Network and pool belong to
     /// the caller's key identity, but are not inputs to the v1 KDF. The caller must
     /// reserve the index durably before exposing its address. With negligible
     /// probability the result is not a valid FVK, and that index has no key.
-    pub fn derive(self, account: &FullViewingKey) -> Result<FullViewingKey, DerivationError> {
-        let mut bytes = Zeroizing::new(account.to_bytes());
+    pub fn derive(self, parent: &FullViewingKey) -> Result<FullViewingKey, DerivationError> {
+        let mut bytes = Zeroizing::new(parent.to_bytes());
         let mut suffix = [0; 9];
         suffix[0] = self.purpose.code();
         suffix[1..].copy_from_slice(&self.index.to_le_bytes());

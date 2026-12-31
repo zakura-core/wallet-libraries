@@ -7,7 +7,7 @@ use zcash_client_backend::data_api::one_time_ivk::restore::{
 use zcash_primitives::{block::BlockHash, transaction::TxId};
 use zcash_protocol::consensus::{BlockHeight, Parameters};
 
-use crate::wallet::one_time_ivk::{KeyId, account_key, corrupt, invalid, key_ref};
+use crate::wallet::one_time_ivk::{KeyId, account_key, corrupt, invalid, key_ref, parent_key};
 use crate::{AccountUuid, error::SqliteClientError, wallet};
 
 /// A directory payment awaiting inclusion and spend checks; its metadata is unchecked.
@@ -60,7 +60,8 @@ pub(in crate::wallet::one_time_ivk) fn authenticate<P: Parameters>(
     candidate: &PendingPayment,
 ) -> Result<(i64, RecoveredNote), SqliteClientError> {
     let id = key_ref(conn, account, key)?;
-    let (_, parent) = account_key(conn, params, account)?;
+    let (owner, parent) = account_key(conn, params, account)?;
+    let parent = parent_key(conn, owner, &parent, key)?;
     let note = candidate
         .encrypted_note
         .decrypt(&parent, key)

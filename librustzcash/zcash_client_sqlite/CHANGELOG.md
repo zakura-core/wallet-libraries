@@ -12,6 +12,9 @@ and this library adheres to Rust's notion of
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
   payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
   so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
+- The one-time key store keeps keys under an account's switched key apart from those under its own
+  key, each with its own indexes. A payment to such a key is stored as a note that only the switched
+  key spends. Nothing registers these keys yet.
 
 ### Fixed
 

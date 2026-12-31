@@ -58,15 +58,16 @@ impl EncryptedNote {
             && self.0[96..] == prefix
     }
 
-    /// Derives the expected key and authenticates the note as compact scanning does:
+    /// Derives the expected key from its `parent` (see [`KeyId::derive`]) and authenticates
+    /// the note as compact scanning does:
     /// trial decryption of the prefix must yield a note whose commitment is `cmx`.
     /// Returns `None` if derivation, decoding or authentication fails, or the note is
     /// not a v3 note to the key's address; that never shows the receiver is unused.
     ///
     /// No memo is recovered: one-time-key notes carry no memo the wallet reads; only
     /// internal change carries the refund marker.
-    pub fn decrypt(&self, account: &FullViewingKey, key_id: KeyId) -> Option<RecoveredNote> {
-        let key = key_id.derive(account).ok()?;
+    pub fn decrypt(&self, parent: &FullViewingKey, key_id: KeyId) -> Option<RecoveredNote> {
+        let key = key_id.derive(parent).ok()?;
         let nf =
             Option::<Nullifier>::from(Nullifier::from_bytes(self.0[..32].try_into().unwrap()))?;
         let cmx = Option::<ExtractedNoteCommitment>::from(ExtractedNoteCommitment::from_bytes(

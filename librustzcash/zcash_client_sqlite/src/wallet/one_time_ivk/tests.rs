@@ -273,7 +273,7 @@ pub(super) fn get_key(
     account: AccountUuid,
     key: KeyId,
 ) -> Result<Option<OneTimeKey>, SqliteClientError> {
-    let (purpose, index) = (purpose_code(key.purpose())?, key.index().to_be_bytes());
+    let (purpose, index) = (sequence_code(key)?, key.index().to_be_bytes());
     let selected = "k.purpose = ?2 AND k.key_index = ?3";
     key_matching(
         &db.conn,
