@@ -12,7 +12,11 @@ use orchard::{
     keys::{FullViewingKey, IncomingViewingKey, Scope},
 };
 use rusqlite::{Connection, OptionalExtension, named_params};
+#[cfg(feature = "pq-shielded-transactions")]
+use secrecy::{ExposeSecret, SecretVec};
 use zcash_client_backend::data_api::{Account as _, ll::ReceivedOrchardOutput};
+#[cfg(feature = "pq-shielded-transactions")]
+use zcash_client_backend::pq_shielded::{SpendingKeys, ViewingKeys};
 use zcash_protocol::{
     ShieldedPool,
     consensus::{NetworkUpgrade, Parameters},
@@ -114,6 +118,80 @@ pub(crate) fn set_key<P: Parameters>(
         super::scanning::queue_hybrid_rescan(conn, start..scanned + 1)?;
     }
     Ok(())
+}
+
+/// See [`crate::WalletDb::set_switched_viewing_keys`].
+#[cfg(feature = "pq-shielded-transactions")]
+pub(crate) fn set_viewing_keys<P: Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+    account: AccountUuid,
+    keys: &ViewingKeys,
+) -> Result<(), SqliteClientError> {
+    let owner = super::get_account(conn, params, account)?;
+    let owner = owner.ok_or(SqliteClientError::AccountUnknown)?;
+    let refuse = |why: &str| Err(SqliteClientError::BadAccountData(why.to_owned()));
+    if owner.ufvk().and_then(|ufvk| ufvk.orchard()) != Some(keys.legacy_viewing_key()) {
+        return refuse("the viewing keys do not belong to the account");
+    }
+    set_key(conn, params, account, keys.payment_viewing_key())?;
+    // Keys with another trapdoor secret have the same switched key.
+    let stored = get_viewing_keys(conn, account)?;
+    if stored.is_some_and(|stored| stored.to_bytes() != keys.to_bytes()) {
+        return refuse("the account has other viewing keys");
+    }
+    conn.execute(
+        "UPDATE switched_ironwood_keys SET viewing_keys = ?2 WHERE account_id = ?1",
+        rusqlite::params![owner.internal_id().0, keys.to_bytes()],
+    )?;
+    Ok(())
+}
+
+/// See [`crate::WalletDb::get_switched_viewing_keys`].
+#[cfg(feature = "pq-shielded-transactions")]
+pub(crate) fn get_viewing_keys(
+    conn: &Connection,
+    account: AccountUuid,
+) -> Result<Option<ViewingKeys>, SqliteClientError> {
+    let stored = conn
+        .prepare_cached(
+            "SELECT k.viewing_keys
+             FROM switched_ironwood_keys k JOIN accounts a ON a.id = k.account_id
+             WHERE a.uuid = ?1",
+        )?
+        .query_row([account.0], |row| row.get::<_, Option<_>>(0))
+        .optional()?;
+    let decode = |bytes| {
+        ViewingKeys::from_bytes(&bytes).ok_or_else(|| corrupt("invalid switched viewing keys"))
+    };
+    stored.flatten().map(decode).transpose()
+}
+
+/// The key that [`crate::WalletDb::store_switched_key_of_seed`] stores, or `None` if it has nothing
+/// to do.
+#[cfg(feature = "pq-shielded-transactions")]
+pub(crate) fn key_of_seed<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    seed: &SecretVec<u8>,
+) -> Result<Option<FullViewingKey>, SqliteClientError> {
+    if params.activation_height(NetworkUpgrade::Nu9).is_none() {
+        return Ok(None);
+    }
+    let owner = super::get_account(conn, params, account)?;
+    let owner = owner.ok_or(SqliteClientError::AccountUnknown)?;
+    // Deriving a Bonsai key takes a while.
+    if get_key(conn, owner.internal_id())?.is_some() {
+        return Ok(None);
+    }
+    let refuse = |why: &str| SqliteClientError::BadAccountData(why.to_owned());
+    let derivation = owner.source().key_derivation();
+    let derivation = derivation.ok_or_else(|| refuse("the account has no known seed"))?;
+    let keys = SpendingKeys::from_seed(params, seed.expose_secret(), derivation.account_index());
+    let key = keys.and_then(|keys| keys.payment_viewing_key());
+    let key = key.ok_or_else(|| refuse("the seed has no switched Ironwood key"))?;
+    Ok(Some(key))
 }
 
 /// The incoming viewing key of the switched key of `account` for `scope`.
