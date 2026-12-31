@@ -82,6 +82,8 @@ use zcash_client_backend::data_api::enhance_pir::{
     EnhancePirRequest, EnhancePirStoreResult, EnhancePirWrite, EnhanceRecord, EnhancementMode,
     IronwoodEnhanceDiscoveryRequest, IronwoodEnhanceDiscoveryResult,
 };
+#[cfg(feature = "pq-shielded-transactions")]
+use zcash_client_backend::pq_shielded::ViewingKeys;
 use zcash_client_backend::{
     TransferType,
     data_api::{
@@ -1133,6 +1135,78 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
         self.transactionally(|wdb| {
             wallet::switched_key::set_key(wdb.conn.0, &wdb.params, account, key)
         })
+    }
+
+    /// Stores the viewing keys with which the wallet builds the NU9 transactions of `account`. An
+    /// account needs this if its spending keys are on another device: that device exports them when
+    /// it connects, or with its first key switch, see [`Unsigned::viewing_keys`]. This also records
+    /// the account's switched key, see [`Self::set_switched_ironwood_key`]. Storing the same keys
+    /// again does nothing.
+    ///
+    /// This cannot tell whether the Bonsai key is the account's, so do what
+    /// [`ViewingKeys::from_keystone`] asks for first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::BadAccountData`] if the legacy viewing key is not that of the
+    /// account, or if it has other keys, and what [`Self::set_switched_ironwood_key`] does.
+    ///
+    /// [`Unsigned::viewing_keys`]: zcash_client_backend::pq_shielded::Unsigned::viewing_keys
+    #[cfg(feature = "pq-shielded-transactions")]
+    pub fn set_switched_viewing_keys(
+        &mut self,
+        account: AccountUuid,
+        keys: &ViewingKeys,
+    ) -> Result<(), SqliteClientError>
+    where
+        P: consensus::Parameters,
+    {
+        self.transactionally(|wdb| {
+            wallet::switched_key::set_viewing_keys(wdb.conn.0, &wdb.params, account, keys)
+        })
+    }
+
+    /// Derives the switched key of `account` from `seed` and stores it, so that the wallet finds what
+    /// the account holds at its new addresses. Call this in the transaction that adds an account with
+    /// a known seed, before its first scan, and once for each account that an older version added.
+    /// It does nothing if the account has its key already or if the network has no NU9 height.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::BadAccountData`] if the wallet doesn't know which key of a seed
+    /// the account has, or if it isn't one of this `seed`, and what
+    /// [`Self::set_switched_ironwood_key`] does.
+    #[cfg(feature = "pq-shielded-transactions")]
+    pub fn store_switched_key_of_seed(
+        &mut self,
+        account: AccountUuid,
+        seed: &SecretVec<u8>,
+    ) -> Result<(), SqliteClientError>
+    where
+        P: consensus::Parameters,
+    {
+        let (conn, params) = (self.conn.borrow(), &self.params);
+        let key = wallet::switched_key::key_of_seed(conn, params, account, seed)?;
+        key.map_or(Ok(()), |key| {
+            self.transactionally(|wdb| {
+                wallet::switched_key::set_key(wdb.conn.0, &wdb.params, account, &key)
+            })
+        })
+    }
+}
+
+#[cfg(feature = "pq-shielded-transactions")]
+impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
+    /// The viewing keys that `set_switched_viewing_keys` stored for `account`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::CorruptedData`] if the stored keys can't be read.
+    pub fn get_switched_viewing_keys(
+        &self,
+        account: AccountUuid,
+    ) -> Result<Option<ViewingKeys>, SqliteClientError> {
+        wallet::switched_key::get_viewing_keys(self.conn.borrow(), account)
     }
 }
 
@@ -3922,6 +3996,53 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         key: &orchard::keys::FullViewingKey,
     ) -> Result<(), SqliteClientError> {
         wallet::switched_key::set_key(self.conn.0, &self.params, account, key)
+    }
+
+    /// Stores the viewing keys with which the wallet builds the NU9 transactions of `account`. An
+    /// account needs this if its spending keys are on another device: that device exports them when
+    /// it connects, or with its first key switch, see [`Unsigned::viewing_keys`]. This also records
+    /// the account's switched key, see [`Self::set_switched_ironwood_key`]. Storing the same keys
+    /// again does nothing.
+    ///
+    /// This cannot tell whether the Bonsai key is the account's, so do what
+    /// [`ViewingKeys::from_keystone`] asks for first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::BadAccountData`] if the legacy viewing key is not that of the
+    /// account, or if it has other keys, and what [`Self::set_switched_ironwood_key`] does.
+    ///
+    /// [`Unsigned::viewing_keys`]: zcash_client_backend::pq_shielded::Unsigned::viewing_keys
+    #[cfg(feature = "pq-shielded-transactions")]
+    pub fn set_switched_viewing_keys(
+        &mut self,
+        account: AccountUuid,
+        keys: &ViewingKeys,
+    ) -> Result<(), SqliteClientError> {
+        wallet::switched_key::set_viewing_keys(self.conn.0, &self.params, account, keys)
+    }
+
+    /// Derives the switched key of `account` from `seed` and stores it, so that the wallet finds what
+    /// the account holds at its new addresses. Call this in the transaction that adds an account with
+    /// a known seed, before its first scan, and once for each account that an older version added.
+    /// It does nothing if the account has its key already or if the network has no NU9 height.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteClientError::BadAccountData`] if the wallet doesn't know which key of a seed
+    /// the account has, or if it isn't one of this `seed`, and what
+    /// [`Self::set_switched_ironwood_key`] does.
+    #[cfg(feature = "pq-shielded-transactions")]
+    pub fn store_switched_key_of_seed(
+        &mut self,
+        account: AccountUuid,
+        seed: &SecretVec<u8>,
+    ) -> Result<(), SqliteClientError> {
+        let (conn, params) = (self.conn.0, &self.params);
+        let key = wallet::switched_key::key_of_seed(conn, params, account, seed)?;
+        key.map_or(Ok(()), |key| {
+            wallet::switched_key::set_key(conn, params, account, &key)
+        })
     }
 
     /// Derives the address at `diversifier_index` from `uivk` and records it as exposed at

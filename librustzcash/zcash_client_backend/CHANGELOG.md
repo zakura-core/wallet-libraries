@@ -15,6 +15,9 @@ and this library adheres to Rust's notion of
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 
+- `pq_shielded::propose` no longer makes a Sapling withdrawal of less than 57 zatoshis after the fee,
+  which nodes don't relay.
+
 - A rescan that reaches a block replaced by a reorg reports `ScanError::PrevHashMismatch`, so the
   caller rewinds. Before, storing the block failed.
 
@@ -47,6 +50,10 @@ and this library adheres to Rust's notion of
 - `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
   outputs that a tag server returns for them, so that a wallet can find payments that request a tag
   without every payload. `Network::genesis` returns the genesis hash.
+
+- `pq_shielded::plan_sapling_withdrawals` lists the withdrawals that move an account's Sapling notes,
+  so that a wallet can review them before it knows their receiver. `SaplingWithdrawal::to` makes one
+  of them a proposal that spends exactly the reviewed notes.
 
 - Wallet stores can report previously linked Ironwood spends through `WalletRead::known_ironwood_spends` so repeat scans retain outgoing payments without change.
 
@@ -89,6 +96,13 @@ and this library adheres to Rust's notion of
 - `decrypt_transaction` and `read_history_transaction` read the Sapling
   withdrawals, key switches and Ironwood payments of NU9, and storing one marks
   every note it spends as spent.
+- `pq_shielded::propose_payment` pays from an account's switched notes or, if these don't cover it
+  and the signer can approve a key switch, from its old Ironwood notes.
+  `pq_shielded::propose_max_payment` proposes the largest such payment, and
+  `ReviewedTerms::key_switch_change` tells what one moves to the switched key.
+- From NU9, `pq_shielded::plan_shielding` chooses the transparent and PQ transparent coins that one
+  transaction shields, with its fee and change. `Shielding::propose` proposes the payment, and
+  `pq_shielded::sign_coins` signs the coins for `pq_shielded::create_with_signer`.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, key switches
   and Ironwood payments. A key switch pays the account's switched key, which is
