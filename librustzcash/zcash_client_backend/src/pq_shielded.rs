@@ -1095,9 +1095,13 @@ fn checked_tip<D: WalletRead>(
         Spendable::Checked { through, .. } => {
             let tip = db.chain_height().map_err(Error::Wallet)?;
             let tip = tip.filter(|tip| tip >= through).ok_or(Error::NotScanned)?;
-            for height in u32::from(*through) + 1..=tip.into() {
-                let scanned = db.get_block_hash(height.into()).map_err(Error::Wallet)?;
-                scanned.ok_or(Error::NotScanned)?;
+            // The wallet keeps the hash of a block that it has to scan again.
+            let waiting = db.suggest_scan_ranges().map_err(Error::Wallet)?;
+            for height in (u32::from(*through) + 1..=tip.into()).map(BlockHeight::from) {
+                let hash = db.get_block_hash(height).map_err(Error::Wallet)?;
+                if hash.is_none() || waiting.iter().any(|r| r.block_range().contains(&height)) {
+                    return Err(Error::NotScanned);
+                }
             }
             Ok(tip)
         }

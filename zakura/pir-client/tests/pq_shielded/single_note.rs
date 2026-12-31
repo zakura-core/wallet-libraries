@@ -429,6 +429,39 @@ fn checked_notes_count_once_and_only_for_their_account() {
     assert!(matches!(done, Err(TransactionError::NothingToMove)));
 }
 
+/// The import keeps what the wallet stored of older blocks, but they have to be scanned again.
+#[test]
+fn an_import_makes_a_wallet_scan_again_what_came_after_a_check() {
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let through = st.wallet().db().chain_height().unwrap().unwrap();
+    let request = Request::KeySwitch(OldPool::Ironwood);
+    let all = propose(st.wallet().db(), &network, account, request.clone(), MIN).unwrap();
+    let notes = vec![all.terms().inputs()[0].0];
+    let review = |st: &Wallet| {
+        let notes = notes.clone();
+        let checked = Spendable::Checked { notes, through };
+        propose(
+            st.wallet().db(),
+            &network,
+            account,
+            request.clone(),
+            checked,
+        )
+    };
+    // The import removes the newest 100 blocks.
+    let tip = st.generate_and_scan_empty_blocks(110);
+    review(&st).unwrap();
+    st.create_account_from_test_seed("other");
+    let kept = st.wallet().db().block_max_scanned().unwrap().unwrap();
+    let kept = kept.block_height();
+    assert!(kept > through);
+    st.scan_cached_blocks(kept + 1, (tip - kept) as usize);
+    assert!(matches!(review(&st), Err(TransactionError::NotScanned)));
+    st.scan_cached_blocks(through + 1, (kept - through) as usize);
+    review(&st).unwrap();
+}
+
 #[test]
 fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     let mut st = wallet();
