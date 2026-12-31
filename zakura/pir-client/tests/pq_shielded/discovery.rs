@@ -255,6 +255,8 @@ struct Host {
     tamper: Cell<Tamper>,
     /// A path that fails, or nothing.
     broken: RefCell<Option<String>>,
+    /// How many queries wait for a reply.
+    open: Cell<usize>,
 }
 
 /// Why a request failed.
@@ -268,6 +270,7 @@ impl Host {
             requests: RefCell::default(),
             tamper: Cell::new(|_, _| ()),
             broken: RefCell::default(),
+            open: Cell::default(),
         }
     }
 
@@ -314,6 +317,10 @@ impl Transport for &Host {
 
     async fn post(&self, url: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, Self::Error> {
         let route = url.strip_prefix("https://pir.test/discovery/v1").unwrap();
+        self.open.set(self.open.get() + 1);
+        assert!(self.open.get() <= 4, "a server refuses more at a time");
+        tokio::task::yield_now().await;
+        self.open.set(self.open.get() - 1);
         let reply = self.server.borrow().answer(route, &body);
         self.deliver(url, body.len(), limit, reply)
     }
