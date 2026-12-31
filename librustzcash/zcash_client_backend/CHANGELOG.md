@@ -12,6 +12,13 @@ and this library adheres to Rust's notion of
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
+### Changed
+
+- A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
+  instead of 20 in two. The number of proofs is public, so a second one showed that the account held
+  more than 10. More notes take more transactions, which `plan_key_switches` lists, and so do those
+  of each one-time address. `largest_key_switch_payment` is lower for such accounts.
+
 ### Added
 
 - `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from

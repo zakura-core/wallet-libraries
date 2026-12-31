@@ -23,17 +23,13 @@ const WITHDRAWAL_HEIGHT: u32 = fixture::NU9_HEIGHT + 2;
 
 async fn withdraw_switch_and_pay(backend: Backend) {
     // Check fees and change independently of the scanner that builds the transactions.
-    const THREE_PROOF_SWITCH_FEE: u64 = 256_000;
-    const TWO_PROOF_SWITCH_FEE: u64 = 188_000;
+    const SWITCH_FEE: u64 = 188_000;
     const TWO_NOTE_PAYMENT_FEE: u64 = 64_000;
     const FIVE_NOTE_PAYMENT_FEE: u64 = 80_000;
     let dir = tempfile::tempdir().unwrap();
     let (node, value) = funding::fund(dir.path(), backend).await;
-    // The first key switch takes twenty of the notes, and the second takes the last.
-    let switched = [
-        20 * value - THREE_PROOF_SWITCH_FEE,
-        value - TWO_PROOF_SWITCH_FEE,
-    ];
+    // The first key switch takes ten of the notes, and the second takes the last.
+    let switched = [10 * value, value].map(|notes| notes - SWITCH_FEE);
     let split = switched.map(|note| note - TWO_NOTE_PAYMENT_FEE);
     let half = split[1] / 2;
     let kept = split.map(|note| note - half);

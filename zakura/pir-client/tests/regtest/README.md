@@ -77,7 +77,7 @@ step uses the historical transaction builder, since the current builder
 does not originate deposits into the old Orchard pool. After NU9 activates,
 a sandboxed wallet scans the chain, checks both frozen roots and submits
 a Sapling withdrawal to one PQ transparent output and two key switches, which
-move 21 old Orchard notes to one Ironwood note each at its own new address. The
+move 11 old Orchard notes to one Ironwood note each at its own new address. The
 same account, restored from its seed, pays a part of each note to itself and
 then an exact amount with a memo from all four notes to another wallet. The
 driver checks the transaction IDs in mined blocks. That wallet scans for the
