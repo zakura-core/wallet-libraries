@@ -155,16 +155,19 @@ pub enum PirProduct {
     Receiver,
     /// Public note tree heads and private rows of note groups.
     RecoveryWitness,
+    /// Hybrid payments by their tags.
+    Discovery,
 }
 
 impl PirProduct {
     /// Every product, in route-table order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Enhance,
         Self::Status,
         Self::Transparent,
         Self::Receiver,
         Self::RecoveryWitness,
+        Self::Discovery,
     ];
 
     /// The canonical route prefix, without a trailing slash.
@@ -175,6 +178,7 @@ impl PirProduct {
             Self::Transparent => "/transparent/v1",
             Self::Receiver => "/receiver/v1",
             Self::RecoveryWitness => "/recovery-witness/v1",
+            Self::Discovery => "/discovery/v1",
         }
     }
 }
@@ -268,6 +272,7 @@ mod tests {
                 "https://wallet-pir.example/edge/transparent/v1/init",
                 "https://wallet-pir.example/edge/receiver/v1/init",
                 "https://wallet-pir.example/edge/recovery-witness/v1/init",
+                "https://wallet-pir.example/edge/discovery/v1/init",
             ]
         );
         assert_eq!(

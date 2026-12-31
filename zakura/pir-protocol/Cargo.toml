@@ -44,6 +44,8 @@ receiver-crypto = [
 ]
 # Rows of full note groups served as one table, for recovery witnesses in the rehashed trees.
 recovery-witness = ["dep:sha2", "dep:thiserror", "dep:zakura-recovery-tree"]
+# Hybrid payments by their tags.
+discovery = ["native", "dep:hex", "dep:serde", "dep:serde_json", "dep:thiserror"]
 http-endpoint = ["dep:http"]
 
 [dependencies]
