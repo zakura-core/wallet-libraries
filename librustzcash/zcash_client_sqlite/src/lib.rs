@@ -3803,7 +3803,8 @@ where
     }
 }
 
-/// Fills the payloads that a scan did not know from an earlier scan of the same block.
+/// Puts the payloads that an earlier scan of the same block saved into a transaction from a scan
+/// that did not have them all. The block does not confirm a payload, so the saved one stays.
 #[cfg(feature = "orchard")]
 fn keep_known_payloads(
     conn: &rusqlite::Transaction<'_>,
@@ -3812,9 +3813,6 @@ fn keep_known_payloads(
 ) -> Result<(), SqliteClientError> {
     use prost::Message;
     use rusqlite::OptionalExtension;
-    if tx.ironwood_opaque_payloads.iter().all(|p| !p.is_empty()) {
-        return Ok(());
-    }
     let saved = conn
         .prepare_cached(
             "SELECT compact FROM hybrid_compact_transactions WHERE txid = ?1 AND block_hash = ?2",
@@ -3830,7 +3828,7 @@ fn keep_known_payloads(
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
     let slots = tx.ironwood_opaque_payloads.iter_mut();
     for (slot, known) in slots.zip(saved.ironwood_opaque_payloads) {
-        if slot.is_empty() {
+        if !known.is_empty() {
             *slot = known;
         }
     }
@@ -3943,8 +3941,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                 self.conn.0.execute("UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
                     WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",rusqlite::params![id.0,count])?;
             }
-            // The scan already tried this batch with all addresses that it found.
+            // The scan already tried this batch with all addresses that it found, except for the
+            // payloads that it did not have. An earlier scan of those had fewer addresses.
             if expanded && let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
+                for block in blocks.iter().filter(|block| !block.payloads_covered()) {
+                    self.conn.0.execute(
+                        "DELETE FROM hybrid_scanned_blocks WHERE height = ?1",
+                        [u32::from(block.height())],
+                    )?;
+                }
                 wallet::scanning::rescan_after_address_discovery(
                     self.conn.0,
                     &self.params,
@@ -3956,10 +3961,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         let compact: Vec<_> = blocks
             .iter()
             .flat_map(|block| {
-                block
-                    .compact_ironwood()
-                    .iter()
-                    .map(move |tx| (tx.txid(), block.height(), block.block_hash(), tx.clone()))
+                block.compact_ironwood().iter().map(move |tx| {
+                    (
+                        tx.txid(),
+                        block.height(),
+                        block.block_hash(),
+                        block.payloads_covered(),
+                        tx.clone(),
+                    )
+                })
             })
             .collect();
         #[cfg(feature = "orchard")]
@@ -4005,8 +4015,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             self.read_saved_transaction(*txid, *height)?;
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, hash, mut tx) in compact {
-            keep_known_payloads(self.conn.0, hash, &mut tx)?;
+        for (txid, height, hash, covered, mut tx) in compact {
+            if !covered {
+                keep_known_payloads(self.conn.0, hash, &mut tx)?;
+            }
             let bytes = prost::Message::encode_to_vec(&tx);
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",

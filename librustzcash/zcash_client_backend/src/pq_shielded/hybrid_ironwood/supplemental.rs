@@ -20,6 +20,9 @@ pub struct SupplementalPayloads {
 
 impl SupplementalPayloads {
     /// `anchor` is the last block that the server knew. Outputs after it are not used.
+    ///
+    /// Pass only outputs that [`TagDiscovery::read`] accepted. The keys of the wallet check their
+    /// payloads. A compact block can't: it only shows that it has the rest of the output.
     pub fn new(
         anchor: (BlockHeight, BlockHash),
         outputs: impl IntoIterator<Item = TaggedOutput>,
@@ -57,10 +60,10 @@ impl SupplementalPayloads {
         }
         let joinsplits = |tx: &&mut CompactTx| tx.ironwood_bundle_variant == 1;
         if !block.ironwood_opaque_payloads_included {
-            // Every output gets a slot, so that the block does not show which ones are known.
+            // Every output gets a slot, empty if unknown. What the source has there is not used,
+            // since it does not say that it is complete.
             for tx in block.vtx.iter_mut().filter(joinsplits) {
-                tx.ironwood_opaque_payloads
-                    .resize(tx.ironwood_actions.len(), vec![]);
+                tx.ironwood_opaque_payloads = vec![vec![]; tx.ironwood_actions.len()];
             }
         }
         for output in self.outputs.get(&height).into_iter().flatten() {

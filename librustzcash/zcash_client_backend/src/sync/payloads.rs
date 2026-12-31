@@ -94,7 +94,16 @@ pub(super) async fn receive(
     payloads: bool,
 ) -> Result<Vec<CompactBlock>, Status> {
     if !payloads {
-        return stream.try_collect().await;
+        let mut blocks: Vec<CompactBlock> = stream.try_collect().await?;
+        for block in &mut blocks {
+            // Nobody asked for these, and the block does not say that they are all there.
+            if !block.ironwood_opaque_payloads_included {
+                for tx in &mut block.vtx {
+                    tx.ironwood_opaque_payloads.clear();
+                }
+            }
+        }
+        return Ok(blocks);
     }
     let mut blocks = vec![];
     let mut parent = None;
@@ -194,6 +203,19 @@ mod tests {
             ironwood_opaque_payloads: vec![vec![9; 1690]],
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn payloads_that_nobody_asked_for_count_only_if_they_are_all_there() {
+        let mut complete = block(1);
+        complete.vtx.push(tx());
+        let mut unmarked = complete.clone();
+        unmarked.ironwood_opaque_payloads_included = false;
+        let blocks = stream::iter([Ok(complete.clone()), Ok(unmarked.clone())]);
+        let range = BlockHeight::from(1)..BlockHeight::from(3);
+        let received = receive(blocks, &range, false).await.unwrap();
+        unmarked.vtx[0].ironwood_opaque_payloads.clear();
+        assert_eq!(received, [complete, unmarked]);
     }
 
     #[tokio::test]

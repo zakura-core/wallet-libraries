@@ -1091,11 +1091,72 @@ fn supplemental_payloads_give_a_scan_the_notes_but_not_the_coverage_of_a_full_on
     assert_eq!(balance(&st), found);
     assert_eq!(receipt_count(&st, &receipt), 2);
 
-    // Reading them once more with fewer payloads takes nothing away.
+    // Reading them once more with fewer payloads takes nothing away, not even if one is wrong.
     scan(&mut st, &payloads).unwrap();
+    let saved = st.wallet().db().hybrid_transactions(account).unwrap();
+    let mut wrong = tagged_outputs(&full.0[1]).remove(0);
+    let mut bytes = wrong.payload.as_bytes().to_vec();
+    bytes[0] ^= 1;
+    wrong.payload = OpaquePayload::from_bytes(bytes).unwrap();
+    let wrong = SupplementalPayloads::new((tip, full.0[1].hash()), [wrong]);
+    scan(&mut st, &wrong).unwrap();
+    let after = st.wallet().db().hybrid_transactions(account).unwrap();
+    assert_eq!(after, saved);
     assert_eq!(known(&st), complete);
     assert!(covered(&st));
     assert_eq!(balance(&st), found);
+}
+
+#[test]
+fn an_address_found_with_few_payloads_reopens_the_full_scans_of_the_same_blocks() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let base = st.latest_cached_block().unwrap().chain_state().clone();
+    let (near, _) = payment_pair(&st, 9);
+    let (far, _) = payment_pair(&st, 15);
+    let (first, _) = st.generate_next_block_from_tx(1, &near);
+    let (tip, _) = st.generate_next_block_from_tx(1, &far);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    // The full scan of the newer block does not try address 15 yet.
+    st.scan_cached_blocks(tip, 1);
+    assert_eq!(receipt_count(&st, &far), 1);
+
+    // The older one brings that address within reach, but without the payload that pays it.
+    let full = blocks(&st, first, 2);
+    let ours = tagged_outputs(&full.0[0]).remove(0);
+    let payloads = SupplementalPayloads::new((tip, full.0[1].hash()), [ours]);
+    let ordinary = ordinary_blocks(&st, first, 2);
+    let (db, source) = (st.wallet_mut().db_mut(), payloads.over(&ordinary));
+    chain::scan_cached_blocks(&params, &source, db, first, &base, 2).unwrap();
+    assert_eq!(receipt_count(&st, &near), 2);
+
+    st.wallet_mut().queue_blocks_without_payloads().unwrap();
+    let ranges = st.wallet().suggest_scan_ranges().unwrap();
+    assert_eq!(ranges[0].block_range(), &(first..tip + 1));
+    st.scan_cached_blocks(first, 2);
+    assert_eq!([&near, &far].map(|tx| receipt_count(&st, tx)), [2, 2]);
+}
+
+#[test]
+fn a_block_that_withholds_a_payload_is_refused() {
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let base = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let mut withheld = blocks(&st, height, 1);
+    assert!(withheld.0[0].ironwood_opaque_payloads_included);
+    withheld.0[0].vtx[0].ironwood_opaque_payloads[0].clear();
+    let db = st.wallet_mut().db_mut();
+    let result = chain::scan_cached_blocks(&params, &withheld, db, height, &base, 1);
+    use zcash_client_backend::scanning::ScanError::EncodingInvalid;
+    assert!(matches!(
+        result,
+        Err(chain::error::Error::Scan(EncodingInvalid { .. }))
+    ));
 }
 
 #[test]
