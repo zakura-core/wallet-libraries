@@ -928,6 +928,14 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
     })
 }
 
+/// Whether a block has all of its Ironwood payloads, or some with an empty one in place of each
+/// that is unknown.
+#[cfg(feature = "orchard")]
+fn has_payloads(block: &CompactBlock) -> bool {
+    let mut txs = block.vtx.iter();
+    block.ironwood_opaque_payloads_included || txs.any(|tx| !tx.ironwood_opaque_payloads.is_empty())
+}
+
 /// What the trial decryption of a block depends on besides the viewing keys.
 #[derive(Clone, PartialEq, Eq)]
 struct DecryptedBlock {
@@ -950,7 +958,7 @@ impl DecryptedBlock {
     ) -> Self {
         DecryptedBlock {
             #[cfg(feature = "orchard")]
-            payload_block: (_payloads && block.ironwood_opaque_payloads_included)
+            payload_block: (_payloads && has_payloads(block))
                 .then(|| prost::Message::encode_to_vec(block)),
             hash: block.hash(),
             zip212_enforcement: zip212_enforcement(params, block.height()),
@@ -1199,7 +1207,7 @@ where
             #[cfg(feature = "orchard")]
             let mut single;
             #[cfg(feature = "orchard")]
-            let active = if block.ironwood_opaque_payloads_included {
+            let active = if has_payloads(block) {
                 let batch = if let Some(batch) = runners.as_mut() {
                     batch
                 } else {
@@ -1251,7 +1259,7 @@ where
             .map_err(Error::Scan)?;
 
             #[cfg(feature = "orchard")]
-            if block.ironwood_opaque_payloads_included {
+            if has_payloads(block) {
                 let mut known = known_spends.remove(&block.height()).unwrap_or_default();
                 let relevant: std::collections::HashSet<_> = scanned_block
                     .transactions
@@ -1267,7 +1275,8 @@ where
                     })
                     .cloned()
                     .collect();
-                scanned_block.payloads_covered = known.is_empty();
+                scanned_block.payloads_covered =
+                    block.ironwood_opaque_payloads_included && known.is_empty();
             }
             for wtx in &scanned_block.transactions {
                 scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();

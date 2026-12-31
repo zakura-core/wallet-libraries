@@ -79,6 +79,13 @@ impl TaggedOutput {
         )
         .trial_decrypt_with_key(&self.prefix, ivk, kem, to)
     }
+
+    pub(super) fn is_action(&self, action: &CompactOrchardAction) -> bool {
+        action.nullifier == self.nullifier
+            && action.cmx == self.cmx
+            && action.ephemeral_key == self.ephemeral_key
+            && action.ciphertext == self.prefix
+    }
 }
 
 /// The tags that a wallet expects, over all its accounts. Read outputs in chain order: reading one

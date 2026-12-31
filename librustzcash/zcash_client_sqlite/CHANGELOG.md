@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
+  payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
+  so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
+
 ### Fixed
 
 - A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
