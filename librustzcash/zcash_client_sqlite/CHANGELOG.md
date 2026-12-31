@@ -33,6 +33,8 @@ and this library adheres to Rust's notion of
 
 - Require fresh hybrid payloads for blocks reopened after adding a switched viewing key or discovering more addresses.
 
+- After a rewind, a scan recognizes the spend of an Ironwood note before it finds the note again.
+
 - When a newer block was scanned first, rescan it if a later spend link reveals a missing hybrid payment.
 
 - When hybrid address discovery advances, rescan later blocks checked with the smaller address range.

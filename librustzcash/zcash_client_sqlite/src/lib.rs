@@ -1742,10 +1742,10 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
     }
 
     fn hybrid_discovery_coverage(&self, id: AccountUuid) -> Result<bool, Self::Error> {
-        let Some((first, _)) = self.scanned_hybrid_blocks(id)? else {
+        let Some((first, tip)) = self.scanned_hybrid_blocks(id)? else {
             return Ok(false);
         };
-        wallet::hybrid_discovery::knows_sent(self.conn.borrow(), id, first)
+        wallet::hybrid_discovery::knows_sent(self.conn.borrow(), id, first, tip)
     }
 
     fn hybrid_transactions(

@@ -1,16 +1,21 @@
 //! Payments from a wallet that relies on searches by tag.
 use super::{
     hybrid::{
-        NETWORK, blocks, fund_and_propose, ordinary_blocks, payment_pair, scan_without_payloads,
-        store_tree,
+        NETWORK, Payment, blocks, fund_and_propose, mixed_payment, ordinary_blocks, payment_pair,
+        scan_without_payloads, store_tree,
     },
     progress::{answer, empty_block, found, queue, resume, search},
     *,
 };
 use zcash_client_backend::{
-    data_api::{HybridHistory, chain},
-    pq_shielded::hybrid_ironwood::{
-        AccountTracker, ViewingKey, WalletHistory, create, create_with_before_store,
+    data_api::{
+        HybridAddressStore, HybridHistory, PendingIronwoodSpends, RESTORE_SCAN_MARGIN, chain,
+    },
+    pq_shielded::{
+        self,
+        hybrid_ironwood::{
+            AccountTracker, ViewingKey, WalletHistory, create, create_with_before_store,
+        },
     },
 };
 use zcash_client_sqlite::{AccountUuid, WalletDb, util::SystemClock};
@@ -97,6 +102,96 @@ fn a_wallet_that_searches_by_tag_waits_for_its_own_payment_before_the_next_one()
     assert_eq!(found(&by_tag), [height]);
 }
 
+/// Proposes to pay a stranger with a pair of notes, which pays for just that without change.
+fn propose_with_a_pair(st: &Wallet) -> pq_shielded::Proposal<AccountUuid> {
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    let to = ViewingKey::new(stranger(st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true)
+        .encode(network.network_type());
+    let amount = Zatoshis::const_from_u64(36_000);
+    let payment = pq_shielded::Payment::without_memo(to.parse().unwrap(), amount);
+    let request = Request::IronwoodPayment(payment);
+    let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+    assert_eq!(proposal.terms().outputs(), &[36_000, 0]);
+    proposal
+}
+
+/// Finds the payments in the last `count` blocks by their tags.
+fn search_last(st: &mut Wallet, count: usize, prior: &chain::ChainState) {
+    let first = prior.block_height() + 1;
+    let by_tag = answer(resume(st), &blocks(st, first, count).0);
+    assert!(queue(st, &by_tag));
+    let ordinary = ordinary_blocks(st, first, count);
+    assert!(search(st, &by_tag, &ordinary, prior));
+}
+
+#[test]
+fn a_wallet_still_knows_its_own_payment_after_a_reorg() {
+    let mut st = funded(TestDbFactory::default());
+    let network = *st.network();
+    let spending = keys(&st);
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 4).unwrap();
+    let stranger = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap());
+    let mut recipient = AccountTracker::new(NETWORK, stranger);
+
+    // Nothing but their tags shows the wallet that these payments are its own.
+    let before = st.latest_cached_block().unwrap().chain_state().clone();
+    let first = before.block_height() + 1;
+    let own = ViewingKey::new(keys(&st).payment_viewing_key().unwrap());
+    let receipts = [0u8, 1].map(|index| {
+        let second = own.receiver_at(u32::from(index) + 2, zip32::Scope::External);
+        mixed_payment(&st, index, Payment::TwoAccounts(&second), false).0
+    });
+    for receipt in &receipts {
+        mine(&mut st, receipt);
+    }
+    search_last(&mut st, 2, &before);
+    let mut send = |st: &mut Wallet| {
+        let proposal = propose_with_a_pair(st);
+        let tree = store_tree(st);
+        let history = history(st);
+        let db = st.wallet_mut().db_mut();
+        let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
+        let sent = db.get_transaction(id).unwrap().unwrap();
+        assert_eq!(recipient.read_tagged(&sent).received.len(), 1);
+        sent
+    };
+    let sent = send(&mut st);
+    let (_, prior) = mine(&mut st, &sent);
+    search_last(&mut st, 1, &prior);
+    assert!(can_send(&st));
+
+    // The other chain has the same payments, each one block later.
+    st.truncate_to_height(first - 1);
+    let scan_empty = |st: &mut Wallet| {
+        let (next, prior) = empty_block(st);
+        scan_without_payloads(st, next, 1, &prior);
+        next
+    };
+    scan_empty(&mut st);
+    for receipt in &receipts {
+        mine(&mut st, receipt);
+    }
+    let (height, _) = mine(&mut st, &sent);
+    // An unmined payment would have expired after this.
+    let expiry = sent.expiry_height();
+    while scan_empty(&mut st) < expiry {}
+    let db = st.wallet().db();
+    assert_eq!(db.get_tx_height(sent.txid()).unwrap(), Some(height));
+    assert!(db.get_unmined_ironwood_spends(account).unwrap().is_empty());
+    // It sees that it sent something, but not yet with which tag.
+    assert!(!can_send(&st));
+    let count = (u32::from(expiry) - u32::from(first) + 1) as usize;
+    search_last(&mut st, count, &before);
+    assert!(can_send(&st));
+    // The recipient finds the next payment by its tag, so it has a new counter.
+    send(&mut st);
+}
+
 #[test]
 fn a_restored_wallet_needs_a_full_scan_of_the_time_before_the_restore() {
     let mut st = funded(TestDbFactory::default());
@@ -109,12 +204,17 @@ fn a_restored_wallet_needs_a_full_scan_of_the_time_before_the_restore() {
     };
     for (restored, ready) in [
         (None, true),
-        (Some(height), true),
+        // Payments from before the restore could still be mined until then.
+        (Some(height - RESTORE_SCAN_MARGIN), true),
+        (Some(height - RESTORE_SCAN_MARGIN + 1), false),
         (Some(height + 1), false),
+        // The chain has not reached the restore yet.
+        (Some(height + 2), false),
     ] {
         restored_at(&st, restored);
         assert_eq!(can_send(&st), ready);
     }
+    restored_at(&st, Some(height + 1));
 
     // Tags do not show change from before the wallet used them.
     let by_tag = answer(resume(&st), &blocks(&st, height, 1).0);

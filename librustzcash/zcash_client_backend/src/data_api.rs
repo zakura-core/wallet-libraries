@@ -2111,6 +2111,13 @@ pub trait HybridAddressStore: WalletRead {
     ) -> Result<(), Self::Error>;
 }
 
+/// How many blocks from an account's `recover_until` height on a restored wallet must still scan in
+/// full, see [`HybridHistory::hybrid_discovery_coverage`]. What another copy of the seed sent just
+/// before the restore is mined or has expired by then.
+#[cfg(feature = "orchard")]
+pub const RESTORE_SCAN_MARGIN: u32 =
+    zcash_primitives::transaction::builder::NU7_DEFAULT_TX_EXPIRY_DELTA;
+
 /// Surviving JoinSplit history in block and transaction order.
 #[cfg(feature = "orchard")]
 pub trait HybridHistory: HybridAddressStore {
@@ -2121,15 +2128,17 @@ pub trait HybridHistory: HybridAddressStore {
     /// it searches for payments by tag and did not scan every block in full.
     ///
     /// Every block through the tip must be scanned, and in addition:
-    /// - The blocks below the account's `recover_until` height must be scanned in full. The seed
-    ///   can have been in use there, and a search by tag does not find change without a tag, nor
-    ///   what that change was spent on.
+    /// - If the account has a `recover_until` height, the chain must have reached it, and the blocks
+    ///   below it and the next [`RESTORE_SCAN_MARGIN`] ones must be scanned in full. What the seed
+    ///   sent before the restore can be there, and a search by tag does not find change without a
+    ///   tag, nor what that change was spent on.
     /// - Each later block with a transaction that spends the account's notes must be searched by
     ///   tag or scanned in full.
     ///
-    /// Other blocks that the server does not have yet do not matter, however many there are, since
-    /// what the account receives has no effect on its next tags. This does not cover another
-    /// wallet with the same seed: it can spend a note that this one has not found yet.
+    /// Other blocks that the server does not have yet do not matter, since what the account
+    /// receives has no effect on its next tags. This does not cover another wallet with the same
+    /// seed, or an older copy of the database: the other one can have spent a note that this one has
+    /// not found yet.
     ///
     /// A store that keeps no record of such searches needs a full scan.
     fn hybrid_discovery_coverage(&self, account: Self::AccountId) -> Result<bool, Self::Error> {
