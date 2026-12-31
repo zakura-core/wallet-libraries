@@ -15,7 +15,7 @@ use zakura_pir_client::discovery::{BATCH, Client, Error, Found, Transport};
 use zakura_pir_protocol::{
     discovery::{
         ENTRY_BYTES, HEADER_BYTES, Invalid, Lookup, Map, PAYLOAD_BYTES, PROFILE, PROTOCOL,
-        Parameters, ROW_BYTES, ROW_ENTRIES, ROWS, Span, Table,
+        Parameters, ROW_BYTES, ROW_ENTRIES, ROWS, Span,
     },
     native::{P8, Q},
 };
@@ -56,6 +56,14 @@ struct Server {
     tables: BTreeMap<String, Served>,
 }
 
+/// Part of the map in the bytes that its digest covers. `Span` has the fields in their order.
+fn chunk(genesis: &str, id: usize, spans: &serde_json::Value) -> Vec<u8> {
+    let spans: Vec<Span> = serde_json::from_value(spans.clone()).unwrap();
+    let spans = serde_json::to_string(&spans).unwrap();
+    let head = format!(r#""protocol":"{PROTOCOL}","genesis_hash":"{genesis}""#);
+    format!(r#"{{{head},"chunk_id":{id},"chunk_size":256,"epochs":{spans}}}"#).into()
+}
+
 impl Server {
     /// Indexes these ranges of blocks, each with its outputs in the order of the chain.
     fn new(
@@ -73,17 +81,12 @@ impl Server {
             .map(|(id, (blocks, outputs))| server.span(&genesis, id, blocks, outputs))
             .collect();
         let mut digests = vec![];
-        for (id, chunk) in spans.chunks(256).enumerate() {
-            let chunk = serde_json::json!({
-                "protocol": PROTOCOL,
-                "genesis_hash": hex::encode(genesis),
-                "chunk_id": id,
-                "epochs": chunk,
-            });
-            let chunk = serde_json::to_vec(&chunk).unwrap();
+        for (id, spans) in spans.chunks(256).enumerate() {
+            let chunk = chunk(&hex::encode(genesis), id, &spans.into());
             digests.push(hex::encode(Sha256::digest(&chunk)));
             server.files.insert(format!("/map/chunks/{id}"), chunk);
         }
+        let total: usize = ranges.iter().map(|(_, outputs)| outputs.len()).sum();
         let map = serde_json::json!({
             "protocol": PROTOCOL,
             "profile": PROFILE,
@@ -91,6 +94,10 @@ impl Server {
             "activation_height": ranges[0].0.start(),
             "anchor_height": ranges.last().unwrap().0.end(),
             "anchor_hash": hex::encode(anchor_hash),
+            "total_entries_count": total,
+            "chunk_size": 256,
+            "chunks_count": digests.len(),
+            "tail_chunk_id": digests.len() - 1,
             "chunk_sha256s": digests,
             "epochs": spans.chunks(256).last(),
         });
@@ -120,27 +127,33 @@ impl Server {
         // The first seed with which no row has too many outputs.
         let (seed, rows) = (0..64)
             .find_map(|seed| {
-                let table = |bucket| Table {
-                    bucket,
-                    segment: 0,
-                    seed,
-                    entries_count: 0,
-                    rows_sha256: [0; 32],
-                    public_sha256: [0; 32],
-                    session_id: [0; 32],
+                let zeros = "00".repeat(32);
+                let table = |bucket| {
+                    serde_json::json!({
+                        "bucket": bucket,
+                        "segment": 0,
+                        "seed": seed,
+                        "entries_count": 0,
+                        "rows_sha256": zeros,
+                        "public_sha256": zeros,
+                        "session_id": zeros,
+                    })
                 };
-                let span = Span {
-                    epoch_id: id,
-                    start_height: *blocks.start(),
-                    end_height: *blocks.end(),
-                    entries_count: outputs.len() as u32,
-                    pir_entries_count: placed.len() as u32,
-                    spill_entries_count: spilled.len() as u32,
-                    spill_sha256,
-                    n_buckets,
-                    scope_seed: seed,
-                    tables: (0..n_buckets).map(table).collect(),
-                };
+                let tables: Vec<_> = (0..n_buckets).map(table).collect();
+                let span = serde_json::json!({
+                    "epoch_id": id,
+                    "start_height": blocks.start(),
+                    "end_height": blocks.end(),
+                    "entries_count": outputs.len(),
+                    "pir_entries_count": placed.len(),
+                    "spill_entries_count": spilled.len(),
+                    "spill_sha256": hex::encode(spill_sha256),
+                    "state": "open",
+                    "n_buckets": n_buckets,
+                    "scope_seed": seed,
+                    "tables": tables,
+                });
+                let span: Span = serde_json::from_value(span).unwrap();
                 let mut rows = BTreeMap::<_, Vec<&Slot>>::new();
                 for slot in &placed {
                     for table in &span.tables {
@@ -208,6 +221,7 @@ impl Server {
             "pir_entries_count": placed.len(),
             "spill_entries_count": spilled.len(),
             "spill_sha256": digest,
+            "state": "open",
             "n_buckets": n_buckets,
             "scope_seed": seed,
             "tables": tables,
@@ -687,7 +701,11 @@ async fn a_table_can_not_return_more_outputs_than_it_has() {
     host.tamper.set(|route, answer| {
         if route.ends_with("/map") {
             let map = String::from_utf8_lossy(answer);
-            *answer = map.replace("entries_count\":4", "entries_count\":1").into();
+            let map = map.replace("entries_count\":4", "entries_count\":1");
+            let mut map: serde_json::Value = serde_json::from_str(&map).unwrap();
+            let chunk = chunk(&"05".repeat(32), 0, &map["epochs"]);
+            map["chunk_sha256s"] = serde_json::json!([hex::encode(Sha256::digest(chunk))]);
+            *answer = serde_json::to_vec(&map).unwrap();
         }
     });
     let refused = find(&mut client, &st, height).await;
