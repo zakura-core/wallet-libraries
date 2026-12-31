@@ -888,11 +888,11 @@ impl WalletWrite for TestDb {
     }
 
     #[cfg(feature = "orchard")]
-    fn queue_blocks_without_tag_check(
+    fn queue_tagged_blocks(
         &mut self,
-        last: BlockHeight,
+        answered: &zcash_client_backend::pq_shielded::hybrid_ironwood::TaggedBlocks,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        self.wallet_db.queue_blocks_without_tag_check(last)
+        self.wallet_db.queue_tagged_blocks(answered)
     }
 
     fn update_chain_tip(

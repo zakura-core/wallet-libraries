@@ -4088,12 +4088,14 @@ pub trait WalletWrite:
         Ok(())
     }
 
-    /// Queues the same blocks up to `_last`, except those that were checked by tag.
+    /// Queues the blocks that a tag server answered for, except those that were checked before
+    /// and in which it found nothing now.
     ///
-    /// Call it before a sync that asks a tag server, with the last block that the server knows.
-    fn queue_blocks_without_tag_check(
+    /// Call it before the sync that scans blocks with these answers.
+    #[cfg(feature = "orchard")]
+    fn queue_tagged_blocks(
         &mut self,
-        _last: BlockHeight,
+        _answered: &crate::pq_shielded::hybrid_ironwood::TaggedBlocks,
     ) -> Result<(), <Self as WalletRead>::Error> {
         Ok(())
     }

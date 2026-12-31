@@ -207,6 +207,11 @@ impl TaggedBlocks {
         }
     }
 
+    /// The blocks with payments to the wallet.
+    pub fn found(&self) -> BTreeSet<BlockHeight> {
+        self.outputs.keys().map(|(height, ..)| *height).collect()
+    }
+
     /// The last block that the server answered for.
     pub fn last(&self) -> (BlockHeight, BlockHash) {
         (self.last, self.last_hash)

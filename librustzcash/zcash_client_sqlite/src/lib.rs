@@ -141,6 +141,8 @@ use wallet::{
 use zcash_client_backend::data_api::{
     IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, PayloadCheck, ll::ReceivedOrchardOutput,
 };
+#[cfg(feature = "orchard")]
+use zcash_client_backend::pq_shielded::hybrid_ironwood::TaggedBlocks;
 
 #[cfg(feature = "transparent-inputs")]
 use {
@@ -3555,11 +3557,11 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
     }
 
     #[cfg(feature = "orchard")]
-    fn queue_blocks_without_tag_check(
+    fn queue_tagged_blocks(
         &mut self,
-        last: BlockHeight,
+        answered: &TaggedBlocks,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        self.transactionally(|wdb| wdb.queue_blocks_without_tag_check(last))
+        self.transactionally(|wdb| wdb.queue_tagged_blocks(answered))
     }
 
     fn update_chain_tip(
@@ -4313,11 +4315,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     }
 
     #[cfg(feature = "orchard")]
-    fn queue_blocks_without_tag_check(
+    fn queue_tagged_blocks(
         &mut self,
-        last: BlockHeight,
+        answered: &TaggedBlocks,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params, Some(last))
+        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params, Some(answered))
     }
 
     fn update_chain_tip(

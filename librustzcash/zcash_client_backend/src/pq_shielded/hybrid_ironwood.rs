@@ -47,6 +47,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// The hash of the first block, in the byte order of the wallet.
+    pub fn genesis(&self) -> &[u8; 32] {
+        &self.genesis
+    }
+
     /// Mainnet. The genesis hash is in block header byte order.
     pub const MAINNET: Self = Self {
         kind: NetworkType::Main,

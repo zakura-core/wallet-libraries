@@ -1061,13 +1061,14 @@ fn a_tag_check_finds_the_payment_that_a_scan_without_payloads_misses() {
     }
     let db = st.wallet_mut().db_mut();
     // A server that has not reached the block says nothing about it.
-    db.queue_blocks_without_tag_check(height - 1).unwrap();
+    let behind = TaggedBlocks::new(first, (height - 1, prior.block_hash()), []);
+    db.queue_tagged_blocks(&behind).unwrap();
     assert!(queued(db).is_empty());
-    db.queue_blocks_without_tag_check(height).unwrap();
+    let answered = TaggedBlocks::new(first, (height, block.hash()), ours);
+    db.queue_tagged_blocks(&answered).unwrap();
     assert_eq!(queued(db), [height..height + 1]);
 
     let mut ordinary = ordinary_blocks(&st, height, 1);
-    let answered = TaggedBlocks::new(first, (height, block.hash()), ours);
     answered.fill(&mut ordinary.0[0]).unwrap();
     let db = st.wallet_mut().db_mut();
     chain::scan_cached_blocks(&params, &ordinary, db, height, &prior, 1).unwrap();
@@ -1089,7 +1090,8 @@ fn a_tag_check_finds_the_payment_that_a_scan_without_payloads_misses() {
     let (resumed, first) = TagScan::resume(db, NETWORK).unwrap().unwrap();
     assert_eq!(first, next);
     assert_eq!(resumed.lookups(), scan.lookups());
-    db.queue_blocks_without_tag_check(height).unwrap();
+    let answered = TaggedBlocks::new(first, (height, block.hash()), []);
+    db.queue_tagged_blocks(&answered).unwrap();
     assert!(queued(db).is_empty());
 
     // A wallet that goes back to payloads reads them all.

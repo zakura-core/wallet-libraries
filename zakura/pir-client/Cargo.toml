@@ -53,6 +53,19 @@ recovery-witness = [
     "dep:hex",
     "dep:thiserror",
 ]
+# Finds hybrid payments by their tags, for a wallet with the backend's storage traits.
+discovery = [
+    "native",
+    "wallet",
+    "zakura-pir-protocol/discovery",
+    "zakura-pir-protocol/http-endpoint",
+    "zcash_client_backend/orchard",
+    "dep:futures-util",
+    "dep:hex",
+    "dep:orchard",
+    "dep:sha2",
+    "dep:thiserror",
+]
 status = [
     "zakura-pir-publisher?/status",
     "zakura-pir-query-server?/status",
