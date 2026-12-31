@@ -1482,6 +1482,7 @@ fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
     let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap());
     let to = recipient
         .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true)
         .encode(network.network_type());
     let mut receiver = AccountTracker::new(NETWORK, recipient);
     // Each pair covers exactly one payment of 36,000 and the fee of 64,000.
