@@ -761,23 +761,26 @@ fn pay_several(values: &[u64], amounts: &[u64]) -> Option<(u64, Vec<u64>)> {
 
 /// The fee and the outputs of a transaction that takes `amount` out of the pool from notes with
 /// these `values`. Everyone sees what each JoinSplit takes out, so they take the same if they can,
-/// which tells nothing of the notes. Each makes its own change.
+/// which tells nothing of the notes. Otherwise they take in proportion to what they hold, since one
+/// that took all of it would show what its notes are worth. Each makes its own change.
 fn take_out(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
     let joinsplits = joinsplits(values)?;
-    let mut change: Vec<_> = joinsplits.iter().map(|j| j.2).collect();
-    let mut order: Vec<_> = (0..change.len()).collect();
-    // One that holds less than its share leaves more to the others.
-    order.sort_by_key(|&index| change[index]);
-    let mut rest = amount;
-    for (index, sharing) in order.into_iter().zip((1..=joinsplits.len() as u64).rev()) {
-        let taken = change[index].min(rest.div_ceil(sharing));
-        change[index] -= taken;
-        rest -= taken;
+    let held = joinsplits.iter().map(|j| j.2);
+    if held.clone().sum::<u64>() < amount {
+        return None;
     }
-    let outputs = joinsplits.iter().zip(change);
-    let outputs = outputs.map(|(&(size, ..), change)| one_joinsplit(size, change, &[]));
-    let outputs = outputs.collect::<Option<Vec<_>>>()?.concat();
-    (rest == 0).then_some((joinsplits.iter().map(|j| j.1).sum(), outputs))
+    let same = (held.clone()).all(|left| left >= amount.div_ceil(joinsplits.len() as u64));
+    let weight = |left: u64| if same { 1 } else { u128::from(left) };
+    let (mut rest, mut weights) = (u128::from(amount), held.map(weight).sum::<u128>());
+    let (mut total_fee, mut outputs) = (0, vec![]);
+    for (size, fee, left) in joinsplits {
+        let taken = (rest * weight(left)).div_ceil(weights);
+        rest -= taken;
+        weights -= weight(left);
+        outputs.extend(one_joinsplit(size, left - u64::try_from(taken).ok()?, &[])?);
+        total_fee += fee;
+    }
+    Some((total_fee, outputs))
 }
 
 /// What the transparent part of a transaction adds to its fee, whatever its JoinSplits.
@@ -2342,10 +2345,10 @@ mod tests {
         assert_eq!(key_switch(&proofs(&apart), &[]), None);
     }
 
-    /// Nobody can tell from what each JoinSplit takes out which notes there were, unless one of
-    /// them holds less than its share.
+    /// What each JoinSplit takes out doesn't show what its notes are worth, even if they can't all
+    /// take the same.
     #[test]
-    fn joinsplits_take_out_the_same() {
+    fn joinsplits_take_out_the_same_or_in_proportion() {
         let eleven = [100_000; 11];
         for (values, amount, fee, outputs) in [
             (&[100_000][..], 30_000, 64_000, vec![6_000, 0]),
@@ -2354,13 +2357,13 @@ mod tests {
                 &eleven[..6],
                 40_001,
                 144_000,
-                vec![400_000, 0, 0, 0, 0, 15_999, 0],
+                vec![399_999, 0, 0, 0, 0, 16_000, 0],
             ),
             (
                 &eleven[..6],
                 100_000,
                 144_000,
-                vec![356_000, 0, 0, 0, 0, 0, 0],
+                vec![327_894, 0, 0, 0, 0, 28_106, 0],
             ),
             (
                 &eleven,
@@ -2372,12 +2375,15 @@ mod tests {
                 &eleven,
                 120_000,
                 224_000,
-                vec![378_000, 0, 0, 0, 0, 378_000, 0, 0, 0, 0, 0, 0],
+                vec![362_465, 0, 0, 0, 0, 362_466, 0, 0, 0, 0, 31_069, 0],
             ),
+            // All that they hold.
+            (&eleven[..6], 456_000, 144_000, vec![0; 7]),
         ] {
             assert_eq!(take_out(values, amount), Some((fee, outputs)));
         }
         assert_eq!(take_out(&[100_000], 36_001), None);
+        assert_eq!(take_out(&eleven[..6], 456_001), None);
         assert_eq!(take_out(&[64_000], 1), None);
     }
 

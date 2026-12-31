@@ -202,8 +202,8 @@ fn a_keystone_signs_for_every_coin() {
     // outputs its history has.
     for (case, pays, shielded, kept, made) in [
         (0, 2_000_000, 0, 19_600, 2),
-        // These notes take two JoinSplits.
-        (1, 2_600_000, 0, 355_200, 2),
+        // These notes take two JoinSplits, and each makes change.
+        (1, 2_600_000, 0, 355_200, 3),
         (2, 1_000_000, 1_000_000, 20_000, 5),
         (3, 910_000, 910_000, 21_600, 2),
         // One signature is enough for both coins.
