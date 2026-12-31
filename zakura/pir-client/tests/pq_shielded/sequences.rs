@@ -469,10 +469,10 @@ struct App {
 
 impl App {
     fn new(factory: TestDbFactory) -> Self {
-        Self::starting(factory, chain_start())
+        Self::starting(factory, None)
     }
 
-    fn starting(factory: TestDbFactory, start: ChainState) -> Self {
+    fn starting(factory: TestDbFactory, start: Option<ChainState>) -> Self {
         let mut st = wallet_before_nu9(factory, LEGACY_BLOCKS, start);
         let first = st.test_account().unwrap().clone();
         let (second, usk) = st.create_account_from_test_seed("second");
@@ -990,10 +990,10 @@ struct World {
 
 impl World {
     fn new(seed: u64, all_regular: bool) -> Self {
-        Self::starting(seed, all_regular, chain_start())
+        Self::starting(seed, all_regular, None)
     }
 
-    fn starting(seed: u64, all_regular: bool, start: ChainState) -> Self {
+    fn starting(seed: u64, all_regular: bool, start: Option<ChainState>) -> Self {
         let app = App::starting(TestDbFactory::file_backed(), start.clone());
         let [first, second] = [0, 1].map(|index| account_keys(&app.st, index));
         let views = [first, second, stranger(&app.st)]
@@ -1002,7 +1002,7 @@ impl World {
         let mut world = Self {
             chain: Chain {
                 blocks: vec![],
-                tip: start,
+                tip: start.unwrap_or_else(chain_start),
             },
             app,
             waiting: vec![],
@@ -1762,7 +1762,7 @@ fn before_a_full_section(payments: u64) -> ChainState {
 /// are read again before those, so the wallet can soon spend the notes in them again.
 #[test]
 fn an_address_issued_during_a_restore_soon_gives_back_the_newest_notes() {
-    let start = before_a_full_section(2);
+    let start = Some(before_a_full_section(2));
     let mut world = World::starting(0, false, start.clone());
     world.issued[0] = WINDOW;
     pay_address(&mut world, 0);

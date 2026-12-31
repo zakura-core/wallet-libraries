@@ -1772,7 +1772,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
             )?;
             if raised == 1 {
                 // A note can be spent once every block above it is read. These hold the newest
-                // notes, so they must not wait for the rest of a restore.
+                // notes, so they must not wait for the rest of a restore. Each raise reads them
+                // again, so an app that needs many addresses should raise the count once.
                 return wallet::scanning::rescan_above_unread_block(
                     conn,
                     &self.params,

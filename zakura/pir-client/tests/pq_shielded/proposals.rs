@@ -105,18 +105,18 @@ fn wallet() -> Wallet {
 }
 
 fn wallet_with_factory(factory: TestDbFactory) -> Wallet {
-    wallet_before_nu9(factory, 3, chain_start())
+    wallet_before_nu9(factory, 3, None)
 }
 
-/// The chain just before the first block of a test wallet, with empty trees.
+/// The chain before the first block of a test wallet, with empty trees.
 fn chain_start() -> ChainState {
     ChainState::empty((ACTIVATION - 1).into(), BlockHash([0; 32]))
 }
 
-/// A wallet that starts after `start`, this many blocks before NU9.
-fn wallet_before_nu9(factory: TestDbFactory, blocks: u32, start: ChainState) -> Wallet {
+/// A wallet that starts this many blocks before NU9, after `start` if the trees aren't empty then.
+fn wallet_before_nu9(factory: TestDbFactory, blocks: u32, start: Option<ChainState>) -> Wallet {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
-    TestBuilder::new()
+    let builder = TestBuilder::new()
         .with_network(LocalNetwork {
             nu7: activation,
             nu8: activation,
@@ -124,14 +124,19 @@ fn wallet_before_nu9(factory: TestDbFactory, blocks: u32, start: ChainState) -> 
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         })
         .with_data_store_factory(factory)
-        .with_block_cache(BlockCache::new())
-        .with_initial_chain_state(|_, _| InitialChainState {
-            chain_state: start,
-            prior_sapling_roots: vec![],
-            prior_orchard_roots: vec![],
-        })
-        .with_account_having_current_birthday()
-        .build()
+        .with_block_cache(BlockCache::new());
+    match start {
+        None => builder.with_account_from_sapling_activation(BlockHash([0; 32])),
+        // This also gives the wallet a checkpoint of its trees, which others get from a scan.
+        Some(chain_state) => builder
+            .with_initial_chain_state(|_, _| InitialChainState {
+                chain_state,
+                prior_sapling_roots: vec![],
+                prior_orchard_roots: vec![],
+            })
+            .with_account_having_current_birthday(),
+    }
+    .build()
 }
 
 #[test]
