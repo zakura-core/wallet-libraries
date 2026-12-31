@@ -366,7 +366,8 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
     // Get the nullifiers for the notes we are tracking
     let mut stmt_fetch_nullifiers = match query {
         // A status report or a late spend link can precede the scan that records
-        // the outgoing payment. Without change, its input is our only match.
+        // the outgoing payment. Without change, its input is our only match. The scan can
+        // also have recorded it before we had this note, and then there is no link yet.
         #[cfg(feature = "orchard")]
         NullifierQuery::Unspent if protocol == ShieldedPool::Ironwood => conn.prepare(
             "SELECT a.uuid, rn.nf
@@ -375,7 +376,12 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
              JOIN transactions tx ON tx.id_tx = rn.transaction_id
              WHERE rn.nf IS NOT NULL AND tx.mined_height IS NOT NULL
              AND NOT EXISTS (
-                 SELECT 1 FROM ironwood_spend_journal_nullifiers j WHERE j.nf = rn.nf
+                 SELECT 1 FROM ironwood_spend_journal_nullifiers n
+                 JOIN ironwood_spend_journal j USING (block_height, tx_index)
+                 JOIN transactions stx ON stx.txid = j.txid
+                 JOIN ironwood_received_note_spends s
+                     ON s.transaction_id = stx.id_tx AND s.ironwood_received_note_id = rn.id
+                 WHERE n.nf = rn.nf
              )",
         ),
         NullifierQuery::Unspent => conn.prepare(&format!(
