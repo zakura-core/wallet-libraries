@@ -1545,6 +1545,31 @@ fn a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo() {
     }
 }
 
+#[test]
+fn a_restore_finds_descending_addresses_in_one_batch() {
+    let mut world = World::new(0, false);
+    // Each payment brings exactly one earlier payment within the next pass's reach.
+    world.issued[0] = 10 * WINDOW + 1;
+    let payments: BTreeSet<_> = (0..=10)
+        .rev()
+        .map(|step| pay_address(&mut world, step * WINDOW))
+        .collect();
+    let mut restored = App::new(TestDbFactory::default());
+    let chain = &world.chain;
+    restored
+        .st
+        .wallet_mut()
+        .db_mut()
+        .update_chain_tip(chain.height().into())
+        .unwrap();
+    restored.scan_blocks(chain, ACTIVATION..chain.height() + 1, true);
+    assert!(restored.up_to_date(chain));
+    assert_eq!(
+        restored.notes().into_keys().collect::<BTreeSet<_>>(),
+        payments
+    );
+}
+
 /// A wallet restored from its seed may read the newest blocks first. A payment to a late address is
 /// within its reach because of one to an early address before it, which it reads last. A third
 /// payment, to the early address again, must not make it skip the late one.

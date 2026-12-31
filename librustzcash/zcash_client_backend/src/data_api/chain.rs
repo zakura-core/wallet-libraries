@@ -805,7 +805,6 @@ where
             &scanning_keys,
             Some(runners),
             Some(&blocks),
-            HashMap::new(),
         )?
     } else {
         ScanPass::Stale
@@ -1008,7 +1007,6 @@ where
         scanning_keys,
         Some(runners),
         Some(&decrypted_blocks),
-        HashMap::new(),
     )? {
         ScanPass::Scanned(scan_summary, scanned_blocks) => Ok((scan_summary, scanned_blocks)),
         // If the block source changed between the decryption and scanning traversals, fall back
@@ -1023,7 +1021,6 @@ where
             scanning_keys,
             None,
             None,
-            HashMap::new(),
         )? {
             ScanPass::Scanned(scan_summary, scanned_blocks) => Ok((scan_summary, scanned_blocks)),
             ScanPass::Stale => {
@@ -1058,12 +1055,52 @@ enum ScanStopped<E> {
 /// `params`, with the decrypted block at the same position before scanning it, and
 /// returns [`ScanPass::Stale`] at the first block that differs, or at the end if it read
 /// fewer blocks.
-///
-/// `found` is how many hybrid addresses of each account an earlier pass over the blocks found. A
-/// pass that finds more starts over, so that each output is tried with all of them, wherever in
-/// the range they were found.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn scan_with_runners<ParamsT, DbT, BlockSourceT>(
+    params: &ParamsT,
+    block_source: &BlockSourceT,
+    data_db: &DbT,
+    from_height: BlockHeight,
+    limit: usize,
+    scanning_keys: &RangeKeys<DbT::AccountId>,
+    mut runners: Option<BatchRunners<AccountKeyTag<DbT::AccountId>, (), (), ()>>,
+    mut decrypted_blocks: Option<&[DecryptedBlock]>,
+) -> Result<
+    ScanPass<<DbT as WalletRead>::AccountId>,
+    Error<<DbT as WalletRead>::Error, BlockSourceT::Error>,
+>
+where
+    ParamsT: consensus::Parameters + Send + 'static,
+    BlockSourceT: BlockSource,
+    DbT: WalletRead,
+    <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
+{
+    use std::ops::ControlFlow;
+
+    // Only the first pass can consume the queued decryptions. Each pass drops its
+    // derived keys and scanned blocks before we retry with a wider address window.
+    let mut found = HashMap::new();
+    loop {
+        match scan_one_pass(
+            params,
+            block_source,
+            data_db,
+            from_height,
+            limit,
+            scanning_keys,
+            runners.take(),
+            decrypted_blocks.take(),
+            found,
+        )? {
+            ControlFlow::Break(result) => return Ok(result),
+            ControlFlow::Continue(discovered) => found = discovered,
+        }
+    }
+}
+
+/// Retry the entire range if a payment expanded the set of addresses we watch.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn scan_one_pass<ParamsT, DbT, BlockSourceT>(
     params: &ParamsT,
     block_source: &BlockSourceT,
     data_db: &DbT,
@@ -1077,7 +1114,7 @@ fn scan_with_runners<ParamsT, DbT, BlockSourceT>(
         u32,
     >,
 ) -> Result<
-    ScanPass<<DbT as WalletRead>::AccountId>,
+    std::ops::ControlFlow<ScanPass<DbT::AccountId>, HashMap<DbT::AccountId, u32>>,
     Error<<DbT as WalletRead>::Error, BlockSourceT::Error>,
 >
 where
@@ -1086,6 +1123,8 @@ where
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
+    use std::ops::ControlFlow;
+
     let stored_tip = data_db.get_max_height_hash().map_err(Error::Wallet)?;
     #[cfg(feature = "orchard")]
     let mut hybrid = super::HybridScan {
@@ -1249,28 +1288,20 @@ where
     );
     match read {
         Ok(()) => {}
-        Err(Error::Wallet(ScanStopped::StaleDecryption)) => return Ok(ScanPass::Stale),
+        Err(Error::Wallet(ScanStopped::StaleDecryption)) => {
+            return Ok(ControlFlow::Break(ScanPass::Stale));
+        }
         Err(Error::Wallet(ScanStopped::Wallet(e))) => return Err(Error::Wallet(e)),
         Err(Error::BlockSource(e)) => return Err(Error::BlockSource(e)),
         Err(Error::Scan(e)) => return Err(Error::Scan(e)),
     }
     if decrypted_blocks.is_some_and(|decrypted| decrypted.len() != scanned_blocks.len()) {
-        return Ok(ScanPass::Stale);
+        return Ok(ControlFlow::Break(ScanPass::Stale));
     }
 
     #[cfg(feature = "orchard")]
     if (hybrid.discovered.iter()).any(|(id, count)| *count > watched[id]) {
-        return scan_with_runners(
-            params,
-            block_source,
-            data_db,
-            from_height,
-            limit,
-            scanning_keys,
-            None,
-            None,
-            hybrid.discovered,
-        );
+        return Ok(ControlFlow::Continue(hybrid.discovered));
     }
 
     #[cfg(feature = "orchard")]
@@ -1279,7 +1310,10 @@ where
     {
         first.hybrid_scan = Some(hybrid);
     }
-    Ok(ScanPass::Scanned(scan_summary, scanned_blocks))
+    Ok(ControlFlow::Break(ScanPass::Scanned(
+        scan_summary,
+        scanned_blocks,
+    )))
 }
 
 #[cfg(feature = "test-dependencies")]
