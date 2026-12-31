@@ -21,17 +21,20 @@ use crate::transparent::engine::{
 };
 use transparent::address::TransparentAddress;
 use zakura_pir_protocol::transparent::filter::ShardMap;
+use zcash_protocol::consensus::NetworkType;
 
 use crate::transparent::convert::address_script;
 use crate::transparent::error::{RecoveryError, ensure_valid, failure};
 use crate::transparent::progress::{Outcome, Progress};
 use crate::transparent::transparent_history_recovery::{
-    check_publication_limits, ensure_mainnet_publication, legacy_geometry, refuse_parent_filters,
+    check_publication_limits, ensure_publication_network, legacy_geometry, refuse_parent_filters,
 };
 
 /// Finite bounds for one discovery.
 #[derive(Clone, Copy, Debug)]
 pub struct DiscoveryLimits {
+    /// The candidates' network. A publication for another one is refused.
+    pub network: NetworkType,
     /// Maximum candidate addresses.
     pub scripts: usize,
     /// Maximum shard-map entries.
@@ -66,8 +69,8 @@ pub struct Discovery {
 /// Before any filter or private retrieval, in order: the candidates must be
 /// nonempty, within the script limit and distinct; the bounds positive;
 /// `filters` must not use the parent filter experiment; the shard map must be
-/// well formed, within the shard limit, name Zcash mainnet's network and
-/// genesis block, and start at or below `floor`; the publication's end must
+/// well formed, within the shard limit, name the network and genesis
+/// block of [`DiscoveryLimits::network`], and start at or below `floor`; the publication's end must
 /// reach `floor.max(min_tip)`; and the service's init must name
 /// [`crate::transparent::SCHEMA`] or v12 for a pre-NU8 publication.
 /// A failed check returns [`RecoveryError::Invalid`]
@@ -137,7 +140,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
     let map: ShardMap = serde_json::from_slice(&raw_map).map_err(failure)?;
     map.validate_supported().map_err(failure)?;
     check_publication_limits(&map, floor, limits.shards)?;
-    ensure_mainnet_publication(&map)?;
+    ensure_publication_network(&map, limits.network)?;
     // The sync plans each script from the map's start when that is above its
     // required height, which would skip history between the two unseen.
     ensure_valid(
@@ -396,6 +399,7 @@ mod tests {
     use crate::transparent::test_support::{CountingFilters, CountingShards, MAP};
 
     const LIMITS: DiscoveryLimits = DiscoveryLimits {
+        network: NetworkType::Main,
         scripts: 20,
         shards: 1_024,
         queries: 256,
@@ -492,6 +496,20 @@ mod tests {
                 Err(RecoveryError::Invalid(_))
             ));
             assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
+        }
+    }
+
+    #[test]
+    fn a_publication_serves_only_its_own_network() {
+        let mut testnet = map();
+        testnet.network = "test".into();
+        testnet.genesis_hash =
+            "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38".into();
+        for (map, served) in [(map(), NetworkType::Main), (testnet, NetworkType::Test)] {
+            for network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+                let accepted = ensure_publication_network(&map, network).is_ok();
+                assert_eq!(accepted, network == served);
+            }
         }
     }
 

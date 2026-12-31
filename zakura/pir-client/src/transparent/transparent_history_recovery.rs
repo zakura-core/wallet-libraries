@@ -22,11 +22,12 @@ use rusqlite::Connection;
 use std::{any::Any, path::Path, time::Duration};
 use zakura_pir_protocol::transparent::filter::ShardMap;
 use zakura_pir_protocol::transparent::recovery::TransparentAddressWatchSet;
+use zcash_protocol::consensus::NetworkType;
 
 #[cfg(feature = "sqlite")]
 pub(crate) use preflight::service_geometry;
 pub(crate) use preflight::{
-    check_publication_limits, ensure_mainnet_publication, legacy_geometry, refuse_parent_filters,
+    check_publication_limits, ensure_publication_network, legacy_geometry, refuse_parent_filters,
 };
 
 #[cfg(doc)]
@@ -52,6 +53,8 @@ pub struct TransparentHistoryRecoveryConfig {
     pub source: Vec<u8>,
     /// Stable wallet/account identity; use a different companion store per account.
     pub account_binding: Vec<u8>,
+    /// The wallet's network. A publication for another one is refused.
+    pub network: NetworkType,
     /// Identity label bound into the companion: the origin whose publication the
     /// caller's transports retrieve. Transports are the caller's; this is not dialed.
     pub origin: String,
@@ -212,7 +215,7 @@ impl TransparentHistoryRecovery {
             map_fetch_bytes = map_fetch_bytes.saturating_add(cost);
             let map: ShardMap = serde_json::from_slice(source.map()).map_err(failure)?;
             self.check_limits(&map, floor)?;
-            ensure_mainnet_publication(&map)?;
+            ensure_publication_network(&map, self.config.network)?;
             if let Some((geometry, schema)) =
                 legacy_geometry(transport, &map, source.map(), target.height)?
             {
