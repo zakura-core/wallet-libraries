@@ -317,8 +317,9 @@ pub struct Draft<A> {
     pub(super) outputs: Vec<Output>,
     /// The keys of the account, unless the wallet doesn't have them yet.
     pub(super) keys: Option<ViewingKeys>,
-    /// Where the keys of the coins that it spends come from, for a Keystone.
-    pub(super) coin_keys: Vec<CoinKey>,
+    /// Where the keys of the coins that it spends come from, for a Keystone, or why it can't sign
+    /// for them. That doesn't matter to an account that signs for itself.
+    pub(super) coin_keys: Result<Vec<CoinKey>, &'static str>,
     /// How it encrypts its notes, for a hybrid address.
     pub(super) delivery: Option<Box<dyn NoteDelivery>>,
     seed: [u8; 32],
@@ -339,7 +340,7 @@ impl<A: Copy> Draft<A> {
             inputs,
             outputs,
             keys,
-            coin_keys: vec![],
+            coin_keys: Ok(vec![]),
             delivery: None,
             seed: rand::random(),
         }

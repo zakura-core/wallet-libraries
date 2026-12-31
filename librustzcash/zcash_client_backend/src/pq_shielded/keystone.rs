@@ -57,21 +57,19 @@ const TRANSPARENT_CHANGE: u8 = 1;
 /// An address that receives PQ transparent coins.
 const PQ_TRANSPARENT: u8 = 2;
 
-/// The keys of the coins that `coins` spends, in the order of their scripts.
+/// The keys of the coins that `coins` spends, in the order of their scripts, or why a Keystone can't
+/// sign for them.
 pub(super) fn coin_keys<D: WalletRead>(
     db: &D,
     account: D::AccountId,
     coins: &IronwoodPayment,
-) -> Result<Vec<CoinKey>, Error<D::Error>> {
-    let unknown = Error::Invalid("A Keystone doesn't have the key of one of these coins");
+) -> Result<Result<Vec<CoinKey>, &'static str>, Error<D::Error>> {
     let (legacy, pq) = (
         coins.transparent().inputs(),
         coins.pq_transparent().inputs(),
     );
     if legacy.len() + pq.len() > shield::KEYSTONE_COINS {
-        return Err(Error::Invalid(
-            "A Keystone can't sign for this many coins at once",
-        ));
+        return Ok(Err("A Keystone can't sign for this many coins at once"));
     }
     let mut keys = vec![];
     for input in legacy {
@@ -87,7 +85,8 @@ pub(super) fn coin_keys<D: WalletRead>(
             index: origin.index.into(),
         })
     }));
-    keys.into_iter().collect::<Option<_>>().ok_or(unknown)
+    let keys = keys.into_iter().collect::<Option<_>>();
+    Ok(keys.ok_or("A Keystone doesn't have the key of one of these coins"))
 }
 
 /// The key of the account's transparent `address`, if the wallet derived it.
@@ -190,7 +189,7 @@ impl<A: Copy> Draft<A> {
         let fee = Zatoshis::const_from_u64(self.proposal.terms.fee);
         let rest = match orchard {
             Some(orchard) => Rest::KeySwitch(orchard),
-            None => Rest::Payment(self.coins()),
+            None => Rest::Payment(self.coins()?),
         };
         let joinsplits = &built.joinsplits;
         Ok(request(
@@ -204,17 +203,18 @@ impl<A: Copy> Draft<A> {
     }
 
     /// The transparent and PQ transparent coins that it spends and makes.
-    fn coins(&self) -> Option<Coins<'_>> {
+    fn coins(&self) -> Result<Option<Coins<'_>>, Error> {
         let terms = &self.proposal.terms;
         let to = match &terms.request {
             Request::IronwoodPayment(payments) => payments.first(),
             _ => None,
         };
-        terms.coins().map(|coins| Coins {
+        let keys = self.coin_keys.as_ref().map_err(|why| Error::Invalid(why))?;
+        Ok(terms.coins().map(|coins| Coins {
             coins,
-            keys: &self.coin_keys,
+            keys,
             to: to.map(Payment::recipient_address),
-        })
+        }))
     }
 
     /// The transaction that a Keystone approved with its `reply` to [`Self::keystone_request`],

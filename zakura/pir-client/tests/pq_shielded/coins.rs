@@ -27,9 +27,9 @@ fn signer(st: &Wallet) -> SeedPqSigner<'_> {
     SeedPqSigner::new(seed, st.network(), (ACTIVATION + 10).into()).unwrap()
 }
 
-/// A transaction that makes a transparent coin of this value for the test account, and two PQ
+/// A transaction that makes a transparent coin of this value for the test account, and this many PQ
 /// transparent coins of the same key.
-fn coins(st: &Wallet, value: u64) -> Vec<(SelectedCoin, Transaction)> {
+fn coins(st: &Wallet, value: u64, vaults: u32) -> Vec<(SelectedCoin, Transaction)> {
     let usk = st.test_account().unwrap().usk().clone();
     let (address, index) = usk.default_transparent_address();
     let public_key = (usk.transparent().to_account_pubkey())
@@ -57,12 +57,15 @@ fn coins(st: &Wallet, value: u64) -> Vec<(SelectedCoin, Transaction)> {
         None,
         None,
         V7Fields::default(),
-        Some(PqParts::from_parts(vec![], vec![vault.clone(); 2])),
+        Some(PqParts::from_parts(
+            vec![],
+            vec![vault.clone(); vaults as usize],
+        )),
     );
     let tx = tx.unwrap().freeze().unwrap();
     let outpoint = |index| OutPoint::new(*tx.txid().as_ref(), index);
     let coin_type = st.network().network_type().coin_type();
-    let vaults = [1, 2].map(|index| SelectedCoin::PqTransparent {
+    let vaults = (1..=vaults).map(|index| SelectedCoin::PqTransparent {
         outpoint: outpoint(index),
         coin: vault.clone(),
         public_key: vault_key,
@@ -81,10 +84,11 @@ fn coins(st: &Wallet, value: u64) -> Vec<(SelectedCoin, Transaction)> {
 fn shield(
     st: &Wallet,
     coins: &[(SelectedCoin, Transaction)],
+    signer: CoinSigner,
     pay: Option<u64>,
 ) -> Proposal<zcash_client_sqlite::AccountUuid> {
     let network = st.network().network_type();
-    let plan = plan_shielding(network, coins, PaymentAmount::Max, CoinSigner::Keystone).unwrap();
+    let plan = plan_shielding(network, coins, PaymentAmount::Max, signer).unwrap();
     let account = st.test_account().unwrap().id();
     let to = pay.map(|amount| paid(st, amount));
     let proposal = plan.propose(st.wallet().db(), st.network(), account, to, MIN);
@@ -167,6 +171,28 @@ fn a_transparent_address_has_limits() {
     assert_eq!(why(Request::KeySwitchPayment(pays(&vault, 10_000))), alone);
 }
 
+/// An account that signs for itself shields more coins than a Keystone could sign for.
+#[test]
+fn a_draft_has_no_limits_of_a_keystone() {
+    let mut st = funded(Pool::Ironwood, 500_000, 0, 1, true);
+    let coins = coins(&st, 500_000, 41);
+    let proposal = shield(&st, &coins[1..], CoinSigner::Software, None);
+    let spent = proposal.terms().coins().unwrap();
+    assert_eq!(spent.pq_transparent().inputs().len(), 41);
+    let viewing = keys(&st).viewing_keys().unwrap();
+    let tree = store_head(&mut st);
+    let (db, network) = (st.wallet().db(), st.network());
+    let draft = draft(db, network, Some(&viewing), &proposal, &tree, None).unwrap();
+    let unsigned = draft.build(&viewing).unwrap();
+    assert!(keys(&st).approve(&unsigned).is_ok());
+    assert!(matches!(
+        draft.keystone_request(),
+        Err(TransactionError::Invalid(
+            "A Keystone can't sign for this many coins at once"
+        ))
+    ));
+}
+
 /// A Keystone approves each kind of payment with coins, and one to several addresses.
 #[test]
 fn a_keystone_signs_for_every_coin() {
@@ -192,7 +218,7 @@ fn a_keystone_signs_for_every_coin() {
         };
         let [transparent, vault] = public_addresses(&st);
         let amount = Zatoshis::const_from_u64;
-        let coins = coins(&st, 500_000);
+        let coins = coins(&st, 500_000, 2);
         let proposal = match case {
             0 => from_notes(vec![Payment::without_memo(transparent, amount(pays))]),
             1 => from_notes(vec![Payment::without_memo(vault, amount(pays))]),
@@ -201,8 +227,8 @@ fn a_keystone_signs_for_every_coin() {
                     .map(|v| paid(&st, v))
                     .to_vec(),
             ),
-            3 => shield(&st, &coins[..2], Some(pays)),
-            _ => shield(&st, &coins[1..], None),
+            3 => shield(&st, &coins[..2], CoinSigner::Keystone, Some(pays)),
+            _ => shield(&st, &coins[1..], CoinSigner::Keystone, None),
         };
         let viewing = keys(&st).viewing_keys().unwrap();
         let tree = store_head(&mut st);
