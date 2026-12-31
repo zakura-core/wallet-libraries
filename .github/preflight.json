@@ -37,6 +37,21 @@
   ],
   "focused": [
     {
+      "name": "hybrid-payment-scanning",
+      "paths": [
+        "librustzcash/zcash_client_backend/src/data_api/chain.rs",
+        "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "pq-shielded-regtest",
+        "pq_shielded::hybrid::"
+      ]
+    },
+    {
       "name": "transparent-input-selection",
       "paths": [
         "librustzcash/zcash_client_sqlite/src/wallet/transparent.rs"

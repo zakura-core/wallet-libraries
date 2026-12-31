@@ -29,7 +29,9 @@ use super::{
 use crate::decrypt_transaction_with_switched_keys;
 
 use zcash_address::unified::hybrid as ua;
+mod discovery;
 mod sequences;
+mod supplemental;
 #[cfg(feature = "pq-shielded-transactions")]
 mod vectors;
 

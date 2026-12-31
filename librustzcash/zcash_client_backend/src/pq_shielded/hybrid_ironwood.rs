@@ -24,11 +24,15 @@ use zcash_protocol::{
 };
 use zip32::DiversifierIndex;
 
+mod discovery;
+mod supplemental;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
-pub use tags::{TAG_LEN, Tag, tag};
+pub use discovery::{TagDiscovery, TaggedOutput};
+pub use supplemental::{SupplementalPayloadError, SupplementalPayloadSource, SupplementalPayloads};
+pub use tags::{Lookup, TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 
 /// The hash of Testnet's genesis block, in the byte order of block headers. Its forks have it too.
@@ -45,6 +49,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// The hash of the first block, in the byte order of block headers.
+    pub fn genesis(&self) -> &[u8; 32] {
+        &self.genesis
+    }
+
     /// Mainnet. The genesis hash is in block header byte order.
     pub const MAINNET: Self = Self {
         kind: NetworkType::Main,
@@ -150,8 +159,31 @@ use crate::{
 pub use enhance::{EnhancementError, apply_public_transaction, decrypt_saved, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef;
+
+/// Replaces the payloads in `compact` by those of the transaction that it summarizes. Does nothing
+/// if `transaction` is another one, or if `compact` has no payloads.
+pub fn take_payloads(compact: &mut CompactTx, transaction: &Transaction) {
+    if compact.ironwood_opaque_payloads.is_empty() || !is_compact_form(compact, transaction) {
+        return;
+    }
+    let slots = compact.ironwood_opaque_payloads.iter_mut();
+    for (slot, (_, output)) in slots.zip(tracker::outputs(transaction)) {
+        *slot = output.payload.as_bytes().to_vec();
+    }
+}
+
+/// Whether every payload that `compact` has is the one of `transaction`.
+fn has_payloads_of(compact: &CompactTx, transaction: &Transaction) -> bool {
+    let known = compact.ironwood_opaque_payloads.iter();
+    known
+        .zip(tracker::outputs(transaction))
+        .all(|(known, (_, output))| known.is_empty() || known[..] == output.payload.as_bytes()[..])
+}
+
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
-/// spends. The ID of a transaction covers all that this scheme reads.
+/// spends. The ID of a transaction covers all that this scheme reads, also the payloads. So one
+/// that `compact` lacks or has with other contents, which a server can have supplied, is no reason
+/// to doubt the transaction.
 fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     let outputs = || {
         let bundle = transaction.ironwood_joinsplits().into_iter();
@@ -176,9 +208,7 @@ fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     compact.txid == transaction.txid().as_ref()
         && compact.ironwood_bundle_variant == 1
         && transaction.ironwood_joinsplits().is_some()
-        && outputs()
-            .map(|item| item.payload.as_bytes())
-            .eq(compact.ironwood_opaque_payloads.iter().map(Vec::as_slice))
+        && outputs().count() == compact.ironwood_opaque_payloads.len()
         && transaction
             .ironwood_bundle()
             .into_iter()

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Added
 
 - Update compact and private recovery paths through a configured Ztreamer channel after scanning.

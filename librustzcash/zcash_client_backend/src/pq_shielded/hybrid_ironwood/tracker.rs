@@ -14,6 +14,7 @@ use zcash_primitives::transaction::{Transaction, v7::ironwood_joinsplit::OutputR
 use super::delivery::{EncryptionError, Memo, encrypt};
 use super::{
     delivery::{Candidate, NoteKey},
+    discovery::TaggedOutput,
     tags::{Lookup, Sequence, Tag, channel_secret, first_tag, lookup},
     *,
 };
@@ -417,6 +418,22 @@ impl AccountTracker {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
     }
 
+    /// The halves of tags to look up for this account: every one that [`Self::watches`] accepts.
+    pub(super) fn lookups(&self) -> impl Iterator<Item = Lookup> + '_ {
+        let change = self.change.expected.keys();
+        self.incoming.expected.keys().chain(change).copied()
+    }
+
+    /// Reads an output of which only the compact form is known, and learns from its tag as
+    /// [`Self::read_tagged`] does. Returns whether it pays the account under a watched tag.
+    ///
+    /// The note commitment stands in for the authentication of the whole ciphertext. The key of
+    /// the note covers the payload, the commitment and the ephemeral key, so an output that someone
+    /// altered does not open, unless they know the note.
+    pub(super) fn read_compact(&mut self, output: &TaggedOutput) -> bool {
+        self.change.receive_compact(output) || self.incoming.receive_compact(output)
+    }
+
     fn own(&self, to: &orchard::Address) -> Option<AddressIndex> {
         std::iter::once(&self.change.receiver)
             .chain(&self.incoming.external)
@@ -520,20 +537,37 @@ impl ChangeTracker {
         }
     }
 
+    /// The counter of an output with this tag, if the account watches for it and it belongs to
+    /// the output.
+    fn meaning(&self, tag: &Tag, cmx: &[u8; 32]) -> Option<u64> {
+        let counter = *self.expected.get(&lookup(tag))?;
+        let whole = self.watched.counters.tag(&self.network, counter, cmx);
+        (whole == *tag).then_some(counter)
+    }
+
+    fn receive_compact(&mut self, output: &TaggedOutput) -> bool {
+        let Some(counter) = self.meaning(&output.tag(), &output.cmx) else {
+            return false;
+        };
+        let opened = output.open(
+            &self.ivk,
+            &self.receiver.kem,
+            self.receiver.address.ironwood(),
+        );
+        if opened.is_some() {
+            self.watched
+                .consume(&self.network, counter, &mut self.expected, |n| n);
+        }
+        opened.is_some()
+    }
+
     fn receive(
         &mut self,
         candidate: &Candidate<'_>,
         tagged: bool,
         index: usize,
     ) -> Option<ReceivedOutput> {
-        let tag = candidate.tag();
-        let id = lookup(&tag);
-        let expected = self.expected.get(&id).copied().filter(|&counter| {
-            self.watched
-                .counters
-                .tag(&self.network, counter, &candidate.cmx())
-                == tag
-        });
+        let expected = self.meaning(&candidate.tag(), &candidate.cmx());
         if tagged && expected.is_none() {
             return None;
         }
@@ -627,7 +661,7 @@ impl IncomingTracker {
         tagged: bool,
         index: usize,
     ) -> Option<ReceivedOutput> {
-        let expected = self.meaning(candidate);
+        let expected = self.meaning(&candidate.tag(), &candidate.cmx());
         let read = |receiver: &Arc<WatchedReceiver>| {
             candidate
                 .receive(&self.ivk, &receiver.kem, receiver.address.ironwood())
@@ -648,6 +682,21 @@ impl IncomingTracker {
             note,
             memo,
         })
+    }
+
+    fn receive_compact(&mut self, output: &TaggedOutput) -> bool {
+        let Some(expect) = self.meaning(&output.tag(), &output.cmx) else {
+            return false;
+        };
+        let receiver = &self.external[self.slot(expect)];
+        let at = receiver.at;
+        let Some((_, key)) = output.open(&self.ivk, &receiver.kem, receiver.address.ironwood())
+        else {
+            return false;
+        };
+        self.follow(expect, &key);
+        self.move_window(at);
+        true
     }
 
     /// Watches for more addresses once the one at `at` was paid.
@@ -677,19 +726,15 @@ impl IncomingTracker {
 
     /// What the whole tag of an output means, if the account watches for it and it belongs to the
     /// output.
-    fn meaning(&self, candidate: &Candidate<'_>) -> Option<Expect> {
-        let (tag, cmx) = (candidate.tag(), candidate.cmx());
-        let expect = *self.expected.get(&lookup(&tag))?;
+    fn meaning(&self, tag: &Tag, cmx: &[u8; 32]) -> Option<Expect> {
+        let expect = *self.expected.get(&lookup(tag))?;
         let whole = match expect {
             Expect::First(index) => self.external.get(index)?.first_tag,
             Expect::Channel(n, counter) => {
-                self.channels[n]
-                    .1
-                    .counters
-                    .tag(&self.network, counter, &cmx)
+                self.channels[n].1.counters.tag(&self.network, counter, cmx)
             }
         };
-        (whole == tag).then_some(expect)
+        (whole == *tag).then_some(expect)
     }
 
     /// The address that an expected output pays.

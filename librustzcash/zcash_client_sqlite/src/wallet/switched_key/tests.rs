@@ -331,6 +331,39 @@ fn a_scan_finds_a_key_switch() {
     }
 }
 
+#[test]
+fn historical_height_separates_switched_notes_after_a_partial_switch() {
+    let mut st = wallet();
+    let account = st.test_account().unwrap().id();
+    let switched = keys(&st).1;
+    set_key(&mut st, &switched).unwrap();
+    let [mut old, _] = spendable(&st);
+    old.sort_by_key(|note| note.value().inner());
+    let (tx, _, made) = key_switch(&st, &old[1..], 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.scan_cached_blocks(height, 1);
+
+    let snapshot = |at| {
+        st.wallet()
+            .db()
+            .get_unspent_switched_ironwood_notes_at_historical_height(account, at)
+            .unwrap()
+            .into_iter()
+            .map(|received| *received.note())
+            .collect::<Vec<_>>()
+    };
+    assert!(snapshot(height - 1).is_empty());
+    assert_eq!(snapshot(height), [made[0], made[1]]);
+    let original = st
+        .wallet()
+        .db()
+        .get_unspent_ironwood_notes_at_historical_height(account, height)
+        .unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].note(), &old[0]);
+    assert_eq!(spendable(&st)[0], [old[0]]);
+}
+
 /// A key that is set late finds a note before it scans the later blocks that may spend it.
 #[test]
 fn a_late_key_holds_a_note_back_until_later_blocks_are_scanned() {

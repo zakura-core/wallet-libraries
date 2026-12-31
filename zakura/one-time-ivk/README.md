@@ -4,8 +4,7 @@ Implementation of the draft v1 one-time IVK and refund-memo
 conventions. A one-time key keeps the account's spending authority (`ak` and `nk`)
 with its own `rivk`, so each has its own incoming viewing key and address, and a
 wallet authenticates individual payments returned by receiver PIR. Wallets use them for swap refund
-and incoming addresses. The derivation still requires cryptographic review before
-issuing live addresses.
+and incoming addresses.
 
 ## Wallet integration
 
@@ -58,8 +57,8 @@ so a ZIP 2005 recovery circuit could accept one-time keys as one more `rivk` cas
 with purpose and index as private inputs. Network and pool identify stored keys
 but are not derivation inputs.
 
-`0x85` was unused by the protocol specification and ZIPs when chosen. Reserve it
-with the ZIP editors before issuing live addresses. Parsing the result validates
+`0x85` was unused by the protocol specification and ZIPs when chosen, and it isn't
+reserved yet. Parsing the result validates
 both external and internal incoming viewing keys; with negligible probability an
 index has no valid key, and derivation returns an error.
 

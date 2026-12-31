@@ -64,17 +64,17 @@ allow_prerelease = true
 [[crate]]
 path = "pczt"
 package = "zakura-pczt"
-version = "0.2.0-rc.9"
+version = "0.3.0-alpha.1"
 
 [[crate]]
 path = "zcash_client_backend"
 package = "zakura-client-backend"
-version = "0.2.0-rc.14"
+version = "0.3.0-alpha.1"
 
 [[crate]]
 path = "zcash_client_sqlite"
 package = "zakura-client-sqlite"
-version = "0.2.0-rc.14"
+version = "0.3.0-alpha.1"
 
 # Use mixed Ironwood payments and the shared fee quote until the next Common release.
 [common_git]

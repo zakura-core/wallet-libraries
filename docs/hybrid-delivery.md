@@ -302,8 +302,20 @@ Keep the compact record with its block. Before accepting a message, match the
 full transaction ID, paired and unpaired nullifiers, commitments, ephemeral keys,
 ciphertext prefixes and opaque payloads against that record. A mismatch needs
 a chain consistency check. When the record matches, authenticate the complete
-ciphertext before using the memo or changing channel state. Failure leaves the
-validated note and any later spend intact.
+ciphertext before using the memo. Failure leaves the validated note and any
+later spend intact.
+
+A wallet that scans every payload also waits for the complete ciphertext before
+it changes channel state. A wallet that [finds payments by tag](#finding-payments-by-tag)
+does not, because it must know the next tags before it can ask for them. `note_key` depends on the
+payload, `cmx` and `epk`. Someone who does not know the note and changes one of them gets a prefix
+that decrypts to a note whose commitment is not `cmx`. The sender of the note can do more: for the
+same `cmx` and `epk`, it can make another payload with a prefix that opens. So what the wallet
+learned from a server's answer, the next tags included, stays provisional until the payload's
+output, with its nullifier, `cmx`, `epk` and prefix, is the one in the compact block. As with a full
+scan, the transaction ID confirms the payload itself only once the full transaction is there, and
+the memo is unchecked until then. No tag depends on the memo.
+**This argument has not been reviewed by a cryptographer.**
 
 ### Recovering what the wallet sent
 
@@ -316,6 +328,7 @@ recovered Ironwood receiver alone cannot reproduce the hybrid address.
 ## Tags
 
 These rules apply only to opted-in receivers. Random padding never opens a channel or advances a counter. Wallet-generated change defaults to full scanning.
+A wallet that relies on [finding payments by tag](#finding-payments-by-tag) must set the flag in every address that it gives out and tag its own change.
 
 For all discovery formulas, `H(x) = BLAKE2b-256("ZakuraIwDiscTag1", x)`.
 SHA-256 is used only for test-vector checksums.
@@ -457,6 +470,22 @@ the wallet's own external addresses is both sent and received.
 
 Reading a transaction again must change nothing.
 
+### Finding payments by tag
+
+A wallet can find payments that carry a tag without downloading everyone's payloads. It asks a
+server that indexes the first half of every tag, by private information retrieval (PIR): the server
+answers without learning which tag it was asked for. An answer has the output's place in the chain,
+its compact record and its payload.
+
+Go through the chain in order, one range of blocks at a time. For each range, ask for every tag in
+the table above and read the outputs that come back in the order described there. If that adds tags
+to the list, ask for those too, until nothing is added.
+
+The answers are candidates. Put their payloads into ordinary compact blocks and scan these as usual.
+An output that is not in its block at the given place, or differs from it, is a server error. The
+other payloads stay unknown, so such a scan does not count as one of the whole block: a wallet that
+later downloads payloads reads it again. The wallet keeps the payloads that it knows with the block.
+
 ### When the chain rolls back
 
 A payment that is gone may have opened a channel or used a counter. If a sender goes on with that
@@ -495,8 +524,13 @@ Rust code.
 ## Known limits
 
 - A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
+- A tag scan does not find a payment to an address that was given out without the discovery flag, nor
+  change from a time when the wallet did not tag it. The wallet can't know that it misses them.
 - A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
   payments.
+- A PIR server learns how many queries a wallet makes and for which spans. A second round for a span
+  suggests that the wallet found a payment there. A server that returns forged outputs can use this
+  to test whether a wallet has an address that it knows.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not
@@ -508,7 +542,8 @@ Rust code.
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.
 - Anyone with an address can open many channels to it with small payments. Each adds 20 tags to
-  watch for, plus at most 20 more for skipped counters.
+  watch for, plus at most 20 more for skipped counters. For a wallet that finds payments by tag,
+  each of those is one more query.
 - The Kemeleon code here takes variable time.
 
 ## Differences from the drafts

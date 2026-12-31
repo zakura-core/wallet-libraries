@@ -7,13 +7,15 @@ use zcash_keys::address::Address as AnyAddress;
 use zcash_protocol::consensus::TEST_NETWORK;
 
 use super::{
+    discovery::{ask, compact_block, discovery, indexed},
+    supplemental::bare,
     tags::{Sequence, channel_secret},
     *,
 };
 use crate::data_api::read_history_transaction;
 
 /// `PROPTEST_CASES`, which `dev.py test --cases` sets, or `cases`.
-fn config(cases: u32) -> ProptestConfig {
+pub(super) fn config(cases: u32) -> ProptestConfig {
     match std::env::var_os("PROPTEST_CASES") {
         Some(_) => ProptestConfig::default(),
         None => ProptestConfig::with_cases(cases),
@@ -308,6 +310,53 @@ fn by_tags(wallet: &mut AccountTracker, who: usize, chain: &[&Mined]) -> Found {
     found
 }
 
+/// Finds what a server's index of tags gives a wallet that never sees a transaction, only the
+/// matching outputs. Then checks that the ordinary compact blocks take their payloads.
+fn check_tag_server(world: &World, who: usize) {
+    let blocks: Vec<_> = (1u32..)
+        .zip(&world.chain)
+        .map(|(height, mined)| compact_block(height, &mined.tx))
+        .collect();
+    let index: Vec<_> = blocks.iter().flat_map(indexed).collect();
+    let mut wallet = discovery([&world.keys[who]]);
+    let ours = ask(&mut wallet, &index);
+
+    // An incomplete restore makes a wallet use a change counter again. The tag then finds only the
+    // first of these outputs, and the wallet needs its own transaction for the other.
+    let mut counters = BTreeSet::new();
+    let mut expected = vec![];
+    for (height, mined) in (1u32..).zip(&world.chain) {
+        for (index, entry) in mined.entries.iter().enumerate() {
+            let change = entry.at.0 == Scope::Internal;
+            if entry.hybrid && entry.to == Some(who) && (!change || counters.insert(entry.counter))
+            {
+                expected.push((BlockHeight::from(height), index));
+            }
+        }
+    }
+    let mut found: Vec<_> = ours.iter().map(|o| (o.height, o.output_index)).collect();
+    found.sort();
+    assert_eq!(found, expected);
+
+    let Some(last) = blocks.last().map(|b| (b.height(), b.hash())) else {
+        return;
+    };
+    let payloads = SupplementalPayloads::new(last, ours);
+    let mut resumed = discovery([&world.keys[who]]);
+    let mut placed = 0;
+    for (block, mined) in blocks.iter().zip(&world.chain) {
+        let filled = payloads.fill::<()>(&bare(block)).unwrap();
+        assert!(is_compact_form(&filled.vtx[0], &mined.tx));
+        assert!(has_payloads_of(&filled.vtx[0], &mined.tx));
+        let known = filled.vtx[0].ironwood_opaque_payloads.iter();
+        placed += known.filter(|payload| !payload.is_empty()).count();
+        resumed.read_known(block.height(), &filled.vtx[0]);
+    }
+    assert_eq!(placed, found.len());
+    // The blocks that the wallet keeps are enough to go on from.
+    assert_eq!(resumed.lookups(), wallet.lookups());
+}
+
 /// Everything that a wallet finds in the mined order is what the ledger says, whichever way it
 /// looks.
 fn check_wallet(world: &World, who: usize) {
@@ -376,6 +425,7 @@ fn check_wallet(world: &World, who: usize) {
     });
     let ordinary: Notes = ordinary.into_iter().map(|n| (n.0, n.1, n.3)).collect();
     assert_eq!(scan_today(key, &transactions), ordinary);
+    check_tag_server(world, who);
 }
 
 /// In any order, a full scan with the saved address count finds everything. Tags find the
