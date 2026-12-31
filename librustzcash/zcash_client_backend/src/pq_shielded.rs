@@ -37,7 +37,10 @@ use crate::{
             input_selection::{LockFilter, LockedInputPolicy, NonEmptyBTreeSet},
         },
     },
-    pq_transparent::{PqTransparentReceiver, payment::MIN_PQ_OUTPUT},
+    pq_transparent::{
+        PqTransparentReceiver,
+        payment::{Destination, MIN_PQ_OUTPUT},
+    },
     proposal::{ProposalError, validate_payment_recipient},
     recovery::{RecoveryHeadRead, RecoveryPath, RecoveryTreeRead},
     wallet::{LockOwner, Note, NoteId, ReceivedNote, Recipient},
@@ -53,9 +56,9 @@ use orchard::{
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
 pub use prove::{Approval, Draft, Proven, Unsigned};
-use prove::{NoteDelivery, Output, Record, To};
+use prove::{Output, Record, To};
 use sapling::zip32::ExtendedSpendingKey;
-pub use shield::{Shielding, plan_shielding, sign_coins};
+pub use shield::{CoinSigner, Shielding, plan_shielding, sign_coins};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashMap},
@@ -63,10 +66,10 @@ use std::{
     fmt,
     sync::Arc,
 };
-use transparent::address::Script;
+use transparent::address::{Script, TransparentAddress};
 use zakura_one_time_ivk::{KeyId, Purpose};
 use zakura_recovery_tree::{Pool, SectionLevel, TreeState};
-use zcash_address::ZcashAddress;
+use zcash_address::{ToAddress, ZcashAddress};
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::hybrid::HybridReceiver;
 use zcash_primitives::transaction::{
@@ -89,6 +92,10 @@ const JOINSPLIT_NOTES: usize = 5;
 /// The most notes that one payment spends, in three JoinSplits. A fourth can pass the size that
 /// nodes relay.
 const PAYMENT_NOTES: usize = 3 * JOINSPLIT_NOTES;
+
+/// The most shielded addresses that one payment pays. They share a JoinSplit with the change, since
+/// value that moves from one JoinSplit to another is public.
+pub const PAYMENT_RECIPIENTS: usize = JOINSPLIT_NOTES - 1;
 
 // So that `per_proof` splits the notes of either pool.
 const _: () = assert!(KEY_SWITCH_ORCHARD_INPUTS == KEY_SWITCH_INPUTS);
@@ -116,6 +123,9 @@ pub enum Error<E = Infallible> {
     NothingToMove,
     /// Old notes that are worth moving need more confirmations or are locked. Ask again later.
     NotesWaiting,
+    /// The notes that the account can spend now don't cover the amount and its fee, or the amount is
+    /// zero.
+    InsufficientFunds,
     /// The account can send this amount only in several payments, since one spends up to 15 notes,
     /// or 10 old ones, see [`Request::KeySwitch`]. Each can send up to [`largest_payment`], or
     /// [`largest_key_switch_payment`]. [`propose_payment`] also returns this if only the two kinds
@@ -139,6 +149,9 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::NotScanned => f.write_str("Finish scanning the wallet first"),
             Self::NothingToMove => f.write_str("No old notes are worth moving"),
             Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
+            Self::InsufficientFunds => {
+                f.write_str("Invalid transaction amount or insufficient funds")
+            }
             Self::TooManyNotes => f.write_str("One transaction can't spend enough notes for this"),
             Self::Proof(reason) => write!(f, "Proof failed: {reason}"),
         }
@@ -159,6 +172,7 @@ impl Error {
             Self::NotScanned => Error::NotScanned,
             Self::NothingToMove => Error::NothingToMove,
             Self::NotesWaiting => Error::NotesWaiting,
+            Self::InsufficientFunds => Error::InsufficientFunds,
             Self::TooManyNotes => Error::TooManyNotes,
             Self::Proof(reason) => Error::Proof(reason),
         }
@@ -324,61 +338,71 @@ pub enum Request {
     /// change goes to its switched key, so this moves the notes there too. It takes as many as
     /// one [`Self::KeySwitch`] does, and no Orchard notes, since it would make their value public.
     KeySwitchPayment(Payment),
-    /// Pay an address that has an Ironwood receiver from notes already held under the account's
-    /// switched key, which gets the change.
-    IronwoodPayment(Payment),
-    /// Spend such notes with the coins of [`ReviewedTerms::coins`], see [`propose_mixed`].
-    MixedPayment(IronwoodReceiver),
+    /// Pay these addresses from notes already held under the account's switched key, which gets the
+    /// change. That is up to [`PAYMENT_RECIPIENTS`] with an Ironwood receiver, or a single
+    /// transparent or PQ transparent one, whose amount is then public. If that takes more than five
+    /// notes, so is about what each group of up to five is worth.
+    ///
+    /// A [`Shielding`] spends transparent coins instead of notes, see [`ReviewedTerms::coins`]. It
+    /// pays one address with an Ironwood receiver, or none if the account shields them for itself.
+    IronwoodPayment(Vec<Payment>),
 }
 
-/// The validated destination for all payment outputs. The request keeps the
-/// complete Unified Address for review and storage.
+/// The validated destination of a [`Payment`]. The request keeps the complete address for review and
+/// storage.
 #[derive(Clone)]
-enum IronwoodRecipient {
+enum Payee {
     Standard(orchard::Address),
     #[cfg(feature = "hybrid-kem")]
     Hybrid(Box<zcash_keys::hybrid::PQHybridIronwood>),
+    /// A transparent or PQ transparent address, see [`ReviewedTerms::coins`].
+    Transparent,
 }
 
-impl IronwoodRecipient {
-    fn address(&self) -> orchard::Address {
+impl Payee {
+    /// The Ironwood receiver to pay, if it has one.
+    fn ironwood(&self) -> Option<orchard::Address> {
         match self {
-            Self::Standard(to) => *to,
+            Self::Standard(to) => Some(*to),
             #[cfg(feature = "hybrid-kem")]
-            Self::Hybrid(to) => *to.ironwood(),
+            Self::Hybrid(to) => Some(*to.ironwood()),
+            Self::Transparent => None,
         }
     }
 }
 
-/// The Ironwood receiver that `payment` pays on this network, or why it can't. Refuses the same
-/// addresses as an ordinary send.
-fn receiver(
-    params: &impl Parameters,
-    payment: &Payment,
-) -> Result<IronwoodRecipient, &'static str> {
-    const MISSING: &str = "The address has no Ironwood receiver on this network";
+const NO_RECEIVER: &str = "The address has no receiver that can be paid on this network";
+
+/// Whom `payment` pays on this network, or why it can't. Refuses the same addresses as an ordinary
+/// send. An address with an Ironwood receiver gets shielded funds.
+fn payee(params: &impl Parameters, payment: &Payment) -> Result<Payee, &'static str> {
     let address = payment.recipient_address().clone();
-    let address = Address::try_from_zcash_address(params, address).map_err(|_| MISSING)?;
+    let address = Address::try_from_zcash_address(params, address).map_err(|_| NO_RECEIVER)?;
     let valid = validate_payment_recipient(0, &address, PoolType::Shielded(ShieldedPool::Ironwood));
     if matches!(valid, Err(ProposalError::UnsupportedAddressExpiry(_))) {
         return Err("Addresses that expire aren't supported");
     }
     let Address::Unified(ua) = address else {
-        return Err(MISSING);
+        return Ok(Payee::Transparent);
     };
     match ua.hybrid_receiver() {
         HybridReceiver::Unsupported => Err("Unsupported PQHybridIronwood delivery scheme"),
         #[cfg(feature = "hybrid-kem")]
-        HybridReceiver::Supported(to) => Ok(IronwoodRecipient::Hybrid(Box::new(to.clone()))),
+        HybridReceiver::Supported(to) => Ok(Payee::Hybrid(Box::new(to.clone()))),
         // Never pay the address with ECDH alone.
         #[cfg(not(feature = "hybrid-kem"))]
         HybridReceiver::Supported(_) => Err("This wallet can't pay hybrid addresses"),
-        HybridReceiver::Absent => ua
+        HybridReceiver::Absent => Ok(ua
             .orchard()
             .copied()
-            .map(IronwoodRecipient::Standard)
-            .ok_or(MISSING),
+            .map_or(Payee::Transparent, Payee::Standard)),
     }
+}
+
+/// The change address of the account with this `switched` key. It is an internal one, so that the
+/// wallet trusts its notes like any other change.
+fn change_address(switched: &FullViewingKey) -> orchard::Address {
+    switched.address_at(0u32, zip32::Scope::Internal)
 }
 
 /// Reviewed terms, independent of the database's local account identifier.
@@ -395,7 +419,8 @@ pub struct ReviewedTerms {
 }
 
 impl ReviewedTerms {
-    /// All legacy and vault coins to review, including the spent amounts.
+    /// All transparent and PQ transparent coins to review: those that a [`Shielding`] spends, with
+    /// their change, or what a payment from notes pays to such an address.
     pub fn coins(&self) -> Option<&IronwoodPayment> {
         self.coins.as_deref()
     }
@@ -404,7 +429,7 @@ impl ReviewedTerms {
     pub fn inputs(&self) -> &[(NoteId, u32)] {
         &self.inputs
     }
-    /// Operation and its receiver, unless it pays the account itself. Review [Self::coins] as well.
+    /// Operation and its receivers, unless it pays the account itself. Review [Self::coins] as well.
     pub fn request(&self) -> &Request {
         &self.request
     }
@@ -432,7 +457,7 @@ impl ReviewedTerms {
     /// Shielded output values in order (including zero padding), or the
     /// withdrawal value. Each JoinSplit of a payment lists what it pays and then its change, also
     /// in a key switch that pays. One that only moves notes lists its only note. See
-    /// [Self::coins] for mixed transparent destinations.
+    /// [Self::coins] for a transparent destination.
     pub fn outputs(&self) -> &[u64] {
         &self.outputs
     }
@@ -480,10 +505,12 @@ impl From<ConfirmationsPolicy> for Spendable {
 #[derive(Clone)]
 pub struct Proposal<A> {
     network: NetworkType,
-    recipient: Option<IronwoodRecipient>,
+    /// Whom each [`Payment`] of the request pays.
+    payees: Vec<Payee>,
     account: A,
     spendable: Spendable,
     locks: LockedInputPolicy,
+    change_memo: Option<MemoBytes>,
     terms: ReviewedTerms,
     /// Whether the account's keys can read what the transaction pays.
     readable: bool,
@@ -509,6 +536,16 @@ impl<A> Proposal<A> {
     pub fn unreadable_by_sender(self) -> Self {
         Self {
             readable: false,
+            ..self
+        }
+    }
+
+    /// Leaves the account a `memo` with the change, even if that is zero. A restored wallet finds
+    /// it there, such as the one that funds a swap with a private refund address.
+    pub fn with_change_memo(self, memo: MemoBytes) -> Self {
+        let change_memo = Some(memo);
+        Self {
+            change_memo,
             ..self
         }
     }
@@ -576,6 +613,14 @@ fn largest_amount(values: &[u64]) -> Option<u64> {
     counts.filter_map(amount).max()
 }
 
+/// The most that a payment to several shielded addresses can send in all from notes with these
+/// `values`, largest first.
+fn largest_shared_amount(values: &[u64]) -> Option<u64> {
+    let inputs = FeeInputs::Payment { two: 0, five: 1 };
+    let held = values.iter().take(JOINSPLIT_NOTES).sum::<u64>();
+    held.checked_sub(inputs.minimum_fee()?.into())
+}
+
 /// Computes the most that one transaction can send from notes with these values.
 type Largest = fn(&[u64]) -> Option<u64>;
 
@@ -583,6 +628,9 @@ type Largest = fn(&[u64]) -> Option<u64>;
 /// most, and the most that one can send. For key switches, both are about the [`proof_values`].
 fn in_turn(request: &Request) -> (usize, Largest) {
     match request {
+        Request::IronwoodPayment(payments) if payments.len() > 1 => {
+            (JOINSPLIT_NOTES, largest_shared_amount)
+        }
         // Payments of one JoinSplit each send the most, since they have no least part.
         Request::IronwoodPayment(_) => (JOINSPLIT_NOTES, largest_amount),
         Request::KeySwitchPayment(_) => (1, largest_switched_amount),
@@ -627,6 +675,68 @@ fn pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
     Some((total_fee, outputs))
 }
 
+/// The outputs of a JoinSplit of this `size` that holds `left` after its fee: the `amounts` that it
+/// pays, the change and zeroes.
+fn one_joinsplit(size: usize, left: u64, amounts: &[u64]) -> Option<Vec<u64>> {
+    if amounts.len() >= size || amounts.contains(&0) {
+        return None;
+    }
+    let change = left.checked_sub(amounts.iter().sum())?;
+    let mut outputs = [amounts, &[change]].concat();
+    outputs.resize(size, 0);
+    Some(outputs)
+}
+
+/// The fee and the outputs of a payment of all these `amounts` that spends notes with these
+/// `values`. Everyone could see value move between JoinSplits, so it has only one.
+fn pay_several(values: &[u64], amounts: &[u64]) -> Option<(u64, Vec<u64>)> {
+    let left = largest_shared_amount(values).filter(|_| values.len() <= JOINSPLIT_NOTES)?;
+    let fee = values.iter().sum::<u64>() - left;
+    Some((fee, one_joinsplit(JOINSPLIT_NOTES, left, amounts)?))
+}
+
+/// The fee and the outputs of a transaction that takes `amount` out of the pool from notes with
+/// these `values`. Everyone sees what each JoinSplit takes out, so they take the same if they can,
+/// and otherwise in proportion to what they hold. That is often close to what the notes of each are
+/// worth, since a payment spends as few as cover it. Each makes its own change.
+fn take_out(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
+    let joinsplits = joinsplits(values)?;
+    let held = joinsplits.iter().map(|j| j.2);
+    if held.clone().sum::<u64>() < amount {
+        return None;
+    }
+    let same = (held.clone()).all(|left| left >= amount.div_ceil(joinsplits.len() as u64));
+    let weight = |left: u64| if same { 1 } else { u128::from(left) };
+    let (mut rest, mut weights) = (u128::from(amount), held.map(weight).sum::<u128>());
+    let (mut total_fee, mut outputs) = (0, vec![]);
+    for (size, fee, left) in joinsplits {
+        let taken = (rest * weight(left)).div_ceil(weights);
+        rest -= taken;
+        weights -= weight(left);
+        outputs.extend(one_joinsplit(size, left - u64::try_from(taken).ok()?, &[])?);
+        total_fee += fee;
+    }
+    Some((total_fee, outputs))
+}
+
+/// What the transparent part of a transaction adds to its fee, whatever its JoinSplits.
+fn transparent_fee(coins: &IronwoodPayment) -> Option<u64> {
+    let alone = FeeInputs::Payment { two: 1, five: 0 }.minimum_fee()?;
+    (coins.fee_inputs().minimum_fee()? - alone).map(u64::from)
+}
+
+/// What the notes of a payment have to cover beside the fees of their JoinSplits.
+fn amount(request: &Request, coins: Option<&IronwoodPayment>) -> Option<u64> {
+    let payments = match request {
+        Request::IronwoodPayment(payments) => payments,
+        Request::KeySwitchPayment(payment) => std::slice::from_ref(payment),
+        _ => return None,
+    };
+    let amounts = payments.iter().map(Payment::amount);
+    let paid = amounts.sum::<Option<Option<Zatoshis>>>()??;
+    Some(u64::from(paid) + coins.map_or(Some(0), transparent_fee)?)
+}
+
 /// The fee of a withdrawal of Sapling notes that hold `value`, and what the receiver gets, if nodes
 /// relay that.
 fn withdraw(value: u64) -> Option<(u64, u64)> {
@@ -646,33 +756,42 @@ fn terms(
 ) -> Option<(u64, Vec<u64>)> {
     let notes = values.iter().chain(released).sum();
     Zatoshis::from_u64(notes).ok()?;
-    let (to, coins) = match (request, coins) {
-        (Request::SaplingWithdrawal(_), None) => {
-            return withdraw(notes).map(|(fee, net)| (fee, vec![net]));
-        }
-        (Request::KeySwitch(pool), None) => return key_switch(*pool, notes),
-        (Request::KeySwitchPayment(payment), None) => {
-            return switch_and_pay(notes, payment.amount()?.into());
-        }
-        (Request::IronwoodPayment(payment), None) => {
-            return pay(values, payment.amount()?.into());
-        }
-        (Request::MixedPayment(to), Some(coins)) => (to, coins),
-        _ => return None,
+    let amounts = |payments: &[Payment]| {
+        let amounts = payments
+            .iter()
+            .map(|payment| Some(payment.amount()?.into()));
+        amounts.collect::<Option<Vec<u64>>>()
     };
-    if to.address() != coins.recipient() {
-        return None;
+    match (request, coins) {
+        (Request::SaplingWithdrawal(_), None) => withdraw(notes).map(|(fee, net)| (fee, vec![net])),
+        (Request::KeySwitch(pool), None) => key_switch(*pool, notes),
+        (Request::KeySwitchPayment(payment), None) => {
+            switch_and_pay(notes, payment.amount()?.into())
+        }
+        (Request::IronwoodPayment(payments), None) => match &amounts(payments)?[..] {
+            &[amount] => pay(values, amount),
+            amounts => pay_several(values, amounts),
+        },
+        (Request::IronwoodPayment(payments), Some(coins)) if spends_coins(coins) => {
+            let fee = u64::from(coins.fee_inputs().minimum_fee()?);
+            let left = u64::try_from(i64::from(coins.balance())).ok()?;
+            let left = left.checked_sub(fee)?;
+            Some((fee, one_joinsplit(2, left, &amounts(payments)?)?))
+        }
+        (Request::IronwoodPayment(_), Some(coins)) => {
+            let (fee, outputs) = take_out(values, amount(request, Some(coins))?)?;
+            Some((fee + transparent_fee(coins)?, outputs))
+        }
+        _ => None,
     }
-    let available = notes.checked_add_signed(i64::from(coins.balance()))?;
-    Zatoshis::from_u64(available).ok()?;
-    let fee = u64::from(coins.fee_inputs().minimum_fee()?);
-    let net = available.checked_sub(fee)?;
-    Some((fee, vec![net / 2, net - net / 2]))
+}
+
+/// Whether a transaction spends `coins` instead of notes.
+fn spends_coins(coins: &IronwoodPayment) -> bool {
+    coins.funding() == Funding::CoinsOnly
 }
 
 type InputNote<R> = ReceivedNote<R, Note>;
-
-const INSUFFICIENT: &str = "Invalid transaction amount or insufficient funds";
 
 /// `note` as the wallet holds it, in the Ironwood pool.
 fn ironwood_note(note: orchard::Note) -> Note {
@@ -778,7 +897,7 @@ fn eligible<D: InputSource>(
     locks: &LockedInputPolicy,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     match (request, spendable) {
-        (Request::IronwoodPayment(_) | Request::MixedPayment(_), Spendable::Confirmed(policy)) => {
+        (Request::IronwoodPayment(_), Spendable::Confirmed(policy)) => {
             payment_notes(db, account, tip, *policy, locks)
         }
         (Request::KeySwitch(_) | Request::KeySwitchPayment(_), _)
@@ -862,7 +981,7 @@ fn select<D: InputSource>(
     tip: BlockHeight,
     spendable: &Spendable,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
-    if coins.is_some_and(|c| c.funding() == Funding::CoinsOnly) {
+    if coins.is_some_and(spends_coins) {
         return Ok(vec![]);
     }
     let unlocked = LockedInputPolicy::Exclude;
@@ -871,24 +990,17 @@ fn select<D: InputSource>(
     if let Some(notes) = choose(request, coins, eligible) {
         return Ok(notes);
     }
-    let amount = match request {
-        Request::IronwoodPayment(payment) | Request::KeySwitchPayment(payment) => payment.amount(),
-        _ => None,
-    };
     let (size, largest) = in_turn(request);
-    let several =
-        amount.is_some_and(|amount| needs_several_payments(&held, amount.into(), size, largest));
+    let several = amount(request, coins)
+        .is_some_and(|amount| needs_several_payments(&held, amount, size, largest));
     Err(match request {
         Request::SaplingWithdrawal(_) | Request::KeySwitch(_) => {
             why_nothing_moves(db, account, old_pools(request), tip, spendable, |notes| {
                 choose(request, None, notes).is_some()
             })
         }
-        _ if held.is_empty() => {
-            Error::Invalid("Transaction requires an unlocked note with enough confirmations")
-        }
         _ if several => Error::TooManyNotes,
-        _ => Error::Invalid(INSUFFICIENT),
+        _ => Error::InsufficientFunds,
     })
 }
 
@@ -921,34 +1033,28 @@ fn choose<R>(
     coins: Option<&IronwoodPayment>,
     mut eligible: Vec<InputNote<R>>,
 ) -> Option<Vec<InputNote<R>>> {
-    if matches!(request, Request::IronwoodPayment(_)) {
+    let covers = |values: &[u64]| terms(request, coins, values, &[]).is_some();
+    let count = match request {
         // As few as cover it, since each JoinSplit takes a fee and a proof.
-        let values = values(&eligible);
-        let count = (1..=values.len().min(PAYMENT_NOTES))
-            .find(|&count| terms(request, coins, &values[..count], &[]).is_some())?;
-        eligible.truncate(count);
-        return Some(eligible);
-    }
-    if let Request::KeySwitch(_) | Request::KeySwitchPayment(_) = request {
-        // The first proof takes in the most. If it falls short, so do the others.
-        let count = per_proof(&eligible).next()?.len();
-        eligible.truncate(count);
-        terms(request, coins, &values(&eligible), &[])?;
-        return Some(eligible);
-    }
-    let mixed = matches!(request, Request::MixedPayment(_));
-    let covers = |pair: &[u64]| match request {
-        Request::SaplingWithdrawal(_) => terms(request, coins, &[], pair).is_some(),
-        _ => terms(request, coins, pair, &[]).is_some(),
+        Request::IronwoodPayment(_) => {
+            let values = values(&eligible);
+            (1..=values.len().min(PAYMENT_NOTES)).find(|&count| covers(&values[..count]))?
+        }
+        Request::KeySwitch(_) | Request::KeySwitchPayment(_) => {
+            // The first proof takes in the most. If it falls short, so do the others.
+            let count = per_proof(&eligible).next()?.len();
+            covers(&values(&eligible[..count])).then_some(count)?
+        }
+        Request::SaplingWithdrawal(_) => return take_pair(&mut eligible, covers),
     };
-    take_pair(&mut eligible, mixed, covers)
+    eligible.truncate(count);
+    Some(eligible)
 }
 
 /// Takes the up to two `notes` that one transaction spends, if their values pass `covers`. The rest
-/// stay, in no order. `mixed` prefers notes of two transactions.
+/// stay, in no order.
 fn take_pair<R>(
     notes: &mut Vec<InputNote<R>>,
-    mixed: bool,
     covers: impl Fn(&[u64]) -> bool,
 ) -> Option<Vec<InputNote<R>>> {
     if notes.len() < 2 {
@@ -956,21 +1062,12 @@ fn take_pair<R>(
         return covered.then(|| std::mem::take(notes));
     }
     notes.sort_by_key(|n| n.note_commitment_tree_position());
-    let value = |n: &InputNote<_>| u64::from(n.note().value());
     // Keep the oldest pair when possible. If it falls short, the two largest
     // notes cover the fee whenever any pair can. Ties retain position order.
     if !covers(&values(&notes[..2])) {
-        notes.sort_by_key(|n| Reverse(value(n)));
+        notes.sort_by_key(|n| Reverse(u64::from(n.note().value())));
     }
-    let first = notes.remove(0);
-    // Prefer a different funding transaction only if it still funds both outputs.
-    let second = if mixed {
-        (notes.iter()).position(|n| n.txid() != first.txid() && covers(&[value(&first), value(n)]))
-    } else {
-        None
-    };
-    let second = notes.swap_remove(second.unwrap_or(0));
-    let pair = vec![first, second];
+    let pair = vec![notes.remove(0), notes.swap_remove(0)];
     covers(&values(&pair)).then_some(pair)
 }
 
@@ -1135,10 +1232,11 @@ impl<A> SaplingWithdrawal<A> {
         check_withdrawal_receiver(&receiver, self.network)?;
         Ok(Proposal {
             network: self.network,
-            recipient: None,
+            payees: vec![],
             account: self.account,
             spendable: self.confirmations.into(),
             locks: LockedInputPolicy::Exclude,
+            change_memo: None,
             terms: ReviewedTerms {
                 request: Request::SaplingWithdrawal(receiver),
                 coins: None,
@@ -1174,9 +1272,9 @@ where
     let total = |values: &[u64]| values.iter().sum::<u64>();
     let covers = |values: &[u64]| withdraw(total(values)).is_some();
     let mut plan = vec![];
-    while let Some(spent) = take_pair(&mut notes, false, covers) {
+    while let Some(spent) = take_pair(&mut notes, covers) {
         let value = total(&values(&spent));
-        let (fee, _) = withdraw(value).ok_or(Error::Invalid(INSUFFICIENT))?;
+        let (fee, _) = withdraw(value).ok_or(Error::InsufficientFunds)?;
         plan.push(SaplingWithdrawal {
             network: params.network_type(),
             account,
@@ -1193,7 +1291,7 @@ where
             pools,
             tip,
             &spendable,
-            |mut notes| take_pair(&mut notes, false, covers).is_some(),
+            |mut notes| take_pair(&mut notes, covers).is_some(),
         ));
     }
     Ok(plan)
@@ -1215,8 +1313,9 @@ fn check_withdrawal_receiver(
 /// their change to the switched key, see [`ReviewedTerms::key_switch_change`]. One transaction
 /// can't spend both, and Orchard notes never pay, see [`Request::KeySwitchPayment`].
 ///
-/// Set `key_switch` if the account's signer can approve a key switch. A hybrid address can be paid
-/// only from the switched key. See [`propose`] for the rest.
+/// Set `key_switch` if the account's signer can approve a key switch. An address that is hybrid,
+/// transparent or PQ transparent can be paid only from the switched key. See [`propose`] for the
+/// rest.
 pub fn propose_payment<D, A, E>(
     db: &D,
     params: &impl Parameters,
@@ -1231,14 +1330,19 @@ where
 {
     let old_pay = key_switch && old_notes_can_pay(params, &payment).map_err(Error::Invalid)?;
     let amount = payment.amount();
-    let new = Request::IronwoodPayment(payment.clone());
+    let new = Request::IronwoodPayment(vec![payment.clone()]);
     let from_new = propose(db, params, account, new.clone(), confirmations);
-    if !old_pay || !matches!(from_new, Err(Error::Invalid(_) | Error::TooManyNotes)) {
+    if !old_pay
+        || !matches!(
+            from_new,
+            Err(Error::InsufficientFunds | Error::TooManyNotes)
+        )
+    {
         return from_new;
     }
     let old = Request::KeySwitchPayment(payment);
     let from_old = propose(db, params, account, old.clone(), confirmations);
-    if !matches!(from_old, Err(Error::Invalid(_))) {
+    if !matches!(from_old, Err(Error::InsufficientFunds)) {
         return from_old;
     }
     let spendable = confirmations.into();
@@ -1251,18 +1355,16 @@ where
         most += most_in_turn(&taken_in(&request, &notes), size, largest);
     }
     match amount {
-        _ if most == 0 => from_new,
         Some(amount) if amount.is_positive() && u64::from(amount) <= most => {
             Err(Error::TooManyNotes)
         }
-        _ => Err(Error::Invalid(INSUFFICIENT)),
+        _ => Err(Error::InsufficientFunds),
     }
 }
 
 /// Whether a [`Request::KeySwitchPayment`] can make this `payment`, or why nothing can.
 fn old_notes_can_pay(params: &impl Parameters, payment: &Payment) -> Result<bool, &'static str> {
-    let to = receiver(params, payment)?;
-    Ok(matches!(to, IronwoodRecipient::Standard(_)))
+    Ok(matches!(payee(params, payment)?, Payee::Standard(_)))
 }
 
 /// Review the largest payment to `to` with this `memo` that [`propose_payment`] can make now. The
@@ -1280,10 +1382,16 @@ where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    nu9_tip(db, params, &confirmations.into())?;
-    let nothing = Payment::without_memo(to.clone(), Zatoshis::ZERO);
-    let old_pay = old_notes_can_pay(params, &nothing).map_err(Error::Invalid)?;
+    let tip = nu9_tip(db, params, &confirmations.into())?;
+    let least = Payment::without_memo(to.clone(), Zatoshis::const_from_u64(MIN_PQ_OUTPUT));
+    let old_pay = old_notes_can_pay(params, &least).map_err(Error::Invalid)?;
     let mut most = largest_payment(db, account, confirmations)?;
+    if most.is_some()
+        && let Some(coins) = transparent_payment(db, params, account, tip + 1, &least)?
+    {
+        let fee = transparent_fee(&coins).map(Zatoshis::const_from_u64);
+        most = most.zip(fee).and_then(|(most, fee)| most - fee);
+    }
     if key_switch && old_pay {
         most = most.max(largest_key_switch_payment(
             db,
@@ -1292,7 +1400,7 @@ where
             confirmations,
         )?);
     }
-    let most = most.ok_or(Error::Invalid(INSUFFICIENT))?;
+    let most = most.ok_or(Error::InsufficientFunds)?;
     let payment = Payment::new(to, Some(most), memo, None, None, vec![])
         .map_err(|_| Error::Invalid("The address can't receive a memo"))?;
     propose_payment(db, params, account, payment, key_switch, confirmations)
@@ -1333,38 +1441,28 @@ where
     Ok(amount.and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
 
-/// Review one mixed Ironwood payment. Supply the independently approved receiver
-/// for the remaining notes and the transactions funding all coin inputs.
-/// The caller supplies the PCZT sections for
-/// the selected coins and verifies their availability and ownership. The wallet
-/// selects notes only for [Funding::WithNotes]. Review amounts and addresses
-/// in [ReviewedTerms::coins] as well as the shielded outputs before signing.
-/// See [propose] for `confirmations`.
-pub fn propose_mixed<D, A, E>(
+/// The transparent part of `payment` if it is to a transparent or PQ transparent address. It is for
+/// a transaction at `target`.
+fn transparent_payment<D: WalletRead>(
     db: &D,
     params: &impl Parameters,
-    account: A,
-    receiver: IronwoodReceiver,
-    coins: IronwoodPayment,
-    funding: &[zcash_primitives::transaction::Transaction],
-    confirmations: ConfirmationsPolicy,
-) -> Result<Proposal<A>, Error<E>>
-where
-    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
-    A: Copy,
-{
-    if coins.network() != params.network_type() {
-        return Err(Error::Invalid("Wrong payment network"));
+    account: D::AccountId,
+    target: BlockHeight,
+    payment: &Payment,
+) -> Result<Option<IronwoodPayment>, Error<D::Error>> {
+    if !matches!(payee(params, payment), Ok(Payee::Transparent)) {
+        return Ok(None);
     }
-    coins
-        .verify_spent_coins(funding)
-        .map_err(|_| Error::Invalid("Coins do not match the funding transactions"))?;
-    if receiver.address() != coins.recipient() {
-        return Err(Error::Invalid("Wrong Ironwood payment receiver"));
-    }
-    let request = Request::MixedPayment(receiver);
-    let coins = Some(Arc::new(coins));
-    propose_inner(db, params, account, request, coins, confirmations.into())
+    let address = payment.recipient_address().encode();
+    let to = Destination::from_payment_address(params, target, &address);
+    let to = to.ok().flatten().ok_or(Error::Invalid(NO_RECEIVER))?;
+    let amount = payment.amount().ok_or(Error::InsufficientFunds)?;
+    to.check_dust(amount)
+        .map_err(|_| Error::Invalid("Nodes don't relay such a small payment"))?;
+    // Without the key, the account has no notes at it either.
+    let key = switched_key(db, account)?.ok_or(Error::InsufficientFunds)?;
+    let coins = shield::pay_from_notes(params.network_type(), &to, amount, change_address(&key));
+    coins.map(Some).ok_or(Error::Invalid(NO_RECEIVER))
 }
 
 fn propose_inner<D, A, E>(
@@ -1383,21 +1481,38 @@ where
     if let Request::SaplingWithdrawal(receiver) = &request {
         check_withdrawal_receiver(receiver, params.network_type()).map_err(Error::widen)?;
     }
-    let recipient = match &request {
-        Request::IronwoodPayment(payment) | Request::KeySwitchPayment(payment) => {
-            Some(receiver(params, payment).map_err(Error::Invalid)?)
-        }
-        _ => None,
+    let payments = match &request {
+        Request::IronwoodPayment(payments) => &payments[..],
+        Request::KeySwitchPayment(payment) => std::slice::from_ref(payment),
+        _ => &[],
     };
-    #[cfg(feature = "hybrid-kem")]
-    if let Some(IronwoodRecipient::Hybrid(to)) = &recipient {
-        if matches!(&request, Request::KeySwitchPayment(_)) {
+    let payees = payments.iter().map(|payment| payee(params, payment));
+    let payees = payees.collect::<Result<Vec<_>, _>>();
+    let payees = payees.map_err(Error::Invalid)?;
+    let coins = match (&request, payments, &payees[..]) {
+        (Request::IronwoodPayment(_), [payment], [Payee::Transparent]) if coins.is_none() => {
+            transparent_payment(db, params, account, tip + 1, payment)?.map(Arc::new)
+        }
+        // This would spend notes only to pay the fee.
+        (Request::IronwoodPayment(_), [], _) if coins.is_none() => {
+            return Err(Error::Invalid("A payment needs a recipient"));
+        }
+        _ if payees.iter().any(|payee| payee.ironwood().is_none()) => {
             return Err(Error::Invalid(
-                "Hybrid delivery requires an Ironwood payment",
+                "Only a payment from new notes, and to nobody else, can pay this address",
             ));
         }
-        let key = switched_key(db, account)?
-            .ok_or(Error::Invalid("Store the account's switched key first"))?;
+        _ => coins,
+    };
+    #[cfg(feature = "hybrid-kem")]
+    for payee in &payees {
+        let Payee::Hybrid(to) = payee else { continue };
+        if !matches!(&request, Request::IronwoodPayment(_)) || payees.len() > 1 || coins.is_some() {
+            return Err(Error::Invalid(
+                "Hybrid delivery requires an Ironwood payment to nobody else",
+            ));
+        }
+        let key = switched_key(db, account)?.ok_or(Error::InsufficientFunds)?;
         if key.scope_for_address(to.ironwood()) == Some(zip32::Scope::Internal) {
             return Err(Error::Invalid("Internal addresses are reserved for change"));
         }
@@ -1405,10 +1520,11 @@ where
     let notes = select(db, account, &request, coins.as_deref(), tip, &spendable)?;
     Ok(Proposal {
         network: params.network_type(),
-        recipient,
+        payees,
         account,
         spendable,
         locks: LockedInputPolicy::Exclude,
+        change_memo: None,
         terms: review(request, coins, &notes)?,
         readable: true,
     })
@@ -1425,8 +1541,8 @@ fn review<R, E>(
     let (ironwood, older) = notes.split_at(ironwood);
     let (values, released) = (taken_in(&request, ironwood), taken_in(&request, older));
     let value = values.iter().chain(&released).sum();
-    let (fee, outputs) = terms(&request, coins.as_deref(), &values, &released)
-        .ok_or(Error::Invalid(INSUFFICIENT))?;
+    let (fee, outputs) =
+        terms(&request, coins.as_deref(), &values, &released).ok_or(Error::InsufficientFunds)?;
     let pool = match request {
         Request::SaplingWithdrawal(_) => Pool::Sapling,
         _ => Pool::Orchard,
@@ -1556,46 +1672,13 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    prepare_inner(db, params, keys, proposal, ironwood, frozen, None)
-}
-
-fn prepare_inner<D, A, E>(
-    db: &D,
-    params: &impl Parameters,
-    keys: &ViewingKeys,
-    proposal: &Proposal<A>,
-    ironwood: &TreeState,
-    frozen: Option<&TreeState>,
-    delivery: Option<&mut dyn NoteDelivery>,
-) -> Result<Unsigned<A>, Error<E>>
-where
-    D: RecoveryTreeRead
-        + RecoveryHeadRead
-        + WalletRead<AccountId = A, Error = E>
-        + InputSource<AccountId = A, Error = E>,
-    A: Copy,
-{
-    #[cfg(feature = "hybrid-kem")]
-    if matches!(
-        proposal.recipient.as_ref(),
-        Some(IronwoodRecipient::Hybrid(_))
-    ) != delivery.is_some()
-    {
-        return Err(Error::Invalid(
-            "Delivery must match the reviewed Ironwood receiver",
-        ));
-    }
     let draft = draft_inner(db, params, Some(keys), proposal, ironwood, frozen)?;
-    let mut unsigned = draft.build(keys, delivery).map_err(Error::widen)?;
-    if let Some(coins) = proposal.terms().coins() {
-        unsigned.record.outputs.extend(coin_outputs(params, coins)?);
-    }
-    Ok(unsigned)
+    draft.build(keys).map_err(Error::widen)
 }
 
-/// Like [`prepare`], for an account whose keys are on a Keystone. It takes no transparent coins. A
-/// key switch needs no `keys`, but give them if the wallet has them. The device then refuses at
-/// once if it builds another transaction, instead of after its proof.
+/// Like [`prepare`], for an account whose keys are on a Keystone. A key switch needs no `keys`, but
+/// give them if the wallet has them. The device then refuses at once if it builds another
+/// transaction, instead of after its proof.
 pub fn draft<D, A, E>(
     db: &D,
     params: &impl Parameters,
@@ -1611,25 +1694,14 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    #[cfg(feature = "hybrid-kem")]
-    if matches!(
-        proposal.recipient.as_ref(),
-        Some(IronwoodRecipient::Hybrid(_))
-    ) {
-        return Err(Error::Invalid("A Keystone cannot approve hybrid delivery"));
+    if matches!(proposal.terms().request, Request::IronwoodPayment(_)) && keys.is_none() {
+        return Err(Error::Invalid("A payment needs the keys of its account"));
     }
-    if !proposal.readable {
-        return Err(Error::Invalid("A Keystone needs to read what it pays"));
+    let mut draft = draft_inner(db, params, keys, proposal, ironwood, frozen)?;
+    if let Some(coins) = proposal.terms().coins() {
+        draft.coin_keys = keystone::coin_keys(db, proposal.account, coins)?;
     }
-    match proposal.terms().request {
-        Request::KeySwitch(_) | Request::KeySwitchPayment(_) => (),
-        Request::IronwoodPayment(_) if keys.is_some() => (),
-        Request::IronwoodPayment(_) => {
-            return Err(Error::Invalid("A payment needs the keys of its account"));
-        }
-        _ => return Err(Error::Invalid("A Keystone can't approve transparent coins")),
-    }
-    draft_inner(db, params, keys, proposal, ironwood, frozen)
+    Ok(draft)
 }
 
 /// [`draft`] for any transaction but a withdrawal from Sapling.
@@ -1656,7 +1728,7 @@ where
         return Err(Error::Invalid(WRONG_KEYS));
     }
     let one_time = inputs.joinsplits.iter().any(|(_, key)| key.is_some());
-    let outputs = ironwood_outputs(params, proposal, one_time);
+    let outputs = ironwood_outputs(proposal, one_time);
     let outputs = outputs.ok_or(Error::Invalid("Invalid Ironwood recipient"))?;
     Ok(Draft::new(params, proposal, inputs, outputs, keys.cloned()))
 }
@@ -1862,57 +1934,48 @@ fn one_time_key(id: KeyId) -> Result<OneTimeKeyId, &'static str> {
 ///
 /// If it spends notes of a `one_time` address, one of its notes goes to the account even if there
 /// is no change. A restored wallet needs that to find the spend, as after an ordinary send, see
-/// [`crate::fees::orchard::InputView::is_one_time`].
-fn ironwood_outputs<A>(
-    params: &impl Parameters,
-    proposal: &Proposal<A>,
-    one_time: bool,
-) -> Option<Vec<Output>> {
+/// [`crate::fees::orchard::InputView::is_one_time`]. So does a memo for the account.
+fn ironwood_outputs<A>(proposal: &Proposal<A>, one_time: bool) -> Option<Vec<Output>> {
     let terms = proposal.terms();
+    // How many notes a JoinSplit makes. Only the last one of a payment can make fewer. Each lists
+    // what it pays first, in the order of the payments.
+    let (payments, size) = match &terms.request {
+        Request::SaplingWithdrawal(_) => return None,
+        Request::KeySwitch(_) => (&[][..], KEY_SWITCH_OUTPUTS),
+        Request::KeySwitchPayment(payment) => (std::slice::from_ref(payment), KEY_SWITCH_OUTPUTS),
+        Request::IronwoodPayment(payments) => (&payments[..], JOINSPLIT_NOTES),
+    };
+    let paid = payments.iter().zip(&proposal.payees);
+    let paid = paid.filter_map(|(payment, payee)| Some((payment, payee.ironwood()?)));
+    let paid: Vec<_> = paid.collect();
     let padding = throwaway_address();
     let sender = proposal.readable.then_some(zip32::Scope::External);
     let output = |(index, &value): (usize, &u64)| {
-        let to = |to, sender| Output {
+        let mut memo = None;
+        let (to, sender) = match paid.get(index % size) {
+            _ if value == 0 => (To::Padding(padding), sender),
+            Some((payment, to)) => {
+                memo = payment.memo().filter(|_| index < size).cloned();
+                let address = payment.recipient_address().clone();
+                (To::Address(*to, address), sender)
+            }
+            None => (To::Change, Some(zip32::Scope::Internal)),
+        };
+        Output {
             to,
             value,
-            memo: MemoBytes::empty(),
+            memo: memo.unwrap_or_else(MemoBytes::empty),
             sender,
-        };
-        // How many notes a JoinSplit makes. `switch_and_pay` and `pay` list what each pays first,
-        // and only the last one of a payment can make fewer.
-        let (payment, size) = match &terms.request {
-            Request::SaplingWithdrawal(_) => return None,
-            Request::MixedPayment(receiver) => {
-                let receiver = receiver.address();
-                let address =
-                    UnifiedAddress::from_receivers(Some(receiver), None, None, None, None)?
-                        .to_zcash_address(params.network_type());
-                return Some(to(To::Address(receiver, address), None));
-            }
-            Request::KeySwitch(_) => (None, KEY_SWITCH_OUTPUTS),
-            Request::KeySwitchPayment(payment) => (Some(payment), KEY_SWITCH_OUTPUTS),
-            Request::IronwoodPayment(payment) => (Some(payment), JOINSPLIT_NOTES),
-        };
-        Some(match payment {
-            _ if value == 0 => to(To::Padding(padding), sender),
-            Some(payment) if index % size == 0 => {
-                let address = payment.recipient_address().clone();
-                let recipient = To::Address(proposal.recipient.as_ref()?.address(), address);
-                let mut paid = to(recipient, sender);
-                if let Some(memo) = payment.memo().filter(|_| index == 0) {
-                    paid.memo = memo.clone();
-                }
-                paid
-            }
-            _ => to(To::Change, Some(zip32::Scope::Internal)),
-        })
+        }
     };
-    let outputs = terms.outputs.iter().enumerate().map(output);
-    let mut outputs = outputs.collect::<Option<Vec<_>>>()?;
-    if one_time && !outputs.iter().any(|output| matches!(output.to, To::Change)) {
+    let mut outputs: Vec<_> = terms.outputs.iter().enumerate().map(output).collect();
+    if one_time || proposal.change_memo.is_some() {
+        let change = |output: &Output| matches!(output.to, To::Change);
         // Each JoinSplit lists its change last.
-        let marker = outputs.last_mut()?;
+        let index = outputs.iter().position(change).unwrap_or(outputs.len() - 1);
+        let marker = &mut outputs[index];
         (marker.to, marker.sender) = (To::Change, Some(zip32::Scope::Internal));
+        marker.memo = (proposal.change_memo.clone()).unwrap_or_else(MemoBytes::empty);
     }
     Some(outputs)
 }
@@ -1929,11 +1992,8 @@ fn throwaway_address() -> orchard::Address {
     }
 }
 
-/// The legacy and vault coins that a mixed payment creates.
-fn coin_outputs<A, E>(
-    params: &impl Parameters,
-    coins: &IronwoodPayment,
-) -> Result<Vec<SentTransactionOutput<A>>, Error<E>> {
+/// The transparent and PQ transparent coins that a transaction makes.
+fn coin_outputs<A>(coins: &IronwoodPayment) -> Result<Vec<SentTransactionOutput<A>>, Error> {
     let network = coins.network();
     let mut outputs = vec![];
     let mut add = |index, recipient_address, value| {
@@ -1949,15 +2009,17 @@ fn coin_outputs<A, E>(
     };
     let legacy = coins.transparent().outputs();
     for (i, out) in legacy.iter().enumerate() {
-        let addr =
-            transparent::address::TransparentAddress::from_script_pubkey(out.script_pubkey())
-                .filter(|a| &a.script() == out.script_pubkey())
-                .ok_or(Error::Invalid("Unsupported legacy recipient"))?;
-        add(
-            i,
-            zcash_keys::address::Address::Transparent(addr).to_zcash_address(params),
-            *out.value(),
-        );
+        let to = TransparentAddress::from_script_pubkey(out.script_pubkey())
+            .filter(|to| &to.script() == out.script_pubkey());
+        let address = match to.ok_or(Error::Invalid("Unsupported legacy recipient"))? {
+            TransparentAddress::PublicKeyHash(hash) => {
+                ZcashAddress::from_transparent_p2pkh(network, hash)
+            }
+            TransparentAddress::ScriptHash(hash) => {
+                ZcashAddress::from_transparent_p2sh(network, hash)
+            }
+        };
+        add(i, address, *out.value());
     }
     for (i, out) in coins.pq_transparent().outputs().iter().enumerate() {
         let coin = out.txout();
@@ -2130,6 +2192,62 @@ mod tests {
             let several = needs_several_payments(&held, amount, 1, largest_switched_amount);
             assert_eq!(several, needed);
         }
+    }
+
+    /// None is emptied to spare the others.
+    #[test]
+    fn joinsplits_take_out_the_same_or_in_proportion() {
+        let eleven = [100_000; 11];
+        for (values, amount, fee, outputs) in [
+            (&[100_000][..], 30_000, 64_000, vec![6_000, 0]),
+            (&[100_000], 36_000, 64_000, vec![0, 0]),
+            (
+                &eleven[..6],
+                40_001,
+                144_000,
+                vec![399_999, 0, 0, 0, 0, 16_000, 0],
+            ),
+            (
+                &eleven[..6],
+                100_000,
+                144_000,
+                vec![327_894, 0, 0, 0, 0, 28_106, 0],
+            ),
+            (
+                &eleven,
+                90_000,
+                224_000,
+                vec![390_000, 0, 0, 0, 0, 390_000, 0, 0, 0, 0, 6_000, 0],
+            ),
+            (
+                &eleven,
+                120_000,
+                224_000,
+                vec![362_465, 0, 0, 0, 0, 362_466, 0, 0, 0, 0, 31_069, 0],
+            ),
+            // All that they hold.
+            (&eleven[..6], 456_000, 144_000, vec![0; 7]),
+        ] {
+            assert_eq!(take_out(values, amount), Some((fee, outputs)));
+        }
+        assert_eq!(take_out(&[100_000], 36_001), None);
+        assert_eq!(take_out(&eleven[..6], 456_001), None);
+        assert_eq!(take_out(&[64_000], 1), None);
+    }
+
+    /// They get their notes from one JoinSplit, which also makes the change.
+    #[test]
+    fn several_recipients_share_a_joinsplit() {
+        let pay = |values: &[u64], amounts: &[u64]| pay_several(values, amounts);
+        let made = |outputs: [u64; 5]| Some((80_000, outputs.to_vec()));
+        let one = made([5_000, 6_000, 9_000, 0, 0]);
+        assert_eq!(pay(&[100_000], &[5_000, 6_000]), one);
+        let most = made([5_000, 6_000, 7_000, 402_000, 0]);
+        assert_eq!(pay(&[100_000; 5], &[5_000, 6_000, 7_000, 402_000]), most);
+        assert_eq!(pay(&[100_000], &[5_000, 15_001]), None);
+        assert_eq!(pay(&[100_000], &[5_000, 0]), None);
+        assert_eq!(pay(&[ZEC], &[1; 5]), None);
+        assert_eq!(pay(&[100_000; 6], &[5_000, 6_000]), None);
     }
 
     /// The recipient gets the exact amount, the change is one note, and the JoinSplits together

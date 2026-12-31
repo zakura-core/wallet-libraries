@@ -1,5 +1,5 @@
-//! Shields transparent and PQ transparent coins from NU9 on, when nodes take new shielded notes
-//! only from a JoinSplit.
+//! Moves value between transparent or PQ transparent coins and shielded notes from NU9 on, when
+//! nodes take new notes only from a JoinSplit.
 use super::*;
 use crate::pq_transparent::payment::{
     Destination, MAX_RELAY_BYTES, PaymentAmount, PaymentError, SelectedCoin,
@@ -21,11 +21,11 @@ use zcash_primitives::transaction::{
     Transaction,
     fees::zip317::TRANSPARENT_INPUT_BYTES_PER_ACTION,
     pq::{
-        pczt::{self as section, KeyOrigin},
+        pczt::{self as section, KeyOrigin, SHARED_AUTHORIZATION_KEY, SHARED_AUTHORIZATION_VALUE},
         pq_input_size, single_key_script_sig, single_key_script_sig_len,
     },
     sighash::SignableInput,
-    v7::ironwood_joinsplit::UnsignedTransparent,
+    v7::{PqSighashVariant, ironwood_joinsplit::UnsignedTransparent},
 };
 use zcash_protocol::{consensus::NetworkType, value::ZatBalance};
 use zcash_script::script::Code;
@@ -41,6 +41,33 @@ const LEGACY_SCRIPT: usize = 107;
 ///
 /// [`FeeInputs::minimum_fee`]: zcash_primitives::transaction::v7::pq_shielded::FeeInputs::minimum_fee
 const ACTION_FEE: u64 = 400;
+
+/// The most coins that share a signature in one transaction. They take little room, but a device
+/// has to check each.
+const SHARED_COINS: usize = 100;
+
+/// The most coins that a Keystone signs for at once. It shows the address of each.
+pub(super) const KEYSTONE_COINS: usize = 40;
+
+/// Who signs for the coins that a transaction shields. That limits how many it takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoinSigner {
+    /// The wallet itself, with [`sign_coins`].
+    Software,
+    /// A Keystone, see [`draft`].
+    Keystone,
+}
+
+impl CoinSigner {
+    /// The most coins that one transaction takes, and the most bytes for them.
+    fn room(self) -> (usize, usize) {
+        match self {
+            Self::Software => (usize::MAX, MAX_RELAY_BYTES - PAYMENT_BYTES),
+            // Its answer has up to 64 KiB, and the signature of the payment takes 9,000 bytes.
+            Self::Keystone => (KEYSTONE_COINS, 56_000),
+        }
+    }
+}
 
 /// A coin and the transaction that made it.
 type FundedCoin = (SelectedCoin, Transaction);
@@ -80,46 +107,72 @@ impl Shielding {
         self.fee
     }
 
-    /// Proposes the reviewed transaction, which pays the first address of the switched key that the
-    /// wallet stores for `account`. Check first that the coins can still be spent. Pass
-    /// [`sign_coins`] to [`create_with_signer`]. See [`propose`] for `confirmations`.
+    /// Proposes the reviewed transaction, which spends coins of `account`. It shields them for the
+    /// account, with the switched key that the wallet stores, or makes a `payment` of up to
+    /// [`Self::amount`] to a shielded address. The account gets what little that leaves shielded.
+    ///
+    /// Check first that the coins can still be spent. Pass [`sign_coins`] to
+    /// [`create_with_signer`]. See [`propose`] for `confirmations`.
     pub fn propose<D, A, E>(
         &self,
         db: &D,
         params: &impl Parameters,
         account: A,
+        payment: Option<Payment>,
         confirmations: ConfirmationsPolicy,
     ) -> Result<Proposal<A>, Error<E>>
     where
         D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
         A: Copy,
     {
-        let key = switched_key(db, account)?;
-        let key = key.ok_or(Error::Invalid("Store the account's switched key first"))?;
-        let to = IronwoodReceiver(key.address_at(0u32, zip32::Scope::External));
-        let payment = self.payment(to.address());
-        let payment = payment.ok_or(Error::Invalid("Bad transparent coins"))?;
+        if self.network != params.network_type() {
+            return Err(Error::Invalid("Wrong payment network"));
+        }
+        let key = switched_key(db, account)?
+            .ok_or(Error::Invalid("Store the account's switched key first"))?;
+        let coins = self.payment(change_address(&key));
+        let coins = coins.ok_or(Error::Invalid("Bad transparent coins"))?;
         let funding: Vec<_> = self.coins.iter().map(|(_, tx)| tx.clone()).collect();
-        propose_mixed(db, params, account, to, payment, &funding, confirmations)
+        coins
+            .verify_spent_coins(&funding)
+            .map_err(|_| Error::Invalid("Coins do not match the funding transactions"))?;
+        let request = Request::IronwoodPayment(payment.into_iter().collect());
+        let coins = Some(Arc::new(coins));
+        propose_inner(db, params, account, request, coins, confirmations.into())
     }
 
-    /// The payment of the coins to `recipient`, or `None` if a coin is not what it says.
-    pub(super) fn payment(&self, recipient: orchard::Address) -> Option<IronwoodPayment> {
+    /// The transparent part of the transaction, which leaves the rest to `change`, or `None` if a
+    /// coin is not what it says.
+    pub(super) fn payment(&self, change: orchard::Address) -> Option<IronwoodPayment> {
         let coins: Vec<_> = self.coins.iter().collect();
         let (legacy, pq, lengths) = sections(self.network, &coins, self.change).ok()?;
         let only = Funding::CoinsOnly;
-        IronwoodPayment::new(self.network, recipient, only, legacy, pq, lengths).ok()
+        IronwoodPayment::new(self.network, change, only, legacy, pq, lengths).ok()
     }
 }
 
-/// Picks from `coins` what shields `amount` in one transaction, or the most that one can shield.
-/// The wallet chooses which of its spendable coins it offers. It needs no spending keys for this.
+/// The transparent part of a payment of `amount` to `to` from notes, which leaves the rest to
+/// `change`. `None` if `to` is no transparent or PQ transparent address of this network.
+pub(super) fn pay_from_notes(
+    network: NetworkType,
+    to: &Destination,
+    amount: Zatoshis,
+    change: orchard::Address,
+) -> Option<IronwoodPayment> {
+    let (legacy, pq) = parts(network, &[], Some((to, BTreeMap::new(), amount))).ok()?;
+    IronwoodPayment::new(network, change, Funding::WithNotes, legacy, pq, vec![]).ok()
+}
+
+/// Picks from `coins` what shields `amount` in one transaction, or the most that one can shield if
+/// this `signer` signs for them. The wallet chooses which of its spendable coins it offers. It needs
+/// no spending keys for this.
 ///
 /// PQ transparent coins go first, and then the largest, unless they take the room of coins that are
-/// worth more. A coin that adds less than its share of the fee stays. Coins from coinbase
-/// transactions can't have change, so they are only in a transaction that has none. Change goes
-/// back to a key that the coins were at. That is the PQ transparent key with the lowest index if
-/// there is one, see [`spent_key_change`].
+/// worth more. One signature spends all the PQ transparent coins of a key if there are no others, so
+/// that is preferred where it shields more. A coin that adds less than its share of the fee stays.
+/// Coins from coinbase transactions can't have change, so they are only in a transaction that has
+/// none. Change goes back to a key that the coins were at. That is the PQ transparent key with the
+/// lowest index if there is one, see [`spent_key_change`].
 ///
 /// # Errors
 ///
@@ -133,13 +186,14 @@ pub fn plan_shielding(
     network: NetworkType,
     coins: &[FundedCoin],
     amount: PaymentAmount,
+    signer: CoinSigner,
 ) -> Result<Shielding, PaymentError> {
-    let plan = plan(network, coins.iter().collect(), amount)?;
+    let plan = plan(network, coins.iter().collect(), amount, signer)?;
     if plan.change == Zatoshis::ZERO || !plan.coins.iter().any(|(_, tx)| tx.is_coinbase()) {
         return Ok(plan);
     }
     let others = coins.iter().filter(|(_, tx)| !tx.is_coinbase());
-    self::plan(network, others.collect(), amount)
+    self::plan(network, others.collect(), amount, signer)
 }
 
 /// [`plan_shielding`] where any of `coins` can have change.
@@ -147,9 +201,10 @@ fn plan(
     network: NetworkType,
     coins: Vec<&FundedCoin>,
     amount: PaymentAmount,
+    signer: CoinSigner,
 ) -> Result<Shielding, PaymentError> {
     let offered = coins.clone();
-    let (coins, all) = worthwhile(network, coins)?;
+    let (coins, all) = worthwhile(network, coins, signer)?;
     let shielding = |coins: &[&FundedCoin], amount, change, fee| Shielding {
         network,
         coins: coins.iter().copied().cloned().collect(),
@@ -187,7 +242,9 @@ fn plan(
             shielding(coins, most, Zatoshis::ZERO, without)
         });
     }
-    Err(if all || total(&offered)? <= amount {
+    // If these can shield nothing, no others can.
+    let nothing = most(&coins)?.is_none();
+    Err(if all || nothing || total(&offered)? <= amount {
         PaymentError::InsufficientFunds
     } else {
         PaymentError::TooLarge
@@ -199,40 +256,59 @@ fn plan(
 fn worthwhile(
     network: NetworkType,
     mut coins: Vec<&FundedCoin>,
+    signer: CoinSigner,
 ) -> Result<(Vec<&FundedCoin>, bool), PaymentError> {
+    let (most_coins, most_bytes) = signer.room();
     let is_legacy = |(coin, _): &&FundedCoin| matches!(coin, SelectedCoin::Legacy { .. });
     coins.sort_by_key(|coin| (is_legacy(coin), Reverse(coin.0.value())));
     let mut legacy = coins.split_off(coins.iter().take_while(|coin| !is_legacy(coin)).count());
     let legacy_size = pq_input_size(LEGACY_SCRIPT);
-    let cost = ACTION_FEE * legacy_size as u64 / TRANSPARENT_INPUT_BYTES_PER_ACTION as u64;
-    legacy.retain(|coin| (coin.0.value()).is_some_and(|value| value.into_u64() > cost));
+    // Whether a coin that adds this many bytes is worth its share of the fee.
+    let covers = |coin: &FundedCoin, size: usize| {
+        let cost = ACTION_FEE * size as u64 / TRANSPARENT_INPUT_BYTES_PER_ACTION as u64;
+        (coin.0.value()).is_some_and(|value| value.into_u64() > cost)
+    };
+    legacy.retain(|coin| covers(coin, legacy_size));
 
     let sizes = coins
         .iter()
         .map(|coin| Ok(pq_input_size(script_length(&coin.0)?)))
         .collect::<Result<Vec<_>, PaymentError>>()?;
-    // The room that this many PQ transparent coins leave.
-    let room = |count: usize| {
-        (MAX_RELAY_BYTES - PAYMENT_BYTES).checked_sub(sizes[..count].iter().sum::<usize>())
+    // How many legacy coins fit beside this many PQ transparent ones.
+    let beside = |count: usize| {
+        let bytes = most_bytes.checked_sub(sizes[..count].iter().sum::<usize>())?;
+        Some(most_coins.checked_sub(count)?.min(bytes / legacy_size))
     };
     // Several PQ transparent coins cost less than each does alone, and each takes the room of many
     // legacy coins. So only the total of every count tells how many are worth it. A tie takes more
     // of them, which leaves fewer behind.
     let mut best = (None, vec![], 0);
     for count in 0..=coins.len() {
-        let Some(room) = room(count) else { break };
-        let beside = legacy.len().min(room / legacy_size);
+        let Some(beside) = beside(count) else { break };
         let mut taken = coins[..count].to_vec();
-        taken.extend(&legacy[..beside]);
+        taken.extend(&legacy[..beside.min(legacy.len())]);
         let left = ZatBalance::from(total(&taken)?) - fee(network, &taken, Zatoshis::ZERO)?;
         if left >= best.0 {
             best = (left, taken, count);
         }
     }
-    let (_, taken, count) = best;
+    let (left, taken, count) = best;
+    // The coins of the first key that are worth what one adds beside another's signature.
+    let worth: Vec<_> = (coins.iter().copied())
+        .filter(|coin| covers(coin, pq_input_size(0)))
+        .collect();
+    let mut shared = worth.clone();
+    shared.retain(|coin| share_signature(&[worth[0], *coin]));
+    shared.truncate(SHARED_COINS.min(most_coins));
+    if share_signature(&shared)
+        && ZatBalance::from(total(&shared)?) - fee(network, &shared, Zatoshis::ZERO)? >= left
+    {
+        let all = shared.len() == worth.len() && legacy.is_empty();
+        return Ok((shared, all));
+    }
     // A coin that would still fit stays because it isn't worth its fee.
     let next = (count + 1).min(coins.len());
-    let all = room(next).is_some_and(|room| legacy.len() * legacy_size <= room);
+    let all = beside(next).is_some_and(|beside| legacy.len() <= beside);
     Ok((taken, all))
 }
 
@@ -263,7 +339,18 @@ fn fee(
     .ok_or(PaymentError::InvalidAmount)
 }
 
-/// The length of the script that spends `coin`.
+/// Whether one signature spends all of `coins`. Nodes take that for several PQ transparent coins of
+/// one key, if there are no others.
+fn share_signature(coins: &[&FundedCoin]) -> bool {
+    let mut keys = coins.iter().map(|(coin, _)| match coin {
+        SelectedCoin::PqTransparent { public_key, .. } => Some(public_key),
+        _ => None,
+    });
+    let first = keys.next().flatten();
+    coins.len() > 1 && first.is_some() && keys.all(|key| key == first)
+}
+
+/// The length of the script that spends `coin` with a signature of its own.
 fn script_length(coin: &SelectedCoin) -> Result<usize, PaymentError> {
     match coin {
         SelectedCoin::Legacy { .. } => Ok(LEGACY_SCRIPT),
@@ -303,28 +390,56 @@ fn sections(
     coins: &[&FundedCoin],
     change: Zatoshis,
 ) -> Result<Sections, PaymentError> {
-    let mut transparent = TransparentBuilder::empty();
-    let (mut inputs, mut outputs) = (vec![], vec![]);
+    let shared = share_signature(coins);
     let (mut lengths, mut pq_lengths) = (vec![], vec![]);
     for (coin, _) in coins {
-        let length = script_length(coin)?;
+        match coin {
+            SelectedCoin::Legacy { .. } => lengths.push(script_length(coin)?),
+            _ if shared && !pq_lengths.is_empty() => pq_lengths.push(0),
+            _ => pq_lengths.push(script_length(coin)?),
+        }
+    }
+    lengths.append(&mut pq_lengths);
+    let output = change
+        .is_positive()
+        .then(|| change_output(network, coins))
+        .transpose()?;
+    let output = (output.as_ref()).map(|(to, origins)| (to, origins.clone(), change));
+    let (legacy, pq) = parts(network, coins, output)?;
+    Ok((legacy, pq, lengths))
+}
+
+/// What a transaction pays to a transparent or PQ transparent address, with the origin of the key
+/// if it is the account's own.
+type CoinOutput<'a> = (&'a Destination, BTreeMap<Vec<u8>, KeyOrigin>, Zatoshis);
+
+/// The transparent and PQ transparent parts of a transaction that spends `coins` and makes this
+/// `output`.
+fn parts(
+    network: NetworkType,
+    coins: &[&FundedCoin],
+    output: Option<CoinOutput<'_>>,
+) -> Result<(legacy::Bundle, section::Bundle), PaymentError> {
+    let mut transparent = TransparentBuilder::empty();
+    let (mut inputs, mut outputs) = (vec![], vec![]);
+    let marker = share_signature(coins).then(|| {
+        let value = SHARED_AUTHORIZATION_VALUE.to_vec();
+        (SHARED_AUTHORIZATION_KEY.into(), value)
+    });
+    for (coin, _) in coins {
         match coin {
             SelectedCoin::Legacy {
                 outpoint,
                 coin,
                 public_key,
-            } => {
-                lengths.push(length);
-                (transparent.add_p2pkh_input(*public_key, outpoint.clone(), coin.clone()))
-                    .map_err(|_| PaymentError::InvalidInput)?;
-            }
+            } => (transparent.add_p2pkh_input(*public_key, outpoint.clone(), coin.clone()))
+                .map_err(|_| PaymentError::InvalidInput)?,
             SelectedCoin::PqTransparent {
                 outpoint,
                 coin,
                 public_key,
                 origin,
             } => {
-                pq_lengths.push(length);
                 let body = single_key::body(coin.parameters(), public_key)
                     .map_err(|_| PaymentError::InvalidInput)?;
                 let input = section::Input::parse(
@@ -341,42 +456,40 @@ fn sections(
                     Some(body.0),
                     BTreeMap::new(),
                     BTreeMap::from([(public_key.to_vec(), origin.clone())]),
-                    BTreeMap::new(),
+                    marker.iter().cloned().collect(),
                 );
                 inputs.push(input.map_err(|_| PaymentError::InvalidInput)?);
             }
             _ => return Err(PaymentError::MixedInputs),
         }
     }
-    if change.is_positive() {
-        match change_output(network, coins)? {
-            (Destination::PqTransparent(to), origins) => {
-                let coin =
-                    (to.withdrawal_output(network, change)).ok_or(PaymentError::InvalidOutput)?;
-                let output = section::Output::parse(
-                    change.into_u64(),
-                    coin.format(),
-                    coin.scheme(),
-                    *coin.commitment(),
-                    None,
-                    origins,
-                    None,
-                    BTreeMap::new(),
-                );
-                outputs.push(output.map_err(|_| PaymentError::InvalidOutput)?);
-            }
-            (Destination::Legacy { address, .. }, _) => (transparent.add_output(&address, change))
-                .map_err(|_| PaymentError::InvalidOutput)?,
-            _ => return Err(PaymentError::InvalidOutput),
+    match output {
+        Some((Destination::PqTransparent(to), origins, value)) => {
+            let coin = (to.withdrawal_output(network, value)).ok_or(PaymentError::InvalidOutput)?;
+            let output = section::Output::parse(
+                value.into_u64(),
+                coin.format(),
+                coin.scheme(),
+                *coin.commitment(),
+                None,
+                origins,
+                None,
+                BTreeMap::new(),
+            );
+            outputs.push(output.map_err(|_| PaymentError::InvalidOutput)?);
         }
+        Some((Destination::Legacy { address, .. }, _, value)) => {
+            (transparent.add_output(address, value)).map_err(|_| PaymentError::InvalidOutput)?
+        }
+        Some(_) => return Err(PaymentError::InvalidOutput),
+        None => (),
     }
-    lengths.append(&mut pq_lengths);
     let transparent = match transparent.build_for_pczt() {
         Some(bundle) => bundle,
         None => legacy::Bundle::parse(vec![], vec![]).map_err(|_| PaymentError::InvalidInput)?,
     };
     let pq = section::Bundle::parse(inputs, outputs).map_err(|_| PaymentError::DuplicateInput)?;
-    Ok((transparent, pq, lengths))
+    Ok((transparent, pq))
 }
 
 /// Signs the coins of `payment`, for [`create_with_signer`]. `legacy_key` returns the key of a
@@ -384,7 +497,8 @@ fn sections(
 /// `payment`. [`Unsigned::prove`] checks all of these signatures.
 ///
 /// The fee counts the length of every script, and ordinary signatures of transparent coins vary
-/// in length. These always have the counted one.
+/// in length. These always have the counted one. PQ transparent coins that share a signature have it
+/// in the script of the first.
 pub fn sign_coins<E>(
     payment: &IronwoodPayment,
     effects: &Effects,
@@ -409,7 +523,13 @@ pub fn sign_coins<E>(
         let key = key.ok_or(Error::Invalid("No key for a transparent coin"))?;
         scripts.push(sign_legacy(*digest.as_ref(), &key));
     }
+    let shared = payment.pq_transparent().sighash_variant();
+    let shared = matches!(shared, Ok(PqSighashVariant::Shared));
     for (index, input) in payment.pq_transparent().inputs().iter().enumerate() {
+        if shared && index > 0 {
+            scripts.push(Script(Code(vec![])));
+            continue;
+        }
         let digest = hashes.pq_signature_hash(index).map_err(changed)?;
         let origin = (input.single_key_public_key())
             .and_then(|key| input.key_origins().get(key))
@@ -433,7 +553,7 @@ pub fn sign_coins<E>(
 }
 
 /// The key that `origin` names for a signer, or `None` if it is not one of a wallet's own.
-fn signing_key(network: NetworkType, origin: &KeyOrigin) -> Option<PqKeyOrigin> {
+pub(super) fn signing_key(network: NetworkType, origin: &KeyOrigin) -> Option<PqKeyOrigin> {
     let [coin_type, account, scope, index] = *origin.path() else {
         return None;
     };
@@ -532,8 +652,9 @@ mod tests {
         (coin, legacy_coin(1, false).1)
     }
 
-    /// What [`plan_shielding`] returns: the value of each coin, the amount, the change and the
-    /// fee. The payment that it makes of them has to agree. `None` shields the most.
+    /// What [`plan_shielding`] returns for a software wallet: the value of each coin, the amount,
+    /// the change and the fee. The payment that it makes of them has to agree. `None` shields the
+    /// most.
     fn plan(
         coins: &[FundedCoin],
         amount: Option<u64>,
@@ -541,7 +662,8 @@ mod tests {
         let amount = amount.map_or(PaymentAmount::Max, |amount| {
             PaymentAmount::Exact(Zatoshis::const_from_u64(amount))
         });
-        let plan = plan_shielding(NETWORK, coins, amount).map_err(|e| format!("{e:?}"))?;
+        let plan = plan_shielding(NETWORK, coins, amount, CoinSigner::Software);
+        let plan = plan.map_err(|e| format!("{e:?}"))?;
         let keys = SpendingKeys::from_seed(
             &zcash_protocol::consensus::MAIN_NETWORK,
             &[42; 32],
@@ -618,6 +740,37 @@ mod tests {
         // No number of transactions shields more than there is.
         let more = plan(&coins, Some(40 * 1_000_000));
         assert_eq!(more, Err("InsufficientFunds".into()));
+    }
+
+    #[test]
+    fn a_keystone_signs_for_only_so_many_coins() {
+        let legacy = (0..45).map(|extra| legacy_coin(1_000_000 + extra, false));
+        let pq = (0..20).map(|index| pq_coin(index, 1_000_000));
+        for (coins, most) in [(legacy.collect::<Vec<_>>(), 40), (pq.collect(), 7)] {
+            let plan = |amount| plan_shielding(NETWORK, &coins, amount, CoinSigner::Keystone);
+            let all = plan(PaymentAmount::Max).unwrap();
+            assert_eq!(all.coins().len(), most);
+            let more = (all.amount() + Zatoshis::const_from_u64(1)).unwrap();
+            let more = plan(PaymentAmount::Exact(more)).map(|_| ());
+            assert!(matches!(more, Err(PaymentError::TooLarge)));
+        }
+    }
+
+    /// Several transactions don't help if no coins cover the fee of one.
+    #[test]
+    fn coins_that_shield_nothing_are_not_too_large() {
+        let mut coins = vec![pq_coin(1, 2_000); 7];
+        for (index, (coin, _)) in (0..).zip(&mut coins) {
+            let SelectedCoin::PqTransparent { outpoint, .. } = coin else {
+                panic!()
+            };
+            *outpoint = OutPoint::new([2; 32], index);
+        }
+        coins.push(legacy_coin(1_000, false));
+        for amount in [None, Some(1), Some(13_000)] {
+            let made = plan(&coins, amount);
+            assert_eq!(made, Err("InsufficientFunds".into()), "{amount:?}");
+        }
     }
 
     #[test]

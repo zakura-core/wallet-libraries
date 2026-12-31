@@ -153,7 +153,8 @@ fn payment(network: &LocalNetwork, seed: u8, amount: u64) -> Request {
     let to = to.to_zcash_address(network.network_type());
     let amount = Some(Zatoshis::from_u64(amount).unwrap());
     let memo = Some("Lunch".parse::<Memo>().unwrap().into());
-    Request::IronwoodPayment(Payment::new(to, amount, memo, None, None, vec![]).unwrap())
+    let payment = Payment::new(to, amount, memo, None, None, vec![]).unwrap();
+    Request::IronwoodPayment(vec![payment])
 }
 
 /// The keys of the first account of the wallet whose seed repeats `seed`.

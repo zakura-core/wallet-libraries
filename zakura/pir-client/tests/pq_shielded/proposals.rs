@@ -1,4 +1,6 @@
 //! Exercise NU9 proposals on scanned SQLite wallets without a node.
+#[path = "coins.rs"]
+mod coins;
 #[path = "hybrid.rs"]
 mod hybrid;
 #[path = "sequences.rs"]
@@ -19,10 +21,10 @@ use zcash_client_backend::{
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
-        Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
-        Proposal, Request, ReviewedTerms, Spendable, SpendingKeys, ViewingKeys,
-        largest_key_switch_payment, largest_payment, plan_sapling_withdrawals, plan_shielding,
-        propose, propose_max_payment, propose_mixed, propose_payment,
+        CoinSigner, Error as TransactionError, IronwoodReceiver, OldPool, Payment, Proposal,
+        Request, ReviewedTerms, Spendable, SpendingKeys, ViewingKeys, largest_key_switch_payment,
+        largest_payment, plan_sapling_withdrawals, plan_shielding, propose, propose_max_payment,
+        propose_payment,
     },
     pq_transparent::PqTransparentReceiver,
     wallet::NoteId,
@@ -59,7 +61,7 @@ fn stranger(st: &Wallet) -> SpendingKeys {
 
 /// The request for [`paid`] from new notes.
 fn payment(st: &Wallet, amount: u64) -> Request {
-    Request::IronwoodPayment(paid(st, amount))
+    Request::IronwoodPayment(vec![paid(st, amount)])
 }
 
 /// A payment of `amount` with a memo to a new address of another wallet, which can also receive
@@ -324,50 +326,6 @@ fn a_wallet_derives_the_switched_key_of_an_account_from_its_seed() {
     assert!(stored.get(&account) == key.as_ref());
 }
 
-#[test]
-fn a_mixed_payment_prefers_a_different_transaction_only_if_it_can_pay() {
-    use transparent::pczt as legacy;
-    use zcash_primitives::transaction::pq::pczt as vault;
-
-    let mut st = wallet();
-    store_switched_key(&mut st);
-    let account = st.test_account().unwrap().id();
-    let key = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
-    let to = IronwoodReceiver::from_keys(&stranger(&st), 0).unwrap();
-    st.generate_and_scan_empty_blocks(3);
-    let output = |v| {
-        FakeCompactOutput::new(
-            key.clone(),
-            AddressType::DefaultExternal,
-            Zatoshis::const_from_u64(v),
-        )
-    };
-    let (start, _, _) = st.generate_next_block_multi(&[output(68_000), output(68_000)]);
-    let (tip, _, _) = st.generate_next_block_multi(&[output(10_000)]);
-    st.wallet_mut().update_chain_tip(tip).unwrap();
-    st.scan_cached_blocks(start, 2);
-    let review = |st: &Wallet| {
-        let (none, empty) = (Default::default(), Default::default());
-        let paid = vault::Output::parse(20_000, 0, 1, [7; 32], None, none, None, empty);
-        let coins = IronwoodPayment::new(
-            st.network().network_type(),
-            to.address(),
-            Funding::WithNotes,
-            legacy::Bundle::parse(vec![], vec![]).unwrap(),
-            vault::Bundle::parse(vec![], vec![paid.unwrap()]).unwrap(),
-            vec![],
-        );
-        let (db, coins) = (st.wallet().db(), coins.unwrap());
-        propose_mixed(db, st.network(), account, to, coins, &[], MIN).unwrap()
-    };
-    assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 1)]));
-    let (tip, _, _) = st.generate_next_block_multi(&[output(60_000)]);
-    st.wallet_mut().update_chain_tip(tip).unwrap();
-    st.scan_cached_blocks(tip, 1);
-    st.generate_and_scan_empty_blocks(1);
-    assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
-}
-
 /// Shielding needs none of the wallet's notes, only the transactions that made the coins and the
 /// key that it pays.
 #[test]
@@ -418,8 +376,15 @@ fn shielding_takes_what_the_user_reviewed() {
     };
     let network = st.network().network_type();
     let propose = |spent, tx| {
-        let plan = plan_shielding(network, &[(spent, tx)], PaymentAmount::Max).unwrap();
-        let proposal = plan.propose(st.wallet().db(), st.network(), account.id(), MIN);
+        let plan = plan_shielding(
+            network,
+            &[(spent, tx)],
+            PaymentAmount::Max,
+            CoinSigner::Software,
+        )
+        .unwrap();
+        let db = st.wallet().db();
+        let proposal = plan.propose(db, st.network(), account.id(), None, MIN);
         proposal.map(|proposal| (plan, proposal))
     };
     let (plan, proposal) = propose(spent.clone(), tx).unwrap();
@@ -427,10 +392,8 @@ fn shielding_takes_what_the_user_reviewed() {
     let terms = proposal.terms();
     assert!(terms.inputs().is_empty());
     assert_eq!(terms.fee(), plan.fee().into_u64());
-    let own = IronwoodReceiver::from_keys(&keys(&st), 0)
-        .unwrap()
-        .address();
-    assert!(matches!(terms.request(), Request::MixedPayment(to) if to.address() == own));
+    assert!(matches!(terms.request(), Request::IronwoodPayment(to) if to.is_empty()));
+    assert_eq!(terms.outputs(), [300_000 - 64_400, 0]);
     // It made no such coin.
     assert!(propose(spent, funding(1)).is_err());
 }
@@ -478,8 +441,7 @@ fn a_payment_comes_from_the_notes_that_can_make_it() {
         .unwrap()
     };
     let is_short = |result: Result<ReviewedTerms, _>| {
-        let why = "Invalid transaction amount or insufficient funds";
-        matches!(result, Err(TransactionError::Invalid(e)) if e == why)
+        matches!(result, Err(TransactionError::InsufficientFunds))
     };
     // One new note pays all but the fee of 64,000, and two old ones all but 120,000.
     for key_switch in [false, true] {
@@ -676,7 +638,9 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     let over = review(&st, payment(&st, largest + 1), MIN);
     assert!(matches!(over, Err(TransactionError::TooManyNotes)));
     let missing = review(&st, payment(&st, 2_000_000), MIN);
-    refused(missing, "Invalid transaction amount or insufficient funds");
+    assert!(matches!(missing, Err(TransactionError::InsufficientFunds)));
+    let nobody = review(&st, Request::IronwoodPayment(vec![]), MIN);
+    refused(nobody, "A payment needs a recipient");
 
     let to = stranger(&st).payment_viewing_key().unwrap();
     let to = to.address_at(0u32, zip32::Scope::External);
@@ -684,14 +648,14 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     let to = UnifiedAddress::from_receivers(Some(to), None, None, expiry, None).unwrap();
     let to = to.to_zcash_address(st.network().network_type());
     let expires = Payment::without_memo(to, Zatoshis::const_from_u64(1));
-    let expires = review(&st, Request::IronwoodPayment(expires), MIN);
+    let expires = review(&st, Request::IronwoodPayment(vec![expires]), MIN);
     refused(expires, "Addresses that expire aren't supported");
 
     let policy = ConfirmationsPolicy::default();
-    let waits = "Transaction requires an unlocked note with enough confirmations";
     let mined = u32::from(policy.untrusted()) - 1;
     st.generate_and_scan_empty_blocks(mined as usize - 1);
-    refused(review(&st, payment(&st, 1), policy), waits);
+    let waits = review(&st, payment(&st, 1), policy);
+    assert!(matches!(waits, Err(TransactionError::InsufficientFunds)));
     let none = largest_payment(st.wallet().db(), account, policy).unwrap();
     assert_eq!(none, None);
     st.generate_and_scan_empty_blocks(1);
