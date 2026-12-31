@@ -24,11 +24,13 @@ use zcash_protocol::{
 };
 use zip32::DiversifierIndex;
 
+mod discovery;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
-pub use tags::{TAG_LEN, Tag, tag};
+pub use discovery::{TagDiscovery, TaggedOutput};
+pub use tags::{Lookup, TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 
 /// The hash of Testnet's genesis block, in the byte order of block headers. Its forks have it too.
@@ -45,6 +47,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// The hash of the first block, in the byte order of block headers.
+    pub fn genesis(&self) -> &[u8; 32] {
+        &self.genesis
+    }
+
     /// Mainnet. The genesis hash is in block header byte order.
     pub const MAINNET: Self = Self {
         kind: NetworkType::Main,

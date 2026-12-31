@@ -29,6 +29,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
+  outputs that a tag server returns for them, so that a wallet can find payments that request a tag
+  without every payload. `Network::genesis` returns the genesis hash.
+
 - `sync::validate_ironwood_payloads` and `pq_shielded::hybrid_ironwood::apply_public_transaction`
   let a wallet with its own transport check a compact block and store one downloaded transaction as
   the shared sync does.
