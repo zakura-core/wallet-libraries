@@ -406,6 +406,30 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
 }
 
 #[test]
+fn checked_notes_count_once_and_only_for_their_account() {
+    let mut st = wallet();
+    let (other, _) = st.create_account_from_test_seed("other");
+    let st = fund(st, Pool::Ironwood, 500_000, 0, 2, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let switch = Request::KeySwitch(OldPool::Ironwood);
+    let all = propose(st.wallet().db(), &network, account, switch.clone(), MIN).unwrap();
+    let (note, _) = all.terms().inputs()[0];
+    let db = st.wallet().db();
+    let through = db.chain_height().unwrap().unwrap();
+    let checked = |notes| Spendable::Checked { notes, through };
+    let largest = |account| {
+        let twice = checked(vec![note, note]);
+        let largest = largest_key_switch_payment(db, &network, account, twice).unwrap();
+        largest.map(u64::from)
+    };
+    assert_eq!(largest(account), Some(380_000));
+    assert_eq!(largest(other), None);
+    // The account's other notes don't keep a caller waiting that has none left to move.
+    let done = propose(db, &network, account, switch, checked(vec![]));
+    assert!(matches!(done, Err(TransactionError::NothingToMove)));
+}
+
+#[test]
 fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     let mut st = wallet();
     let network = *st.network();

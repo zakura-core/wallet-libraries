@@ -458,12 +458,25 @@ pub enum Spendable {
     /// [`Request::KeySwitchPayment`] can spend. This is for a wallet that skips blocks.
     Checked {
         /// The only notes to spend. The caller has checked that they have enough confirmations.
+        /// Those that the wallet counts as uneconomic are left out, as in other payments.
         notes: Vec<NoteId>,
         /// The last block in which the caller has looked for a spend of `notes`. The wallet must
         /// have scanned every later one through its current tip. If the chain replaces this block
         /// or an earlier one, the caller has to look again and review a new proposal.
         through: BlockHeight,
     },
+}
+
+impl Spendable {
+    /// Whether it lets a transaction spend `note`, whatever its confirmations.
+    fn includes<R>(&self, note: &InputNote<R>) -> bool {
+        match self {
+            Self::Confirmed(_) => true,
+            Self::Checked { notes, .. } => {
+                identity(note).is_some_and(|(id, _)| notes.contains(&id))
+            }
+        }
+    }
 }
 
 impl From<ConfirmationsPolicy> for Spendable {
@@ -870,16 +883,26 @@ fn spendable_old_notes<D: InputSource>(
                 locks,
             )
             .map(old_notes),
-        Spendable::Checked { notes, .. } => {
-            let notes = notes.iter().filter(|id| pools.contains(&id.protocol()));
-            let find = |id: &NoteId| {
-                let index = id.output_index().into();
-                db.get_spendable_note(id.txid(), id.protocol(), index, target, locks)
-            };
-            notes.filter_map(|id| find(id).transpose()).collect()
-        }
+        Spendable::Checked { .. } => mined_notes(db, account, pools, tip, spendable, locks),
     };
     Ok(in_proof_order(notes.map_err(Error::Wallet)?))
+}
+
+/// The `spendable` notes in `pools` at the old addresses of `account`, whatever their
+/// confirmations.
+fn mined_notes<D: InputSource>(
+    db: &D,
+    account: D::AccountId,
+    pools: &[ShieldedPool],
+    tip: BlockHeight,
+    spendable: &Spendable,
+    locks: LockFilter<'_>,
+) -> Result<Vec<InputNote<D::NoteRef>>, D::Error> {
+    let notes = db.select_unspent_notes(account, pools, (tip + 1).into(), &[], locks)?;
+    let mut notes = old_notes(notes);
+    // The wallet keeps a note whose block is gone, but it may never come back.
+    notes.retain(|n| n.mined_height().is_some() && spendable.includes(n));
+    Ok(notes)
 }
 
 /// The pools of the old notes that `request` moves.
@@ -927,7 +950,7 @@ fn select<D: InputSource>(
         amount.is_some_and(|amount| needs_several_payments(&held, amount.into(), sizes, largest));
     Err(match request {
         Request::SaplingWithdrawal(_) | Request::KeySwitch(_) => {
-            why_nothing_moves(db, account, old_pools(request), tip, |notes| {
+            why_nothing_moves(db, account, old_pools(request), tip, spendable, |notes| {
                 choose(request, None, notes).is_some()
             })
         }
@@ -939,23 +962,22 @@ fn select<D: InputSource>(
     })
 }
 
-/// Why none of the old notes in `pools` can move now, given whether a transaction `can_move` any of
-/// some notes.
+/// Why none of the `spendable` old notes in `pools` can move now, given whether a transaction
+/// `can_move` any of some notes.
 fn why_nothing_moves<D: InputSource>(
     db: &D,
     account: D::AccountId,
     pools: &[ShieldedPool],
     tip: BlockHeight,
+    spendable: &Spendable,
     can_move: impl FnOnce(Vec<InputNote<D::NoteRef>>) -> bool,
 ) -> Error<D::Error> {
     // Would there be a transaction if no note had to wait?
     let any = LockFilter::Unfiltered;
-    let mut all = match db.select_unspent_notes(account, pools, (tip + 1).into(), &[], any) {
-        Ok(notes) => old_notes(notes),
+    let all = match mined_notes(db, account, pools, tip, spendable, any) {
+        Ok(notes) => notes,
         Err(e) => return Error::Wallet(e),
     };
-    // The wallet keeps a note whose block is gone, but it may never come back.
-    all.retain(|n| n.mined_height().is_some());
     if can_move(in_proof_order(all)) {
         Error::NotesWaiting
     } else {
@@ -1141,9 +1163,14 @@ where
     }
     if plan.is_empty() {
         let pools = old_pools(&request);
-        return Err(why_nothing_moves(db, account, pools, tip, |notes| {
-            choose(&request, None, notes).is_some()
-        }));
+        return Err(why_nothing_moves(
+            db,
+            account,
+            pools,
+            tip,
+            &spendable,
+            |notes| choose(&request, None, notes).is_some(),
+        ));
     }
     Ok(plan)
 }
@@ -1231,9 +1258,14 @@ where
         });
     }
     if plan.is_empty() {
-        return Err(why_nothing_moves(db, account, pools, tip, |mut notes| {
-            take_pair(&mut notes, false, covers).is_some()
-        }));
+        return Err(why_nothing_moves(
+            db,
+            account,
+            pools,
+            tip,
+            &spendable,
+            |mut notes| take_pair(&mut notes, false, covers).is_some(),
+        ));
     }
     Ok(plan)
 }
