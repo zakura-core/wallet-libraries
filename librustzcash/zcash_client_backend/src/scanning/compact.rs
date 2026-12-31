@@ -29,10 +29,10 @@ use {
     },
 };
 
-#[cfg(feature = "hybrid-kem")]
+#[cfg(feature = "orchard")]
 use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::TxId};
 
-#[cfg(feature = "hybrid-kem")]
+#[cfg(feature = "orchard")]
 impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>, (), (), ()> {
     /// Advance each address window in output order before the usual spend and position pass.
     pub(crate) fn trial_payloads(
@@ -179,7 +179,7 @@ pub(crate) struct BatchRunners<
     TI: IronwoodTasks<IvkTag>,
 > {
     /// Ironwood notes from the current compact payloads, by transaction and output.
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     pub(crate) delivered:
         HashMap<TxId, HashMap<usize, DecryptedOutput<IvkTag, IronwoodDomain, ()>>>,
     sapling: TaggedSaplingBatchRunner<IvkTag, TS>,
@@ -203,7 +203,7 @@ where
         scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     ) -> Self {
         BatchRunners {
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             delivered: HashMap::new(),
             sapling: BatchRunner::new(
                 batch_size_threshold,
@@ -448,7 +448,7 @@ where
         };
 
         #[cfg(feature = "orchard")]
-        let ironwood_spends = {
+        let (ironwood_spends, ironwood_spend_nfs) = {
             let ironwood_spend_nfs = tx
                 .ironwood_actions
                 .iter()
@@ -471,7 +471,7 @@ where
                 WalletSpend::from_parts,
             );
             ironwood_nullifier_map.push((tx_index, txid, ironwood_unlinked_nullifiers));
-            ironwood_spends
+            (ironwood_spends, ironwood_spend_nfs)
         };
 
         // Collect the set of accounts that were spent from in this transaction
@@ -593,7 +593,7 @@ where
                 |txid| {
                     #[allow(unused_mut)]
                     let mut notes = runners.ironwood.collect_results(cur_hash, txid);
-                    #[cfg(feature = "hybrid-kem")]
+                    #[cfg(feature = "orchard")]
                     notes.extend(runners.delivered.remove(&txid).unwrap_or_default());
                     notes
                 }
@@ -692,14 +692,7 @@ where
                 crate::wallet::IronwoodEnhancementPlan::Ineligible
             });
             #[cfg(feature = "orchard")]
-            let wallet_tx = wallet_tx.with_ironwood_nullifiers(
-                tx.ironwood_actions
-                    .iter()
-                    .map(|action| &action.nullifier)
-                    .chain(&tx.ironwood_spend_nullifiers)
-                    .map(|nf| crate::proto::orchard_nullifier(nf).expect("validated above"))
-                    .collect(),
-            );
+            let wallet_tx = wallet_tx.with_ironwood_nullifiers(ironwood_spend_nfs);
             wtxs.push(wallet_tx);
         }
 

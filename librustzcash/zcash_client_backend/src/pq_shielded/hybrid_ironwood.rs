@@ -1,24 +1,29 @@
 //! Payments whose notes are encrypted under both an ECDH and an ML-KEM-1024 secret.
 //!
-//! The `hybrid-kem` feature enables this experimental scheme on all networks.
+//! Every build with `orchard` reads these payments. The experimental `hybrid-kem` feature is for
+//! wallets that issue hybrid addresses or pay them.
 //! See `docs/hybrid-delivery.md` for the provisional address format.
 //!
 //! Use [`AccountTracker`] for both directions or [`IncomingTracker`] for external receipts.
 //! Restore the issued range before replaying transactions in chain order.
+use std::{fmt, sync::Arc};
+
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
-#[cfg(test)]
+#[cfg(any(test, feature = "hybrid-kem"))]
 use orchard::note_encryption::JoinSplitOutput;
 use zcash_keys::hybrid::delivery::{self, tags};
 pub use zcash_keys::hybrid::{
     AddressIndex, HybridViewingKey as ViewingKey, PQHybridIronwood as Address,
 };
-#[cfg(test)]
 use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::NetworkType;
+use zcash_protocol::{
+    ShieldedPool, TxId,
+    consensus::{BlockHeight, NetworkType, Parameters},
+    memo::MemoBytes,
+};
 use zip32::DiversifierIndex;
 
-use super::*;
 #[cfg(test)]
 mod tests;
 mod tracker;
@@ -125,14 +130,24 @@ impl Trials {
     }
 }
 
+#[cfg(feature = "hybrid-kem")]
 mod history;
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub use history::{WalletHistory, replay_block};
+#[cfg(feature = "hybrid-kem")]
+mod build;
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+pub use build::create;
+#[cfg(all(feature = "hybrid-kem", feature = "test-dependencies"))]
+pub use build::create_with_before_store;
 mod enhance;
 use crate::{
     DecryptedOutput, TransferType,
     proto::compact_formats::{CompactOrchardAction, CompactTx},
 };
-pub use enhance::{EnhancementError, enhance_public};
+pub use enhance::{EnhancementError, enhance_public, saved_memos};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef;
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and

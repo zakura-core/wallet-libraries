@@ -252,6 +252,14 @@ fn compact_receipt_and_next_block_spend_need_no_full_transaction() {
         )
         .unwrap();
     assert_eq!(totals, (2, 100_000, 1, 0));
+    let account = st.test_account().unwrap().id();
+    assert!(
+        st.wallet()
+            .db()
+            .get_unmined_ironwood_spends(account)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(st.wallet().get_max_height_hash().unwrap().unwrap().0, tip);
 }
 
@@ -850,6 +858,7 @@ fn tip_first_spend_without_change_needs_replay_before_sending() {
 
     // The incoming body can stay missing. Only the outgoing body is needed for sending.
     decrypt_and_store_transaction(&params, db, &spend, Some(tip)).unwrap();
+    assert!(db.get_unmined_ironwood_spends(account).unwrap().is_empty());
     assert!(
         WalletHistory::restore(db, NETWORK, birthday)
             .unwrap()
@@ -896,8 +905,18 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
             .sender_ready(account)
     );
 
+    // The scan looks finished until the wallet asks which blocks lack their payloads.
+    fn queued<D: WalletWrite>(db: &mut D) -> Vec<std::ops::Range<BlockHeight>> {
+        db.queue_blocks_without_payloads().unwrap();
+        let ranges = db.suggest_scan_ranges().unwrap();
+        ranges.iter().map(|r| r.block_range().clone()).collect()
+    }
+    assert!(db.suggest_scan_ranges().unwrap().is_empty());
+    assert_eq!(queued(db), [height..height + 1]);
+
     st.scan_cached_blocks(height, 1);
     assert_eq!(receipt_count(&st, &tx), 2);
+    assert!(queued(st.wallet_mut().db_mut()).is_empty());
     // Registering the same key again must leave the completed scan intact.
     store_switched_key(&mut st);
     assert!(
@@ -905,6 +924,85 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
             .unwrap()
             .sender_ready(account)
     );
+}
+
+/// Scans `limit` blocks from `height` as a wallet that did not download the payloads.
+fn scan_without_payloads(
+    st: &mut Wallet,
+    height: BlockHeight,
+    limit: usize,
+    prior: &chain::ChainState,
+) {
+    let params = *st.network();
+    let mut ordinary = blocks(st, height, limit);
+    for block in &mut ordinary.0 {
+        block.ironwood_opaque_payloads_included = false;
+        for tx in &mut block.vtx {
+            tx.ironwood_opaque_payloads.clear();
+        }
+    }
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&params, &ordinary, db, height, prior, limit).unwrap();
+}
+
+#[tokio::test]
+async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    scan_without_payloads(&mut st, height, 1, &prior);
+    assert_eq!(receipt_count(&st, &tx), 1);
+
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let applied = enhance_public(&params, NETWORK, db, async |_, _| Ok::<_, ()>(tx.clone())).await;
+    assert_eq!(applied.unwrap(), 1);
+
+    db.queue_blocks_without_payloads().unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
+    // The wallet doesn't ask anyone for a transaction that it holds.
+    let work = st.wallet().transaction_enhancement_work().unwrap();
+    assert!(work.is_empty());
+    for index in 0..2 {
+        let note = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
+        assert!(st.wallet().get_memo(note).unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_reorg_during_a_rescan_for_payloads_is_reported_for_a_rewind() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(1);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let first = prior.block_height() + 1;
+    for _ in 0..4 {
+        st.generate_empty_block();
+    }
+    let tip = first + 3;
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    scan_without_payloads(&mut st, first, 4, &prior);
+    let db = st.wallet_mut().db_mut();
+    assert!(db.suggest_scan_ranges().unwrap().is_empty());
+    db.queue_blocks_without_payloads().unwrap();
+
+    // Another block replaces the last one that the wallet stored.
+    let mut replaced = blocks(&st, first, 4);
+    replaced.0[3].hash = vec![9; 32];
+    let params = *st.network();
+    let db = st.wallet_mut().db_mut();
+    let result = chain::scan_cached_blocks(&params, &replaced, db, first, &prior, 4);
+    assert!(matches!(
+        result,
+        Err(chain::error::Error::Scan(e)) if e.is_continuity_error() && e.at_height() == tip
+    ));
 }
 
 #[tokio::test]
@@ -1042,5 +1140,491 @@ async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() 
         })
         .await
         .unwrap();
+    }
+}
+
+use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
+use zcash_client_backend::{
+    data_api::PendingIronwoodSpends,
+    pq_shielded::{self, hybrid_ironwood::create},
+    recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
+};
+fn store_tree(st: &mut Wallet) -> TreeState {
+    let first = ACTIVATION + 3;
+    let height = st.wallet().chain_height().unwrap().unwrap().into();
+    let mut tree = RecoveryFrontier::new(Pool::Ironwood);
+    let (mut leaves, mut blocks) = (vec![], vec![]);
+    for height in first..=height {
+        let block = blocks_at(st, height);
+        let first_position = leaves.len() as u32;
+        for action in block.vtx.iter().flat_map(|tx| &tx.ironwood_actions) {
+            let leaf = Leaf::ironwood(
+                action.cmx[..].try_into().unwrap(),
+                action.nullifier[..].try_into().unwrap(),
+            );
+            assert_eq!(tree.append(&leaf), Some(leaves.len() as u32));
+            leaves.push((leaves.len() as u32, leaf));
+        }
+        let new = &leaves[first_position as usize..];
+        blocks.push(TailBlock {
+            height,
+            block_hash: block.hash().0,
+            first_position: first_position.into(),
+            leaf_hashes: new.iter().map(|(at, leaf)| leaf.hash(*at)).collect(),
+        });
+    }
+    let block_hash = blocks.last().unwrap().block_hash;
+    let db = st.wallet_mut().db_mut();
+    let tip = (height, block_hash);
+    let notes = leaves.len() as u64;
+    let own = db.recovery_notes(Pool::Ironwood).unwrap();
+    leaves.retain(|(at, _)| own.iter().any(|note| note.position == *at));
+    db.put_recovery_tail_blocks(Pool::Ironwood, tip, &[], None, &blocks, &leaves)
+        .unwrap();
+    TreeState {
+        height,
+        block_hash,
+        notes,
+        root: tree.root().unwrap(),
+    }
+}
+
+fn blocks_at(st: &Wallet, height: u32) -> CompactBlock {
+    blocks(st, height.into(), 1).0.remove(0)
+}
+#[test]
+fn internal_receivers_are_reserved_at_every_index() {
+    let st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, true);
+    let view = ViewingKey::new(keys(&st).payment_viewing_key().unwrap());
+    let account = st.test_account().unwrap().id();
+    for index in [0u32, 1, 23] {
+        let to = view
+            .receiver_at(index, zip32::Scope::Internal)
+            .encode(st.network().network_type());
+        let payment = pq_shielded::Payment::new(
+            to.parse().unwrap(),
+            Some(Zatoshis::const_from_u64(100_000)),
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert!(matches!(
+            propose(
+                st.wallet().db(),
+                st.network(),
+                account,
+                Request::IronwoodPayment(payment),
+                MIN
+            ),
+            Err(TransactionError::Invalid(
+                "Internal addresses are reserved for change"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn hybrid_payments_require_a_nu9_target_height() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let (receipt, _) = payment_pair(&st, 0);
+    let (tip, _) = st.generate_next_block_from_tx(1, &receipt);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+
+    let account = st.test_account().unwrap().id();
+    let spending = keys(&st);
+    let to = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(st.network().network_type());
+    let request = Request::IronwoodPayment(pq_shielded::Payment::without_memo(
+        to.parse().unwrap(),
+        Zatoshis::const_from_u64(36_000),
+    ));
+    // Keep the wallet and target block fixed. Only the activation height changes.
+    let at_activation = LocalNetwork {
+        nu9: Some(tip + 1),
+        ..*st.network()
+    };
+    let before_activation = LocalNetwork {
+        nu9: Some(tip + 2),
+        ..at_activation
+    };
+    let tree = store_tree(&mut st);
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert!(history.sender_ready(account));
+    let why = "Transaction requires a NU9 target height";
+    assert!(matches!(
+        propose(db, &before_activation, account, request.clone(), MIN),
+        Err(TransactionError::Invalid(reason)) if reason == why
+    ));
+    let proposal = propose(db, &at_activation, account, request, MIN).unwrap();
+    // Creation must recheck the target even for an already reviewed proposal.
+    assert!(matches!(
+        create(db, &before_activation, &spending, &proposal, &tree, &history),
+        Err(TransactionError::Invalid(reason)) if reason == why
+    ));
+    create(db, &at_activation, &spending, &proposal, &tree, &history).unwrap();
+}
+
+#[test]
+fn hybrid_creation_requires_known_sender_history_only_for_hybrid_outputs() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let fvk = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    let (first, _, _) = st.generate_next_block(
+        &fvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(600_000),
+    );
+    let (tip, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(first, 2);
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    let spending = keys(&st);
+    let to = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(network.network_type());
+    let pay = pq_shielded::Payment::new(
+        to.parse().unwrap(),
+        Some(Zatoshis::const_from_u64(200_000)),
+        Some(memo("lunch")),
+        None,
+        None,
+        vec![],
+    )
+    .unwrap();
+    let proposal = propose(
+        st.wallet().db(),
+        &network,
+        account,
+        Request::IronwoodPayment(pay),
+        MIN,
+    )
+    .unwrap();
+    let tree = store_tree(&mut st);
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    let incomplete = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert!(!incomplete.sender_ready(account));
+    assert!(matches!(
+        create(db, &network, &spending, &proposal, &tree, &incomplete),
+        Err(TransactionError::SenderHistoryPending)
+    ));
+
+    let mut complete = blocks(&st, first, 2);
+    for block in &mut complete.0 {
+        block.ironwood_opaque_payloads_included = true;
+    }
+    st.wallet_mut().truncate_to_height(first - 1).unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.update_chain_tip(first + 1).unwrap();
+    chain::scan_cached_blocks(&network, &complete, db, first, &prior, 2).unwrap();
+    let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert!(history.sender_ready(account));
+    let tree = store_tree(&mut st);
+    let db = st.wallet_mut().db_mut();
+    let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
+    assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
+    let restarted = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert!(matches!(
+        create(db, &network, &spending, &proposal, &tree, &restarted),
+        Err(TransactionError::SenderHistoryPending)
+    ));
+    let tx = db.get_transaction(id).unwrap().unwrap();
+    let mut tracker = history.tracker(account).unwrap().clone();
+    let found = tracker.read(&tx);
+    assert_eq!((found.received.len(), found.sent.len()), (1, 1));
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet().db();
+    assert!(db.get_unmined_ironwood_spends(account).unwrap().is_empty());
+    assert!(
+        WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
+}
+
+#[test]
+fn regular_payment_can_use_a_hybrid_note_before_enhancement() {
+    let mut st = ready_wallet();
+    let (tx, _) = payment_pair(&st, 9);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    st.generate_and_scan_empty_blocks(1);
+    let tree = store_tree(&mut st);
+    let db = st.wallet().db();
+    let account = st.test_account().unwrap().id();
+    // Neither 50,000 note alone can cover the payment and its 64,000 fee.
+    let proposal = propose(db, st.network(), account, payment(&st, 20_000), MIN).unwrap();
+    assert_eq!(proposal.terms().inputs().len(), 2);
+    let viewing = keys(&st).viewing_keys().unwrap();
+    let pending = db.transaction_enhancement_work().unwrap();
+    assert!(!pending.is_empty());
+    pq_shielded::prepare(db, st.network(), &viewing, &proposal, &tree, None).unwrap();
+    assert_eq!(db.transaction_enhancement_work().unwrap(), pending);
+    assert!(db.get_transaction(tx.txid()).unwrap().is_none());
+}
+
+fn rewound_spend() -> (Wallet, zcash_protocol::TxId, orchard::note::Nullifier) {
+    let mut st = ready_wallet();
+    let (receipt, note) = payment_pair(&st, 0);
+    let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
+    let (spend, _) = mixed_payment(&st, 1, Payment::SentWithoutChange(nf), false);
+    let (first, _) = st.generate_next_block_from_tx(1, &receipt);
+    let (tip, _) = st.generate_next_block_from_tx(1, &spend);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(first, 2);
+    assert!(
+        st.wallet()
+            .db()
+            .get_transaction(spend.txid())
+            .unwrap()
+            .is_none()
+    );
+    st.truncate_to_height(first);
+    let account = st.test_account().unwrap().id();
+    assert_eq!(
+        st.wallet()
+            .db()
+            .get_unmined_ironwood_spends(account)
+            .unwrap(),
+        [spend.txid()]
+    );
+    (st, spend.txid(), nf)
+}
+
+#[test]
+fn pending_spend_waits_for_scan_after_mined_status() {
+    use zcash_client_backend::data_api::TransactionStatus;
+
+    let (mut st, id, _) = rewound_spend();
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    let tip = db.get_max_height_hash().unwrap().unwrap();
+    db.set_transaction_status(id, TransactionStatus::Mined(tip.0 + 1))
+        .unwrap();
+    assert_eq!(db.get_max_height_hash().unwrap(), Some(tip));
+    assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
+}
+
+#[test]
+fn pending_spend_waits_again_when_a_conflicting_spend_is_rewound() {
+    let (mut st, id, nf) = rewound_spend();
+    let account = st.test_account().unwrap().id();
+    let (other, _) = mixed_payment(&st, 2, Payment::SentWithoutChange(nf), false);
+    let (height, _) = st.generate_next_block_from_tx(1, &other);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet().db();
+    assert!(db.get_transaction(id).unwrap().is_none());
+    assert!(db.get_unmined_ironwood_spends(account).unwrap().is_empty());
+
+    st.truncate_to_height(height - 1);
+    let pending = st
+        .wallet()
+        .db()
+        .get_unmined_ironwood_spends(account)
+        .unwrap();
+    assert!(pending.contains(&id));
+    assert!(pending.contains(&other.txid()));
+}
+
+#[test]
+fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
+    use zcash_client_backend::{
+        data_api::TransactionStatus, pq_shielded::hybrid_ironwood::AccountTracker,
+    };
+
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let spending = keys(&st);
+    let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap());
+    let to = recipient
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(network.network_type());
+    let mut receiver = AccountTracker::new(NETWORK, recipient);
+    // Each pair covers exactly one payment of 36,000 and the fee of 64,000.
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 3)
+        .unwrap();
+    for index in 0..3 {
+        let (receipt, _) = payment_pair(&st, index);
+        let (height, _) = st.generate_next_block_from_tx(1, &receipt);
+        st.wallet_mut().update_chain_tip(height).unwrap();
+        st.scan_cached_blocks(height, 1);
+    }
+    let tree = store_tree(&mut st);
+    let birthday = st.wallet().db().get_account_birthday(account).unwrap();
+    let send = |st: &mut Wallet| {
+        let db = st.wallet_mut().db_mut();
+        let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+        let payment = pq_shielded::Payment::without_memo(
+            to.parse().unwrap(),
+            Zatoshis::const_from_u64(36_000),
+        );
+        let proposal = propose(
+            db,
+            &network,
+            account,
+            Request::IronwoodPayment(payment),
+            MIN,
+        )
+        .unwrap();
+        assert_eq!(proposal.terms().outputs(), &[36_000, 0]);
+        let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
+        db.get_transaction(id).unwrap().unwrap()
+    };
+
+    // Open a channel, then learn that the second payment mined before its block arrives.
+    let first = send(&mut st);
+    assert_eq!(receiver.read_tagged(&first).received.len(), 1);
+    let (height, _) = st.generate_next_block_from_tx(1, &first);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let second = send(&mut st);
+    assert_eq!(receiver.read_tagged(&second).received.len(), 1);
+    let (height, _) = st.generate_next_block_from_tx(1, &second);
+    let db = st.wallet_mut().db_mut();
+    db.set_transaction_status(second.txid(), TransactionStatus::Mined(height))
+        .unwrap();
+    assert_eq!(
+        db.get_unmined_ironwood_spends(account).unwrap(),
+        [second.txid()]
+    );
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let pending = st
+        .wallet()
+        .db()
+        .get_unmined_ironwood_spends(account)
+        .unwrap();
+
+    // A restored sender must remember the second counter even after the expiry check stops applying.
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let count = (u32::from(second.expiry_height()) - u32::from(height)) as usize;
+    for _ in 0..count {
+        st.generate_empty_block();
+    }
+    let mut empty = blocks(&st, height + 1, count);
+    for block in &mut empty.0 {
+        block.ironwood_opaque_payloads_included = true;
+    }
+    let db = st.wallet_mut().db_mut();
+    db.update_chain_tip(second.expiry_height()).unwrap();
+    chain::scan_cached_blocks(&network, &empty, db, height + 1, &prior, count).unwrap();
+    let third = send(&mut st);
+    assert_eq!(receiver.read_tagged(&third).received.len(), 1);
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn concurrent_send_cannot_reuse_change_counter() {
+    concurrent_payment(false);
+}
+
+#[test]
+fn concurrent_sync_cannot_settle_a_send_under_stale_history() {
+    concurrent_payment(true);
+}
+
+// Pause one sender after proving. Another connection saves a payment, and
+// optionally scans it, before the first sender tries to commit.
+fn concurrent_payment(mine: bool) {
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::create_with_before_store;
+    use zcash_client_sqlite::{WalletDb, util::SystemClock};
+
+    let mut st = wallet_with_factory(TestDbFactory::file_backed());
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let spending = keys(&st);
+    let fvk = IronwoodFvk(spending.payment_viewing_key().unwrap());
+    let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(network.network_type());
+    let fund_and_propose = |st: &mut Wallet, amount| {
+        let prior = st.latest_cached_block().unwrap().chain_state().clone();
+        let (height, _, _) = st.generate_next_block(
+            &fvk,
+            AddressType::DefaultExternal,
+            Zatoshis::from_u64(amount).unwrap(),
+        );
+        let mut block = blocks(st, height, 1);
+        block.0[0].ironwood_opaque_payloads_included = true;
+        let db = st.wallet_mut().db_mut();
+        db.update_chain_tip(height).unwrap();
+        chain::scan_cached_blocks(&network, &block, db, height, &prior, 1).unwrap();
+        let payment = pq_shielded::Payment::without_memo(
+            recipient.parse().unwrap(),
+            Zatoshis::const_from_u64(100_000),
+        );
+        propose(
+            db,
+            &network,
+            account,
+            Request::IronwoodPayment(payment),
+            MIN,
+        )
+        .unwrap()
+    };
+    // The second proposal picks the larger note. Both inputs remain eligible
+    // independently, so ordinary input revalidation cannot catch counter reuse.
+    let first = fund_and_propose(&mut st, 500_000);
+    let second = fund_and_propose(&mut st, 600_000);
+    assert_ne!(first.terms().inputs()[0], second.terms().inputs()[0]);
+    let tree = store_tree(&mut st);
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let history = WalletHistory::restore(st.wallet().db(), NETWORK, birthday).unwrap();
+    let path = st.wallet().conn().path().unwrap().to_owned();
+    let mut sender = WalletDb::for_path(path, network, SystemClock, rand_10::rng()).unwrap();
+    let mut winner = None;
+    let result = create_with_before_store(
+        &mut sender,
+        &network,
+        &spending,
+        &first,
+        &tree,
+        &history,
+        || {
+            let db = st.wallet_mut().db_mut();
+            let id = create(db, &network, &spending, &second, &tree, &history).unwrap();
+            winner = Some(id);
+            if mine {
+                let tx = db.get_transaction(id).unwrap().unwrap();
+                let (height, _) = st.generate_next_block_from_tx(1, &tx);
+                st.wallet_mut().update_chain_tip(height).unwrap();
+                st.scan_cached_blocks(height, 1);
+            }
+        },
+    );
+    let id = winner.unwrap();
+    assert!(
+        matches!(result, Err(TransactionError::SenderHistoryPending)),
+        "{result:?}"
+    );
+    let pending = sender.get_unmined_ironwood_spends(account).unwrap();
+    if mine {
+        assert!(pending.is_empty());
+        let fresh = WalletHistory::restore(&sender, NETWORK, birthday).unwrap();
+        create(&mut sender, &network, &spending, &first, &tree, &fresh).unwrap();
+    } else {
+        assert_eq!(pending, [id]);
     }
 }

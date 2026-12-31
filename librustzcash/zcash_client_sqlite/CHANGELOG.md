@@ -9,6 +9,18 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Rescan NU9 blocks that were read without hybrid payloads once sync downloads payloads.
+
+- Show the memo of a hybrid payment that is found after its transaction was saved.
+
+- Hybrid payments reserve the SQLite writer while checking for concurrent scans and sends and saving the transaction.
+
+- Scans recognize Ironwood payments without change even when a mining report or
+  an out-of-order scan has already linked the payment to its inputs.
+
+- Hybrid sends wait for the scanner to confirm a payment or a conflicting spend.
+  Rewinding the confirming block makes the wallet check the payment again.
+
 - Require fresh hybrid payloads for blocks reopened after adding a switched viewing key or discovering more addresses.
 
 - When a newer block was scanned first, rescan it if a later spend link reveals a missing hybrid payment.

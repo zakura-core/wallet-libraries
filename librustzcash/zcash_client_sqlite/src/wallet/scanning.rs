@@ -108,6 +108,35 @@ pub(super) fn queue_hybrid_rescan(
     super::one_time_ivk::queue_rescan(conn, range)
 }
 
+/// Reopen the blocks that some account's hybrid payments could be in, but that were scanned
+/// without the payloads that show them.
+#[cfg(feature = "orchard")]
+pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+) -> Result<(), SqliteClientError> {
+    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
+        return Ok(());
+    };
+    // Without a switched key there is no hybrid address, and the query matches nothing.
+    let heights = conn
+        .prepare_cached(
+            "SELECT b.height FROM blocks b
+             LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
+             WHERE h.height IS NULL AND b.height >= MAX(?1, (
+                 SELECT MIN(a.birthday_height) FROM accounts a
+                 JOIN switched_ironwood_keys k ON k.account_id = a.id))
+             ORDER BY b.height",
+        )?
+        .query_map([u32::from(nu9)], |row| row.get::<_, u32>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for run in heights.chunk_by(|height, next| height + 1 == *next) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        queue_hybrid_rescan(conn, first.into()..BlockHeight::from(last) + 1)?;
+    }
+    Ok(())
+}
+
 /// Reopen only completed ranges beyond the batch that expanded the hybrid address window.
 #[cfg(feature = "orchard")]
 pub(crate) fn rescan_after_address_discovery(

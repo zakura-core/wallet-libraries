@@ -67,17 +67,31 @@ impl<T: WalletWrite> SyncWallet for T {}
 #[cfg(feature = "sync")]
 mod payloads;
 
-/// Options for one wallet's compact sync. Defaults retain the standard shielded request.
+/// Options for one wallet's compact sync.
 #[cfg(feature = "sync")]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SyncOptions {
-    /// Include Ironwood JoinSplit payloads when built with `hybrid-kem`.
-    /// Builds without that feature always use the standard request.
+    /// Download the Ironwood JoinSplit payloads, without which a scan can't find hybrid payments.
+    /// On by default, since any payer may send one to a hybrid address. From NU9 it adds 1,690
+    /// bytes for each JoinSplit output and needs a server that serves payloads.
+    ///
+    /// A wallet that turns this off misses hybrid payments. Turning it on again rescans the
+    /// blocks that were read without payloads. Builds without `orchard` never download them.
     pub ironwood_payloads: bool,
 }
 
-/// Scans the chain until the wallet is up-to-date.
-/// Ranges reaching NU9 require a server that includes unpaired shielded spends.
+#[cfg(feature = "sync")]
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            ironwood_payloads: true,
+        }
+    }
+}
+
+/// Scans the chain until the wallet is up-to-date, with the default [`SyncOptions`].
+/// Ranges reaching NU9 require a server that includes unpaired shielded spends and, in builds
+/// with `orchard`, Ironwood JoinSplit payloads.
 #[cfg(feature = "sync")]
 pub async fn run<P, ChT, CaT, DbT>(
     client: &mut CompactTxStreamerClient<ChT>,
@@ -136,6 +150,13 @@ where
     // 1) Download note commitment tree data from lightwalletd
     // 2) Pass the commitment tree data to the database.
     update_subtree_roots(client, db_data).await?;
+
+    // An earlier sync may have scanned blocks without the payloads that this one downloads.
+    if options.fetch_payloads() {
+        db_data
+            .queue_blocks_without_payloads()
+            .map_err(Error::Wallet)?;
+    }
 
     while running(client, params, db_cache, db_data, batch_size, options).await? {}
 
@@ -212,6 +233,9 @@ where
     // 5) Get the suggested scan ranges from the wallet database
     let mut scan_ranges = db_data.suggest_scan_ranges().map_err(Error::Wallet)?;
 
+    // Whether the server sent every block that was asked for.
+    let mut complete = true;
+
     // Store the handles to cached block deletions (which we spawn into separate
     // tasks to allow us to continue downloading and scanning other ranges).
     let mut block_deletions = vec![];
@@ -225,7 +249,7 @@ where
             Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                 // Download the blocks in `scan_range` into the block source,
                 // overwriting any existing blocks in this range.
-                download_blocks(client, params, db_cache, scan_range, options).await?;
+                complete &= download_blocks(client, params, db_cache, scan_range, options).await?;
 
                 let chain_state =
                     download_chain_state(client, scan_range.block_range().start - 1).await?;
@@ -280,7 +304,7 @@ where
         })
     }) {
         // Download the blocks in `scan_range` into the block source.
-        download_blocks(client, params, db_cache, &scan_range, options).await?;
+        complete &= download_blocks(client, params, db_cache, &scan_range, options).await?;
 
         let chain_state = download_chain_state(client, scan_range.block_range().start - 1).await?;
 
@@ -307,8 +331,10 @@ where
         deletion.await.map_err(Error::Cache)?;
     }
     // Discovering another hybrid address can reopen a range we already visited
-    // at the same or a lower priority. Drain that work before reporting completion.
+    // at the same or a lower priority. Drain that work before reporting completion, unless
+    // the server left blocks out: asking again at once could repeat without end.
     Ok(options.fetch_payloads()
+        && complete
         && !db_data
             .suggest_scan_ranges()
             .map_err(Error::Wallet)?
@@ -417,6 +443,7 @@ where
     Ok(())
 }
 
+/// Returns whether the server sent the whole range.
 #[cfg(feature = "sync")]
 async fn download_blocks<ChT, CaT, DbErr, TrErr>(
     client: &mut CompactTxStreamerClient<ChT>,
@@ -424,7 +451,7 @@ async fn download_blocks<ChT, CaT, DbErr, TrErr>(
     db_cache: &CaT,
     scan_range: &ScanRange,
     options: SyncOptions,
-) -> Result<(), Error<CaT::Error, DbErr, TrErr>>
+) -> Result<bool, Error<CaT::Error, DbErr, TrErr>>
 where
     ChT: GrpcService<TonicBody>,
     ChT::Error: Into<StdError>,
@@ -460,13 +487,14 @@ where
     };
     let stream = client.get_block_range(range).await?.into_inner();
     let compact_blocks = payloads::receive(stream, heights, payloads).await?;
+    let complete = compact_blocks.len() == scan_range.len();
 
     db_cache
         .insert(compact_blocks)
         .await
         .map_err(Error::Cache)?;
 
-    Ok(())
+    Ok(complete)
 }
 
 #[cfg(feature = "sync")]
@@ -747,10 +775,7 @@ impl<CaErr, DbErr, TrErr> From<tonic::Status> for Error<CaErr, DbErr, TrErr> {
     }
 }
 
-#[cfg(all(
-    feature = "sync",
-    any(feature = "hybrid-kem", all(test, feature = "orchard"))
-))]
+#[cfg(all(feature = "sync", feature = "orchard"))]
 fn read_enhancement_transaction(
     params: &impl Parameters,
     bytes: &[u8],
@@ -781,7 +806,7 @@ fn read_enhancement_transaction(
 
 /// Fetch only public enhancement work with GetTransaction, separately from range scanning.
 /// Call this only on a connection authorized to see the public transaction IDs.
-#[cfg(all(feature = "sync", feature = "hybrid-kem"))]
+#[cfg(all(feature = "sync", feature = "orchard"))]
 pub async fn enhance_public<P: Parameters, ChT, D: crate::data_api::enhance_pir::EnhancementStore>(
     client: &mut CompactTxStreamerClient<ChT>,
     params: &P,

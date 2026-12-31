@@ -937,7 +937,16 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     where
         F: FnOnce(&mut WalletDb<SqlTransaction<'_>, &P, &CL, &mut R>) -> Result<A, E>,
     {
-        let tx = self.conn.borrow_mut().transaction()?;
+        self.write_transaction(rusqlite::Connection::transaction, E::from, f)
+    }
+
+    fn write_transaction<A, E>(
+        &mut self,
+        begin: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<rusqlite::Transaction<'_>>,
+        map_error: impl Fn(rusqlite::Error) -> E,
+        f: impl FnOnce(&mut WalletDb<SqlTransaction<'_>, &P, &CL, &mut R>) -> Result<A, E>,
+    ) -> Result<A, E> {
+        let tx = begin(self.conn.borrow_mut()).map_err(&map_error)?;
         #[cfg(feature = "orchard")]
         let session = self.enhance_pir_session.transaction();
         let transparent_session = self.transparent_pir_session.transaction();
@@ -961,7 +970,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             defer_bulk_nullifier_prune: false,
         };
         let result = f(&mut wdb)?;
-        tx.commit()?;
+        tx.commit().map_err(map_error)?;
         #[cfg(feature = "orchard")]
         session.commit();
         transparent_session.commit();
@@ -1753,6 +1762,36 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
             },
         )?;
         rows.collect()
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng>
+    zcash_client_backend::data_api::HybridPaymentStore for WalletDb<C, P, CL, R>
+{
+    fn store_hybrid_payment<
+        T: zcash_client_backend::data_api::HybridPayment<Self::AccountId, Self::Error>,
+    >(
+        &mut self,
+        payment: T,
+    ) -> Result<TxId, T::Error> {
+        self.write_transaction(
+            |conn| conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+            |error| T::wallet_error(error.into()),
+            |writer| payment.store(writer),
+        )
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R>
+    zcash_client_backend::data_api::PendingIronwoodSpends for WalletDb<C, P, CL, R>
+{
+    fn get_unmined_ironwood_spends(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<TxId>, Self::Error> {
+        wallet::orchard::get_unmined_ironwood_spends(self.conn.borrow(), account)
     }
 }
 
@@ -3484,6 +3523,11 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         })
     }
 
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.queue_blocks_without_payloads())
+    }
+
     fn update_chain_tip(
         &mut self,
         tip_height: BlockHeight,
@@ -3842,12 +3886,14 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
 
         #[cfg(feature = "orchard")]
         if let Some(scan) = blocks.first().and_then(|block| block.hybrid_scan()) {
-            if self.get_max_height_hash()? != scan.tip
-                || self.get_switched_ironwood_keys()? != scan.keys
-                || self.hybrid_address_counts()? != scan.issued
+            // Without a key the scan looked for no hybrid payment, so its tip doesn't matter.
+            if self.get_switched_ironwood_keys()? != scan.keys
                 || self
                     .get_block_hash(from_state.block_height())?
                     .is_some_and(|hash| hash != from_state.block_hash())
+                || !scan.keys.is_empty()
+                    && (self.get_max_height_hash()? != scan.tip
+                        || self.hybrid_address_counts()? != scan.issued)
             {
                 return Err(SqliteClientError::BadAccountData(
                     "Chain, keys or issued addresses changed during scanning. Retry the range."
@@ -3925,6 +3971,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             )?;
         }
         #[cfg(feature = "orchard")]
+        for (txid, height, ..) in &compact {
+            self.read_saved_memos(*txid, *height)?;
+        }
+        #[cfg(feature = "orchard")]
         for (txid, height, hash, bytes) in compact {
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",
@@ -3950,6 +4000,42 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                 &sessions,
                 &mined,
                 wallet::one_time_ivk::unix_now(&self.clock),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fills in the memos of notes that a scan found in a transaction that was already saved, as
+    /// a rescan with hybrid payloads does. The wallet never asks for a saved transaction again.
+    #[cfg(feature = "orchard")]
+    fn read_saved_memos(&self, txid: TxId, height: BlockHeight) -> Result<(), SqliteClientError> {
+        let missing: bool = self.conn.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ironwood_received_notes n
+             JOIN transactions t ON t.id_tx = n.transaction_id
+             WHERE t.txid = ?1 AND t.raw IS NOT NULL
+             AND n.memo IS NULL AND n.one_time_key_id IS NULL)",
+            [txid.as_ref()],
+            |row| row.get(0),
+        )?;
+        if !missing {
+            return Ok(());
+        }
+        let Some(tx) = self.get_transaction(txid)? else {
+            return Ok(());
+        };
+        use zcash_client_backend::pq_shielded::hybrid_ironwood::saved_memos;
+        for (account, index, memo) in saved_memos(&self.params, self, height, &tx)? {
+            self.conn.0.execute(
+                "UPDATE ironwood_received_notes SET memo = ?1
+                 WHERE memo IS NULL AND one_time_key_id IS NULL AND action_index = ?2
+                 AND account_id = (SELECT id FROM accounts WHERE uuid = ?3)
+                 AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?4)",
+                rusqlite::params![
+                    wallet::encoding::memo_repr(Some(&memo)),
+                    i64::try_from(index).expect("an output index fits i64"),
+                    account.0,
+                    txid.as_ref()
+                ],
             )?;
         }
         Ok(())
@@ -4174,6 +4260,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             }
         }
         Ok(addresses)
+    }
+
+    #[cfg(feature = "orchard")]
+    fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params)
     }
 
     fn update_chain_tip(

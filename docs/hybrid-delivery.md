@@ -4,7 +4,8 @@ This document says how two wallets pay each other on NU9 with notes that are enc
 ECDH and ML-KEM-1024. It exists to test that separately written wallets can do so, and that this
 needs no change to consensus.
 
-**Experimental.** Enable `hybrid-kem` to opt in on Mainnet, Testnet or Regtest.
+**Experimental.** Every wallet built with `orchard` finds hybrid payments, on Mainnet, Testnet or
+Regtest. Enable `hybrid-kem` to issue hybrid addresses or pay them.
 The typecode is provisional and addresses may change without a migration.
 
 It starts from the drafts
@@ -163,7 +164,7 @@ len(raw) = 1,612
 Payers get addresses of the external scope. Change goes to the internal address at index 0.
 
 Use a shielded-only Revision 2 [Unified Address](https://zips.z.cash/zip-0316) with
-one receiver and no metadata. Both wallets must opt into the `hybrid-kem` feature
+one receiver and no metadata. Wallets that issue or pay it must enable the `hybrid-kem` feature
 (`PQHybridIronwood`, provisional receiver typecode `0x05`). This assignment is temporary. The receiver data is exactly the raw bytes
 above. The typecode and length use CompactSize, so the inline item starts with
 `05 FD 4C 06`. Use ZIP 316 padding, F4Jumble and Bech32m with the network's

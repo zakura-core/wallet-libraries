@@ -9,6 +9,13 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A rescan that reaches a block replaced by a reorg reports `ScanError::PrevHashMismatch`, so the
+  caller rewinds. Before, storing the block failed.
+
+- Hybrid payment creation rechecks sender history and inputs in the same write transaction that saves the payment. Custom stores must implement `HybridPaymentStore`.
+
+- Compact scans include Ironwood spends without a paired output in the wallet's spend journal.
+
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
@@ -19,9 +26,18 @@ and this library adheres to Rust's notion of
 
 - Compact scans with hybrid support track validated receipts and change alongside other Ironwood notes.
 
-- `sync::run_with_options` can request complete Ironwood JoinSplit payloads
-  with `hybrid-kem`. Ordinary sync keeps the default shielded request.
-  All ranges reaching NU9 require server support for unpaired shielded spends.
+- Every wallet built with `orchard` finds hybrid Ironwood payments. Only wallets that
+  issue hybrid addresses or pay them need the `hybrid-kem` feature. Others refuse to pay one.
+- From NU9, `sync::run` downloads Ironwood JoinSplit payloads (1,690 bytes per output) and
+  requires a server that serves them and unpaired shielded spends. Set
+  `SyncOptions::ironwood_payloads` to false in `sync::run_with_options` to skip the payloads
+  and miss hybrid payments.
+- `WalletWrite::queue_blocks_without_payloads` queues the blocks that a wallet read without
+  payloads. Sync calls it, so hybrid payments in those blocks are found. The default does nothing.
+  Apps with their own scan loop must call it and scan blocks that include payloads. Until the
+  rescan ends, the fully scanned height is lower and PQ shielded sends return `NotScanned`.
+- `pq_shielded::hybrid_ironwood::saved_memos` reads the memos of a transaction that the wallet
+  already holds, so a store can fill them in without asking a server.
 
 - Hybrid trackers recover payments in chain order. Tagged scans must fetch spends of
   wallet notes even when no tag matches. Each channel and the change sequence retain up to
@@ -30,7 +46,7 @@ and this library adheres to Rust's notion of
 - Hybrid watchers request a standalone receiver when importing an incoming key.
 - Hybrid wallets use Common's shared note delivery and delegated external viewing key derivation.
   Reissue experimental receiving addresses. Both receiving and change keys now use 11-byte ZIP 32 indices.
-- Hybrid receivers use provisional typecode 0x05 with the hybrid-kem feature in shielded-only Revision 2 Unified
+- Hybrid receivers use provisional typecode 0x05 with the orchard feature in shielded-only Revision 2 Unified
   Addresses on Mainnet, Testnet and Regtest. Earlier prototype addresses must be reissued.
 - Scans and `decrypt_and_store_transaction` find the Ironwood notes at an
   account's addresses that commit to a Bonsai public key.
