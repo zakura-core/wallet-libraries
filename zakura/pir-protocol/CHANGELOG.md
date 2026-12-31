@@ -5,7 +5,8 @@
 ### Added
 
 - `discovery`, behind the `discovery` feature: the map, tables and outputs of version 2 of the
-  payment discovery protocol.
+  payment discovery protocol. Maps and chunks are limited to 4 MiB. The parser verifies the
+  inline chunk digest and checks the total output count as older chunks are read.
 - Oversized recovery heads are reported as unsupported.
 - `recovery_witness`, behind the `recovery-witness` feature: the table of note group rows that
   recovery witness PIR serves, its manifest, table ID and session file, and with `native` its P8

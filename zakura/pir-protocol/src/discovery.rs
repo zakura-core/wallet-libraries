@@ -7,7 +7,7 @@
 //!
 //! wallet-pir's `ironwood-shared` builds the tables and defines these formats.
 use crate::native::{NativeSetup, P8};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The protocol that this client speaks. Version 1 placed outputs by their whole tag, so most of
@@ -63,6 +63,10 @@ fn check(holds: bool, rule: &'static str) -> Result<(), Invalid> {
 mod hex32 {
     use serde::{Deserialize, Deserializer, de::Error};
 
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(bytes))
+    }
+
     pub fn parse<E: Error>(text: &str) -> Result<[u8; 32], E> {
         let mut bytes = [0; 32];
         hex::decode_to_slice(text, &mut bytes).map_err(E::custom)?;
@@ -84,7 +88,7 @@ mod hex32 {
 }
 
 /// One table of a span.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Table {
     /// Which part of the span's tags it has.
     pub bucket: u32,
@@ -105,8 +109,16 @@ pub struct Table {
     pub session_id: [u8; 32],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Open,
+    Closed,
+    Final,
+}
+
 /// A range of blocks with the tables of its outputs.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Span {
     /// Its position in the chain of spans.
     pub epoch_id: u32,
@@ -123,12 +135,16 @@ pub struct Span {
     /// The digest of that file.
     #[serde(with = "hex32")]
     pub spill_sha256: [u8; 32],
+    state: State,
     /// How many parts its tags are split into.
     pub n_buckets: u32,
     /// What decides the part.
     pub scope_seed: u32,
     /// By bucket, then segment.
     pub tables: Vec<Table>,
+    // Carry the remaining count backwards as the client reads older chunks.
+    #[serde(skip)]
+    entries_before: u64,
 }
 
 /// The public list of what a server has.
@@ -146,6 +162,10 @@ pub struct Map {
     /// The hash of that block.
     #[serde(with = "hex32")]
     pub anchor_hash: [u8; 32],
+    total_entries_count: u64,
+    chunk_size: u32,
+    chunks_count: u32,
+    tail_chunk_id: Option<u32>,
     /// The digest of each chunk of 256 spans.
     #[serde(with = "hex32::list")]
     pub chunk_sha256s: Vec<[u8; 32]>,
@@ -153,20 +173,23 @@ pub struct Map {
     pub epochs: Vec<Span>,
 }
 
-#[derive(Deserialize)]
-struct Chunk {
+// Field order here and in Span and Table matches wallet-pir's canonical JSON.
+#[derive(Deserialize, Serialize)]
+struct Chunk<E> {
     protocol: String,
     #[serde(with = "hex32")]
     genesis_hash: [u8; 32],
     chunk_id: u32,
-    epochs: Vec<Span>,
+    chunk_size: u32,
+    epochs: E,
 }
 
 impl Map {
     /// Reads a map of the network with this genesis block, for a wallet that asks for blocks from
-    /// `first` on.
+    /// `first` on. Checks the inline chunk against the map, not against the chain.
     pub fn parse(bytes: &[u8], genesis: &[u8; 32], first: u32) -> Result<Self, Invalid> {
-        let map: Self =
+        check(bytes.len() <= MAX_MAP_BYTES, "map size")?;
+        let mut map: Self =
             serde_json::from_slice(bytes).map_err(|_| Invalid::Malformed("not a map"))?;
         if map.protocol != PROTOCOL || map.profile != PROFILE {
             return Err(Invalid::Version);
@@ -174,50 +197,95 @@ impl Map {
         if map.genesis_hash != *genesis || map.activation_height > first {
             return Err(Invalid::Coverage);
         }
+        check(
+            map.chunk_size == CHUNK_SPANS && map.chunk_sha256s.len() == map.chunks_count as usize,
+            "chunk layout",
+        )?;
         if map.anchor_height < map.activation_height {
             check(
-                map.epochs.is_empty() && map.chunk_sha256s.is_empty(),
+                map.epochs.is_empty()
+                    && map.chunk_sha256s.is_empty()
+                    && map.tail_chunk_id.is_none()
+                    && map.total_entries_count == 0,
                 "spans before activation",
             )?;
             return Ok(map);
         }
         let last = (map.epochs.last()).ok_or(Invalid::Malformed("no spans"))?;
         check(last.end_height == map.anchor_height, "last span")?;
-        let tail = u32::try_from(map.chunk_sha256s.len())
-            .ok()
-            .and_then(|chunks| chunks.checked_sub(1))
+        let tail = map
+            .chunks_count
+            .checked_sub(1)
             .ok_or(Invalid::Malformed("no chunks"))?;
-        map.check_chunk(tail, &map.epochs)?;
+        check(map.tail_chunk_id == Some(tail), "tail chunk number")?;
+        Self::check_chunk(
+            &map.genesis_hash,
+            map.activation_height,
+            tail,
+            &mut map.epochs,
+            map.total_entries_count,
+        )?;
+        let chunk = Chunk {
+            protocol: map.protocol.clone(),
+            genesis_hash: map.genesis_hash,
+            chunk_id: tail,
+            chunk_size: map.chunk_size,
+            epochs: &map.epochs,
+        };
+        let encoded =
+            serde_json::to_vec(&chunk).map_err(|_| Invalid::Malformed("tail encoding"))?;
+        check(
+            map.chunk_sha256s[tail as usize] == <[u8; 32]>::from(Sha256::digest(encoded)),
+            "tail chunk digest",
+        )?;
         Ok(map)
     }
 
-    /// Reads the chunk before the last one that has spans before those of `later`.
+    /// Reads the chunk immediately before `later`, the first span of the next validated
+    /// chunk. Reaching chunk zero checks the total across the entire map.
     pub fn parse_chunk(&self, id: u32, bytes: &[u8], later: &Span) -> Result<Vec<Span>, Invalid> {
+        check(bytes.len() <= MAX_MAP_BYTES, "chunk size")?;
         let digest = self.chunk_sha256s.get(id as usize);
         check(
             digest == Some(&Sha256::digest(bytes).into()),
             "chunk digest",
         )?;
-        let chunk: Chunk =
+        let mut chunk: Chunk<Vec<Span>> =
             serde_json::from_slice(bytes).map_err(|_| Invalid::Malformed("not a chunk"))?;
         if chunk.protocol != PROTOCOL {
             return Err(Invalid::Version);
         }
         check(
-            chunk.genesis_hash == self.genesis_hash && chunk.chunk_id == id,
+            chunk.genesis_hash == self.genesis_hash
+                && chunk.chunk_id == id
+                && chunk.chunk_size == CHUNK_SPANS,
             "another chunk",
         )?;
-        self.check_chunk(id, &chunk.epochs)?;
+        Self::check_chunk(
+            &self.genesis_hash,
+            self.activation_height,
+            id,
+            &mut chunk.epochs,
+            later.entries_before,
+        )?;
         let last = chunk.epochs.last().map(|span| span.end_height);
         check(
             chunk.epochs.len() == CHUNK_SPANS as usize
+                && chunk.epochs.last().and_then(|s| s.epoch_id.checked_add(1))
+                    == Some(later.epoch_id)
                 && last.and_then(|end| end.checked_add(1)) == Some(later.start_height),
             "gap between chunks",
         )?;
         Ok(chunk.epochs)
     }
 
-    fn check_chunk(&self, id: u32, spans: &[Span]) -> Result<(), Invalid> {
+    fn check_chunk(
+        genesis: &[u8; 32],
+        activation_height: u32,
+        id: u32,
+        spans: &mut [Span],
+        mut remaining: u64,
+    ) -> Result<(), Invalid> {
         check(
             !spans.is_empty() && spans.len() <= CHUNK_SPANS as usize,
             "chunk length",
@@ -225,13 +293,20 @@ impl Map {
         let first = id.checked_mul(CHUNK_SPANS);
         let first = first.ok_or(Invalid::Malformed("chunk number"))?;
         check(
-            id != 0 || spans[0].start_height == self.activation_height,
+            id != 0 || spans[0].start_height == activation_height,
             "first span",
         )?;
-        for (n, span) in (0u32..).zip(spans) {
+        for (n, span) in (0u32..).zip(spans.iter()) {
             check(Some(span.epoch_id) == first.checked_add(n), "span number")?;
-            span.check(&self.genesis_hash)?;
+            span.check(genesis)?;
         }
+        for span in spans.iter_mut().rev() {
+            remaining = remaining
+                .checked_sub(u64::from(span.entries_count))
+                .ok_or(Invalid::Malformed("map total"))?;
+            span.entries_before = remaining;
+        }
+        check(id != 0 || remaining == 0, "map total")?;
         let joined = spans
             .windows(2)
             .all(|pair| pair[0].end_height.checked_add(1) == Some(pair[1].start_height));
