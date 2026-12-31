@@ -67,6 +67,8 @@ pub(crate) use recovery::{clear_pending_pages, truncate_recovery};
 pub(crate) use snapshot::ledger_snapshot;
 #[cfg(feature = "transparent-inputs")]
 use transactions::atomically;
+#[cfg(feature = "orchard")]
+pub(crate) use transactions::in_transaction;
 pub(crate) use transactions::with_read_snapshot;
 
 #[cfg(all(test, feature = "transparent-inputs"))]

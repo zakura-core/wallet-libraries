@@ -1,5 +1,9 @@
 //! Hybrid receipts in the ordinary block scanner.
-use super::{single_note::fund_wallet, *};
+use super::{
+    sequences::{account_keys, reopen},
+    single_note::fund_wallet,
+    *,
+};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use transparent::bundle::OutPoint;
 use zcash_client_backend::pq_shielded::hybrid_ironwood::{
@@ -540,6 +544,39 @@ async fn mixed_receipt_uses_one_public_download_and_keeps_both_notes() {
     let count:u32=st.wallet().conn().query_row("SELECT COUNT(*) FROM ironwood_received_notes n JOIN transactions t ON n.transaction_id=t.id_tx WHERE t.txid=?1",
         [id.as_ref()],|row|row.get(0)).unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn a_single_public_response_checks_the_transaction_and_current_route() {
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::{
+        EnhancementError, apply_public_transaction,
+    };
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let (other, _) = payment_pair(&st, 2);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let context = db.public_context(id).unwrap().unwrap();
+    assert!(matches!(
+        apply_public_transaction(&params, NETWORK, db, id, &context, &other),
+        Err(EnhancementError::Mismatch(_))
+    ));
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    assert!(!apply_public_transaction(&params, NETWORK, db, id, &context, &tx).unwrap());
+    assert!(db.get_transaction(id).unwrap().is_none());
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    assert!(apply_public_transaction(&params, NETWORK, db, id, &context, &tx).unwrap());
+    assert_eq!(
+        db.get_memo(NoteId::new(id, ShieldedPool::Ironwood, 0))
+            .unwrap(),
+        Some("hybrid".parse::<Memo>().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -1592,6 +1629,10 @@ fn hybrid_creation_requires_known_sender_history_only_for_hybrid_outputs() {
     assert!(history.sender_ready(account));
     let tree = store_tree(&mut st);
     let db = st.wallet_mut().db_mut();
+    // Hybrid delivery encrypts every payment for the sender too.
+    let hidden = proposal.clone().unreadable_by_sender();
+    let refused = create(db, &network, &spending, &hidden, &tree, &history);
+    assert!(matches!(refused, Err(TransactionError::Invalid(_))));
     let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
     assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
     let restarted = WalletHistory::restore(db, NETWORK, birthday).unwrap();
@@ -1888,4 +1929,202 @@ fn concurrent_payment(mine: bool) {
     } else {
         assert_eq!(pending, [id]);
     }
+}
+
+/// The blocks so far, each with the state of the chain before it.
+type Chain = Vec<(chain::ChainState, CompactBlock)>;
+
+/// Mines a block with `tx`, or an empty one.
+fn mine(st: &mut Wallet, chain: &mut Chain, tx: Option<&Transaction>) {
+    let genesis = || chain::ChainState::empty((ACTIVATION - 1).into(), BlockHash([0; 32]));
+    let last = st.latest_cached_block();
+    let before = last.map_or_else(genesis, |block| block.chain_state().clone());
+    let height = match tx {
+        Some(tx) => st.generate_next_block_from_tx(1, tx).0,
+        None => st.generate_empty_block().0,
+    };
+    let mut block = blocks_at(st, height.into());
+    block.ironwood_opaque_payloads_included = u32::from(height) >= ACTIVATION + 3;
+    chain.push((before, block));
+}
+
+/// Reads the blocks that the wallet doesn't have yet, then the full transactions that it asks for.
+async fn sync(st: &mut Wallet, chain: &Chain, bodies: &[Transaction]) {
+    let network = *st.network();
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let read = db.get_max_height_hash().unwrap().map(|(height, _)| height);
+    db.update_chain_tip(chain.last().unwrap().1.height())
+        .unwrap();
+    for (before, block) in chain {
+        let height = block.height();
+        if read.is_none_or(|read| height > read) {
+            let block = Blocks(vec![block.clone()], || {});
+            chain::scan_cached_blocks(&network, &block, db, height, before, 1).unwrap();
+        }
+    }
+    let fetch = async |id, _| bodies.iter().find(|tx| tx.txid() == id).cloned().ok_or(id);
+    while enhance_public(&network, NETWORK, db, fetch).await.unwrap() > 0 {}
+}
+
+/// Pays someone at the same Ironwood address with hybrid encryption, with ECDH alone, and with
+/// hybrid encryption again. The sender then loses all but its seed, and pays once more.
+#[tokio::test]
+async fn a_sender_restored_from_its_seed_continues_with_the_same_recipient() {
+    use orchard::circuit::ironwood_joinsplit::BonsaiJoinSplitKey;
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::{AccountTracker, TAG_LEN};
+    use zcash_client_sqlite::wallet::history::TransactionSummary;
+    use zcash_primitives::transaction::v7::pq_shielded::Verifier;
+
+    const PAID: u64 = 100_000;
+    const FEE: u64 = 64_000;
+    const FUNDS: u64 = 1_000_000;
+    let (mut chain, mut bodies) = (vec![], vec![]);
+    let mut st = wallet_with_factory(TestDbFactory::file_backed());
+    store_switched_key(&mut st);
+    let (network, spending) = (*st.network(), keys(&st));
+
+    // The recipient is another account, which the sender's wallet doesn't have.
+    let mut recipient = wallet();
+    let (account, _) = recipient.create_account_from_test_seed("recipient");
+    let key = account_keys(&st, 1).payment_viewing_key().unwrap();
+    let db = recipient.wallet_mut().db_mut();
+    db.set_switched_ironwood_key(account, &key).unwrap();
+    let view = ViewingKey::new(key);
+    let hybrid = view
+        .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true);
+    let ordinary = UnifiedAddress::from_receivers(Some(*hybrid.ironwood()), None, None, None, None)
+        .unwrap()
+        .to_zcash_address(network.network_type());
+
+    for _ in 0..3 {
+        mine(&mut st, &mut chain, None);
+    }
+    let own = ViewingKey::new(spending.payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External);
+    let output = |to, value, seed| Output {
+        to,
+        value,
+        seed: [seed; 32],
+        memo: "funds",
+        delivery: Delivery::Regular,
+        damage: false,
+    };
+    let other = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External);
+    let (funding, _) = joinsplit(
+        [1, 2].map(|b| orchard::note::Nullifier::from_bytes(&[b; 32]).unwrap()),
+        [output(&own, FUNDS, 1), output(&other, 1, 2)],
+        &orchard::keys::OutgoingViewingKey::from([9; 32]),
+        ACTIVATION + 100,
+        &mut rand_10::rng(),
+    );
+    mine(&mut st, &mut chain, Some(&funding));
+    bodies.push(funding);
+    sync(&mut st, &chain, &bodies).await;
+
+    let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
+    let send = |st: &mut Wallet, to: Option<&Address>, text: &str| {
+        let tree = store_tree(st);
+        let db = st.wallet_mut().db_mut();
+        let account = db.get_account_ids().unwrap()[0];
+        let address = to.map_or(ordinary.clone(), |to| {
+            to.encode(network.network_type()).parse().unwrap()
+        });
+        let (value, text) = (Zatoshis::const_from_u64(PAID), memo(text));
+        let payment =
+            pq_shielded::Payment::new(address, Some(value), Some(text), None, None, vec![]);
+        let request = Request::IronwoodPayment(payment.unwrap());
+        let proposal = propose(db, &network, account, request, MIN).unwrap();
+        let id = if to.is_some() {
+            let birthday = db.get_account_birthday(account).unwrap();
+            let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+            create(db, &network, &spending, &proposal, &tree, &history)
+        } else {
+            pq_shielded::create(db, &network, &spending, &proposal, Some(&tree), None)
+        };
+        let tx = db.get_transaction(id.unwrap()).unwrap().unwrap();
+        assert!(tx.verify_pq_shielded(Verifier::IronwoodPayment {
+            two: Some(&verifier),
+            five: None,
+        }));
+        tx
+    };
+    let balance = |st: &Wallet| {
+        let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
+        let (_, balance) = summary.account_balances().iter().next().unwrap();
+        u64::from(balance.switched_ironwood_balance().total())
+    };
+    let history = |st: &Wallet| {
+        let db = st.wallet().db();
+        let account = db.get_account_ids().unwrap()[0];
+        let rows = db.transaction_history_summaries(account).unwrap();
+        let shown = |row: &TransactionSummary| (row.txid, row.total_received, row.total_spent);
+        rows.iter().map(shown).collect::<Vec<_>>()
+    };
+
+    for (to, text) in [(Some(&hybrid), "first"), (None, "second")] {
+        let tx = send(&mut st, to, text);
+        mine(&mut st, &mut chain, Some(&tx));
+        bodies.push(tx);
+        sync(&mut st, &chain, &bodies).await;
+    }
+    let third = send(&mut st, Some(&hybrid), "third");
+    // After a restart the sender still knows that this payment isn't mined.
+    reopen(&mut st);
+    let account = st.test_account().unwrap().id();
+    let pending = st.wallet().db().get_unmined_ironwood_spends(account);
+    assert_eq!(pending.unwrap(), [third.txid()]);
+    mine(&mut st, &mut chain, Some(&third));
+    bodies.push(third);
+    sync(&mut st, &chain, &bodies).await;
+    assert_eq!(balance(&st), FUNDS - 3 * (PAID + FEE));
+
+    // `st` keeps making the blocks, and now has the database of the restored wallet.
+    let mut lost = wallet();
+    store_switched_key(&mut lost);
+    std::mem::swap(st.wallet_mut(), lost.wallet_mut());
+    sync(&mut st, &chain, &bodies).await;
+    assert_eq!(balance(&st), balance(&lost));
+    assert_eq!(history(&st), history(&lost));
+    let fourth = send(&mut st, Some(&hybrid), "fourth");
+    mine(&mut st, &mut chain, Some(&fourth));
+    bodies.push(fourth);
+    sync(&mut st, &chain, &bodies).await;
+    assert_eq!(balance(&st), FUNDS - 4 * (PAID + FEE));
+
+    // The recipient finds every payment.
+    sync(&mut recipient, &chain, &bodies).await;
+    let conn = recipient.wallet().conn();
+    let mut query = conn
+        .prepare(
+            "SELECT n.value, n.memo FROM ironwood_received_notes n
+             JOIN transactions t ON t.id_tx = n.transaction_id
+             WHERE n.switched_recipient IS NOT NULL ORDER BY t.mined_height",
+        )
+        .unwrap();
+    let found: Vec<(u64, Vec<u8>)> = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected =
+        ["first", "second", "third", "fourth"].map(|text| (PAID, memo(text).as_slice().to_vec()));
+    assert_eq!(found, expected);
+
+    // By tags alone it finds the hybrid ones, since none repeats the tag of an earlier one.
+    let mut tracker = AccountTracker::new(NETWORK, view);
+    let mut tags = std::collections::HashSet::new();
+    let hybrid = bodies.iter().zip(&chain[3..]).filter(|(tx, (_, block))| {
+        let received = tracker.read_tagged(tx).received;
+        for output in &received {
+            let payload = &block.vtx[0].ironwood_opaque_payloads[output.index];
+            assert!(tags.insert(payload[payload.len() - TAG_LEN..].to_vec()));
+        }
+        !received.is_empty()
+    });
+    let hybrid: Vec<_> = hybrid.map(|(tx, _)| tx.txid()).collect();
+    assert_eq!(hybrid, [1, 3, 4].map(|i: usize| bodies[i].txid()));
 }

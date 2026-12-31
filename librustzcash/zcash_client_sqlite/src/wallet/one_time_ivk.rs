@@ -221,7 +221,7 @@ fn register<P: Parameters>(
 
 /// Queues `range` for a forced rescan with historic priority.
 pub(super) fn queue_rescan(
-    conn: &rusqlite::Transaction<'_>,
+    conn: &rusqlite::Connection,
     range: Range<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
     if !range.is_empty() {

@@ -760,8 +760,9 @@ impl<A: Copy> Proven<A> {
     ///
     /// It refuses a transaction that can't be mined any more, because the account has spent one
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
-    /// The wallet must have scanned every block through its current tip, since a new one could
-    /// spend the notes too. If it hasn't, store the same transaction again once it has. The coins
+    /// The wallet must have scanned every block through its current tip, or every one after those
+    /// that the caller of [`Spendable::Checked`] has checked, since a new one could spend the notes
+    /// too. If it hasn't, store the same transaction again once it has. The coins
     /// of [`propose_mixed`](super::propose_mixed) are the caller's to check again.
     ///
     /// Serialize wallet writes during this call, as for [`create`]. Two connections that store
@@ -777,7 +778,7 @@ impl<A: Copy> Proven<A> {
         if height >= Some(tx.expiry_height()) {
             return Err(Error::Invalid("The transaction expired. Review again"));
         }
-        let tip = scanned_tip(db)?;
+        let tip = checked_tip(db, &record.proposal.spendable)?;
         // A rollback takes the block away until the wallet has scanned that height again.
         let block = db.get_block_hash(record.anchor.height.into());
         let block = block.map_err(Error::Wallet)?.ok_or(Error::NotScanned)?;
@@ -958,9 +959,10 @@ mod tests {
             network: MAIN_NETWORK.network_type(),
             recipient: None,
             account: (),
-            confirmations: ConfirmationsPolicy::MIN,
+            spendable: Spendable::Confirmed(ConfirmationsPolicy::MIN),
             locks: LockedInputPolicy::Exclude,
             terms: terms.clone(),
+            readable: true,
         };
         let viewing = keys.viewing_keys().unwrap();
         let made = ironwood_outputs(&MAIN_NETWORK, &proposal, false).unwrap();
