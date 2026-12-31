@@ -7,6 +7,18 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
+  conflicts.
+
+### Added
+
+- `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
+  elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
+  in them and does not mark the block as fully scanned. A store replaces such payloads with
+  `take_payloads` once it has the transaction.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed

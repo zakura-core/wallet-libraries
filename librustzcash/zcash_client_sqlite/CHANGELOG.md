@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
+  payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
+  so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed
