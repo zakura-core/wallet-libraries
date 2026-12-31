@@ -495,31 +495,25 @@ fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
 /// since each of its notes is encrypted for the sender with them.
 #[test]
 fn an_answer_with_other_keys_is_refused_without_change() {
-    // One JoinSplit, and two.
-    for (notes, amount, outputs) in [
-        (1, 380_000, vec![380_000, 0]),
-        (12, 5_808_000, vec![4_808_000, 0, 1_000_000, 0]),
-    ] {
-        let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, notes, false);
-        let network = *st.network();
-        let account = st.test_account().unwrap().id();
-        let request = Request::KeySwitchPayment(paid(&st, amount));
-        let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
-        assert_eq!(proposal.terms().outputs(), outputs);
-        let tree = store_head(&mut st);
-        let draft = draft(st.wallet().db(), &network, None, &proposal, &tree, None).unwrap();
-        let reply = keys(&st).keystone_approval_reply(&draft).unwrap();
-        // The public key, the secret and both, which follow the six bytes that start a reply.
-        let other = stranger(&st).keystone_shares();
-        for swapped in [0..36, 36..68, 0..68] {
-            let mut changed = reply.clone();
-            changed[6..][swapped.clone()].copy_from_slice(&other[swapped]);
-            let refused = draft.read_keystone_approval(&changed).map(|_| ());
-            let why = "The Keystone built another transaction";
-            assert!(matches!(refused, Err(TransactionError::Invalid(e)) if e == why));
-        }
-        assert!(draft.read_keystone_approval(&reply).is_ok());
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    let request = Request::KeySwitchPayment(paid(&st, 380_000));
+    let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+    assert_eq!(proposal.terms().outputs(), [380_000, 0]);
+    let tree = store_head(&mut st);
+    let draft = draft(st.wallet().db(), &network, None, &proposal, &tree, None).unwrap();
+    let reply = keys(&st).keystone_approval_reply(&draft).unwrap();
+    // The public key, the secret and both, which follow the six bytes that start a reply.
+    let other = stranger(&st).keystone_shares();
+    for swapped in [0..36, 36..68, 0..68] {
+        let mut changed = reply.clone();
+        changed[6..][swapped.clone()].copy_from_slice(&other[swapped]);
+        let refused = draft.read_keystone_approval(&changed).map(|_| ());
+        let why = "The Keystone built another transaction";
+        assert!(matches!(refused, Err(TransactionError::Invalid(e)) if e == why));
     }
+    assert!(draft.read_keystone_approval(&reply).is_ok());
 }
 
 /// Storing a key switch records the keys that built it, so they have to be the signer's own.
@@ -626,13 +620,16 @@ fn a_plan_has_every_key_switch_to_come() {
     let planned = plan(&st).unwrap();
     let released: Vec<_> = planned.iter().map(|terms| terms.released()).collect();
     let orchard = |value| Some((Pool::Orchard, value));
-    assert_eq!(released, [orchard(10_000_000), orchard(2_500_000)]);
+    assert_eq!(
+        released,
+        [orchard(5_000_000), orchard(5_000_000), orchard(2_500_000)]
+    );
     let ironwood = OldPool::Ironwood;
     let ironwood = plan_key_switches(st.wallet().db(), &network, account, ironwood, MIN).unwrap();
     let ironwood = ironwood.iter().map(|t| (t.value(), t.released()));
     assert_eq!(
         ironwood.collect::<Vec<_>>(),
-        [(10_400_000, None), (500_000, None)]
+        [(5_400_000, None), (5_000_000, None), (500_000, None)]
     );
     // A new block could spend the notes, and nothing left to move would be the wrong answer.
     let (tip, _) = st.generate_empty_block();
@@ -831,19 +828,19 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
     let orchard = KeySwitchOrchardKey::new().unwrap();
     let two = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
     let five = BonsaiJoinSplitKey::<5>::new().unwrap().into_verifier();
-    // Old notes from each pool, and then new ones, all of the same account. A key switch needs
-    // another proof for the eleventh note of a pool.
+    // Old notes from each pool, and then new ones, all of the same account. A key switch takes
+    // up to ten.
     let withdraw = |st: &Wallet| request(st, Pool::Sapling);
     let orchard_only = |st: &Wallet| request(st, Pool::Orchard);
     let ironwood_only = |st: &Wallet| request(st, Pool::Ironwood);
-    // More than ten of the old notes cover, and more than any five of the new ones.
-    let switch_and_pay = |st: &Wallet| Request::KeySwitchPayment(paid(st, 5_000_000));
+    let switch_and_pay = |st: &Wallet| Request::KeySwitchPayment(paid(st, 4_000_000));
+    // More than any five of the new notes cover.
     let pay = |st: &Wallet| payment(st, 2_530_000);
     for (pool, closed, count, asked) in [
         (Pool::Sapling, 1, 1, withdraw as fn(&Wallet) -> Request),
-        (Pool::Orchard, 11, 1, orchard_only),
-        (Pool::Ironwood, 0, 11, ironwood_only),
-        (Pool::Ironwood, 0, 12, switch_and_pay),
+        (Pool::Orchard, 10, 1, orchard_only),
+        (Pool::Ironwood, 0, 10, ironwood_only),
+        (Pool::Ironwood, 0, 10, switch_and_pay),
         (Pool::Ironwood, 0, PAYMENT_NOTES, pay),
     ] {
         let st = wallet();
@@ -904,14 +901,12 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             let recipients: Vec<_> = requested(&request).iter().map(|r| r.1).collect();
             // Each JoinSplit of a payment pays the address that the user entered.
             match &recipient {
-                Request::KeySwitchPayment(_) => {
-                    assert_eq!(recipients, [to, "padding", to, "change"])
-                }
+                Request::KeySwitchPayment(_) => assert_eq!(recipients, [to, "change"]),
                 Request::IronwoodPayment(_) => {
                     let first = [to, "change", "padding", "padding", "padding"];
                     assert_eq!(recipients, [&first[..], &[to, "padding"]].concat());
                 }
-                _ => assert_eq!(recipients[..2], ["change", "padding"]),
+                _ => assert_eq!(recipients, ["change", "padding"]),
             }
             let reply = keys.keystone_approval_reply(&draft).unwrap();
             // The firmware's tests expect the same: a payment's reply has the public key, and that
@@ -1021,11 +1016,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                     let shown = s.spends().iter().map(|s| u64::from(s.value_balance));
                     shown.collect()
                 });
-                let expected: &[_] = if closed > 0 {
-                    &[3_000_000, 2_500_000]
-                } else {
-                    &[]
-                };
+                let expected: &[_] = if closed > 0 { &[5_000_000] } else { &[] };
                 assert_eq!(shown, expected);
                 // Nodes relay no larger transaction.
                 let mut bytes = vec![];
@@ -1037,8 +1028,8 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                     orchard: &orchard
                 }));
                 if first {
-                    assert_eq!(outputs, [4_808_000, 0, 192_000, 808_000]);
-                    check_who_reads_the_payment(&st, &tx, &keys, outputs, 3);
+                    assert_eq!(outputs, [4_000_000, 880_000]);
+                    check_who_reads_the_payment(&st, &tx, &keys, outputs, 1);
                 }
             }
             Operation::Payment { .. } => {
@@ -1064,7 +1055,7 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
         let held = match pool {
             Pool::Sapling => 0,
             _ if pays => 426_000,
-            _ if first => 808_000,
+            _ if first => 880_000,
             _ => proposal.terms().outputs().iter().sum(),
         };
         let balance = |st: &Wallet| {
