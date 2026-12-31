@@ -78,6 +78,10 @@ Receiver and Recovery witness share the query server's preparation of byte-row t
 which the SQLite wallet implements with its `recovery-trees` and `orchard` features. See
 [Recovery witness PIR](recovery-witness-pir.md).
 
+Discovery finds hybrid payments by their tags. The formats of its map, tables and outputs are in the
+protocol's `discovery`. wallet-pir's `ironwood-shared` builds and serves the tables, and both
+repositories test against the same frozen map.
+
 Transparent and Receiver share their directory primitives. The protocol's `directory`
 module holds choice tables, bucket rows and tag salts, and the publisher's holds
 two-choice placement and its checks. Each format passes its own domains, keys, seed
