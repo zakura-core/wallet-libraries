@@ -15,6 +15,7 @@ use super::{
     },
     *,
 };
+use incrementalmerkletree::{Hashable, Position, frontier::Frontier};
 use orchard::{keys::FullViewingKey, note::Nullifier, tree::MerkleHashOrchard};
 use proptest::{prelude::*, test_runner::TestRunner};
 use rand::{Rng, RngCore};
@@ -26,8 +27,8 @@ use transparent::{
 use zakura_pq_keys::SeedPqSigner;
 use zcash_client_backend::{
     data_api::{
-        HybridAddressStore, HybridHistory,
-        chain::{ChainState, scan_cached_blocks},
+        HybridAddressStore, HybridHistory, WalletCommitmentTrees,
+        chain::{ChainState, CommitmentTreeRoot, scan_cached_blocks},
         enhance_pir::EnhancementMode,
         testing::{NoteCommitments, TestFvk, TestRng},
         transparent_ledger::{
@@ -57,6 +58,8 @@ use zcash_primitives::transaction::{Transaction, TxId};
 use zcash_protocol::ShieldedPool;
 use zip32::Scope;
 
+/// How many notes fill a section of the Ironwood tree.
+const SECTION: u64 = 1 << 16;
 /// How many blocks can hold payments from before NU9.
 const LEGACY_BLOCKS: u32 = 8;
 const NU9: u32 = ACTIVATION + LEGACY_BLOCKS;
@@ -303,14 +306,6 @@ struct Expected {
 }
 
 impl Chain {
-    fn new() -> Self {
-        let tip = ChainState::empty((ACTIVATION - 1).into(), BlockHash([0; 32]));
-        Self {
-            blocks: vec![],
-            tip,
-        }
-    }
-
     fn height(&self) -> u32 {
         self.tip.block_height().into()
     }
@@ -449,6 +444,17 @@ struct Seen {
 /// encryption of a payment changes its ID.
 type History = [Vec<(TransactionSummary, AccountActivity)>; 2];
 
+/// Opens the wallet's database file again, as a restarted app does.
+pub(super) fn reopen(st: &mut Wallet) {
+    let network = *st.network();
+    let path = st.wallet().conn().path().unwrap().to_owned();
+    let clock = FixedClock::new(std::time::SystemTime::UNIX_EPOCH);
+    let mut db = WalletDb::for_path(path, network, clock, TestRng::seed_from_u64(1)).unwrap();
+    db.set_transparent_ledger_mode(Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    *st.wallet_mut().db_mut() = db;
+}
+
 /// A wallet with two accounts, and what the test has given it so far.
 struct App {
     st: Wallet,
@@ -463,7 +469,11 @@ struct App {
 
 impl App {
     fn new(factory: TestDbFactory) -> Self {
-        let mut st = wallet_before_nu9(factory, LEGACY_BLOCKS);
+        Self::starting(factory, None)
+    }
+
+    fn starting(factory: TestDbFactory, start: Option<ChainState>) -> Self {
+        let mut st = wallet_before_nu9(factory, LEGACY_BLOCKS, start);
         let first = st.test_account().unwrap().clone();
         let (second, usk) = st.create_account_from_test_seed("second");
         let accounts = [first.id(), second];
@@ -489,13 +499,7 @@ impl App {
     }
 
     fn restart(&mut self) {
-        let network = *self.st.network();
-        let path = self.st.wallet().conn().path().unwrap().to_owned();
-        let clock = FixedClock::new(std::time::SystemTime::UNIX_EPOCH);
-        let mut db = WalletDb::for_path(path, network, clock, TestRng::seed_from_u64(1)).unwrap();
-        db.set_transparent_ledger_mode(Public);
-        db.set_enhancement_mode(EnhancementMode::Standard);
-        *self.st.wallet_mut().db_mut() = db;
+        reopen(&mut self.st);
     }
 
     /// Goes back to `to`, or as sync does, to a block at or before it that the wallet picks.
@@ -953,7 +957,7 @@ impl App {
     }
 }
 
-fn account_keys(st: &Wallet, index: usize) -> SpendingKeys {
+pub(super) fn account_keys(st: &Wallet, index: usize) -> SpendingKeys {
     let account = zip32::AccountId::try_from(index as u32).unwrap();
     let seed = st.test_seed().unwrap().expose_secret();
     SpendingKeys::from_seed(st.network(), seed, account).unwrap()
@@ -986,13 +990,20 @@ struct World {
 
 impl World {
     fn new(seed: u64, all_regular: bool) -> Self {
-        let app = App::new(TestDbFactory::file_backed());
+        Self::starting(seed, all_regular, None)
+    }
+
+    fn starting(seed: u64, all_regular: bool, start: Option<ChainState>) -> Self {
+        let app = App::starting(TestDbFactory::file_backed(), start.clone());
         let [first, second] = [0, 1].map(|index| account_keys(&app.st, index));
         let views = [first, second, stranger(&app.st)]
             .map(|keys| ViewingKey::new(keys.payment_viewing_key().unwrap()));
         let funding = mixed_payment_funding(LEGACY_BLOCKS as usize * 8);
         let mut world = Self {
-            chain: Chain::new(),
+            chain: Chain {
+                blocks: vec![],
+                tip: start.unwrap_or_else(chain_start),
+            },
             app,
             waiting: vec![],
             mixed_funding: funding.txid(),
@@ -1443,7 +1454,7 @@ async fn check_case(case: &Case) {
     );
 
     // The seed alone restores what is within reach of the addresses paid before. In any order it
-    // finds at least that, since a newly found address makes it read the later blocks again.
+    // finds at least that, since it reads again what a newly found address may bring within reach.
     let mut seed_only = App::new(TestDbFactory::default());
     let tip = chain.height().into();
     seed_only.st.wallet_mut().update_chain_tip(tip).unwrap();
@@ -1700,6 +1711,98 @@ fn a_restore_finds_a_payment_between_two_to_an_earlier_address() {
             assert!(notes.contains_key(&id), "{id:?} is missing");
         }
     }
+}
+
+/// The same must hold if the app gives out the early address while the restore is still reading.
+/// The payment to it then adds no address, so finding it doesn't bring back the late payment.
+#[test]
+fn an_address_issued_during_a_restore_hides_no_payment() {
+    let mut world = World::new(0, false);
+    world.issued[0] = 11;
+    let early = pay_address(&mut world, 0);
+    let late = pay_address(&mut world, 10);
+    let (chain, tip) = (&world.chain, world.chain.height());
+    let mut restored = App::new(TestDbFactory::default());
+    let account = restored.accounts[0];
+    let db = restored.st.wallet_mut().db_mut();
+    db.update_chain_tip(tip.into()).unwrap();
+    restored.scan_blocks(chain, tip..tip + 1, true);
+    let db = restored.st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 1).unwrap();
+
+    let rng = &mut world.scan_rng;
+    restored.scan(chain, Order::NewestFirst, true, 1_000, rng);
+    assert!(restored.up_to_date(chain));
+    let notes = restored.notes();
+    assert!(notes.contains_key(&early) && notes.contains_key(&late));
+
+    // Once it has read everything, a new address needs no block again.
+    let db = restored.st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 20).unwrap();
+    assert!(restored.up_to_date(chain));
+}
+
+/// The start of a chain on which this many payments fill the first section of the Ironwood tree.
+/// The wallet reads the blocks after a full section first, and can spend their notes early.
+fn before_a_full_section(payments: u64) -> ChainState {
+    let empty = chain_start();
+    let filler = MerkleHashOrchard::empty_leaf();
+    let position = Position::from(SECTION - 2 * payments - 1);
+    let ommers = vec![filler; position.past_ommer_count().into()];
+    ChainState::new(
+        empty.block_height(),
+        empty.block_hash(),
+        empty.final_sapling_tree().clone(),
+        empty.final_orchard_tree().clone(),
+        Frontier::from_parts(position, filler, ommers).unwrap(),
+    )
+}
+
+/// The app gives out an address while a restore is still reading older blocks. The newest blocks
+/// are read again before those, so the wallet can soon spend the notes in them again.
+#[test]
+fn an_address_issued_during_a_restore_soon_gives_back_the_newest_notes() {
+    let start = Some(before_a_full_section(2));
+    let mut world = World::starting(0, false, start.clone());
+    world.issued[0] = WINDOW;
+    pay_address(&mut world, 0);
+    pay_address(&mut world, 1);
+    let full = &world.chain.tip;
+    let tree = full.final_ironwood_tree();
+    assert_eq!(tree.tree_size(), SECTION);
+    let root = tree.value().unwrap().root(Some(16.into()));
+    let section = CommitmentTreeRoot::from_parts(full.block_height(), root);
+    pay_address(&mut world, 2);
+    for _ in 0..3 {
+        world.mine();
+    }
+
+    let chain = &world.chain;
+    let mut restored = App::starting(TestDbFactory::default(), start);
+    let account = restored.accounts[0];
+    let db = restored.st.wallet_mut();
+    db.put_ironwood_subtree_roots(0, &[section]).unwrap();
+    db.update_chain_tip(chain.height().into()).unwrap();
+    let read_most_urgent = |restored: &mut App| {
+        let ranges = restored.st.wallet().suggest_scan_ranges().unwrap();
+        let blocks = ranges[0].block_range();
+        restored.scan_blocks(chain, blocks.start.into()..blocks.end.into(), true);
+    };
+    let spendable = |restored: &App| *restored.balances(account).last().unwrap();
+    read_most_urgent(&mut restored);
+    assert_eq!(spendable(&restored), 50_000);
+
+    let db = restored.st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 5).unwrap();
+    assert_eq!(spendable(&restored), 0);
+    read_most_urgent(&mut restored);
+    assert_eq!(spendable(&restored), 50_000);
+    assert!(!restored.up_to_date(chain));
+
+    let rng = &mut world.scan_rng;
+    restored.scan(chain, Order::OldestFirst, true, 1_000, rng);
+    assert!(restored.up_to_date(chain));
+    assert_eq!(spendable(&restored), 150_000);
 }
 
 /// A wallet that has read only the newest blocks can go back to a block before them and then read

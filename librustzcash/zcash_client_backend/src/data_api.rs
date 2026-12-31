@@ -2104,6 +2104,10 @@ pub trait HybridAddressStore: WalletRead {
 
     /// Persist at least this many addresses before handing one out, or restore
     /// a trusted backup before replay. A smaller count must never shrink the range.
+    ///
+    /// If this raises the count while blocks are still unread, the scanned blocks above the lowest
+    /// of them must be queued again. A payment that is still unread may bring a later one within
+    /// reach, and with the count already raised, finding it no longer shows that.
     fn retain_hybrid_addresses(
         &mut self,
         account: Self::AccountId,

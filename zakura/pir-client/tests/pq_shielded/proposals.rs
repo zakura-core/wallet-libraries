@@ -16,14 +16,17 @@ use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead, WalletWrite,
-        testing::{AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState},
+        chain::ChainState,
+        testing::{
+            AddressType, FakeCompactOutput, InitialChainState, IronwoodFvk, TestBuilder, TestState,
+        },
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
         Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
-        Proposal, Request, ReviewedTerms, SpendingKeys, ViewingKeys, largest_key_switch_payment,
-        largest_payment, plan_sapling_withdrawals, plan_shielding, propose, propose_max_payment,
-        propose_mixed, propose_payment,
+        Proposal, Request, ReviewedTerms, Spendable, SpendingKeys, ViewingKeys,
+        largest_key_switch_payment, largest_payment, plan_sapling_withdrawals, plan_shielding,
+        propose, propose_max_payment, propose_mixed, propose_payment,
     },
     pq_transparent::PqTransparentReceiver,
     wallet::NoteId,
@@ -106,13 +109,18 @@ fn wallet() -> Wallet {
 }
 
 fn wallet_with_factory(factory: TestDbFactory) -> Wallet {
-    wallet_before_nu9(factory, 3)
+    wallet_before_nu9(factory, 3, None)
 }
 
-/// A wallet that starts this many blocks before NU9.
-fn wallet_before_nu9(factory: TestDbFactory, blocks: u32) -> Wallet {
+/// The chain before the first block of a test wallet, with empty trees.
+fn chain_start() -> ChainState {
+    ChainState::empty((ACTIVATION - 1).into(), BlockHash([0; 32]))
+}
+
+/// A wallet that starts this many blocks before NU9, after `start` if the trees aren't empty then.
+fn wallet_before_nu9(factory: TestDbFactory, blocks: u32, start: Option<ChainState>) -> Wallet {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
-    TestBuilder::new()
+    let builder = TestBuilder::new()
         .with_network(LocalNetwork {
             nu7: activation,
             nu8: activation,
@@ -120,9 +128,19 @@ fn wallet_before_nu9(factory: TestDbFactory, blocks: u32) -> Wallet {
             ..TestBuilder::<(), ()>::DEFAULT_NETWORK
         })
         .with_data_store_factory(factory)
-        .with_block_cache(BlockCache::new())
-        .with_account_from_sapling_activation(BlockHash([0; 32]))
-        .build()
+        .with_block_cache(BlockCache::new());
+    match start {
+        None => builder.with_account_from_sapling_activation(BlockHash([0; 32])),
+        // This also gives the wallet a checkpoint of its trees, which others get from a scan.
+        Some(chain_state) => builder
+            .with_initial_chain_state(|_, _| InitialChainState {
+                chain_state,
+                prior_sapling_roots: vec![],
+                prior_orchard_roots: vec![],
+            })
+            .with_account_having_current_birthday(),
+    }
+    .build()
 }
 
 #[test]
