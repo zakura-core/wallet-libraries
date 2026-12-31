@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- When an app gives out a hybrid address while the wallet is still restoring, the blocks that it must
+  read again come before older history. Notes in the newest blocks can be spent again sooner.
+
 - Issuing a hybrid address while a wallet restored from its seed is still reading no longer hides a
   payment to a later address. The wallet reads again the blocks above its lowest unread one.
 
