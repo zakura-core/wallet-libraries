@@ -23,7 +23,13 @@ use zakura_pir_protocol::{
 use zakura_pir_query_server::native::{NativePreprocessed, ProfileQueryExt as _};
 use zakura_pir_server_core::native::{byte_columns, prepare_byte_table};
 use zcash_client_backend::{
-    data_api::chain, pq_shielded::hybrid_ironwood::ViewingKey, proto::compact_formats::CompactBlock,
+    data_api::{
+        HybridAddressStore, HybridHistory,
+        chain::{self, error::Error as ChainError},
+    },
+    pq_shielded::hybrid_ironwood::{TagScanError, ViewingKey},
+    proto::compact_formats::CompactBlock,
+    scanning::ScanError,
 };
 use zcash_keys::hybrid::delivery::{Candidate, tags::channel_secret};
 use zcash_primitives::transaction::Transaction;
@@ -433,13 +439,10 @@ async fn a_wallet_finds_a_first_and_a_repeated_payment_and_asks_no_more_than_it_
     let three_rounds = counts([("map", 1), ("setup", 3), ("query", 3 * BATCH)]);
     assert_eq!(host.requests(), three_rounds);
 
-    let mut ordinary = ordinary_blocks(&st, height, 2);
-    for block in &mut ordinary.0 {
-        found.fill(block).unwrap();
-    }
+    let ordinary = ordinary_blocks(&st, height, 2);
     let db = st.wallet_mut().db_mut();
     db.queue_tagged_blocks(&found).unwrap();
-    chain::scan_cached_blocks(&params, &ordinary, db, height, &prior, 2).unwrap();
+    chain::scan_cached_blocks(&params, &found.over(&ordinary), db, height, &prior, 2).unwrap();
     assert_eq!([&first, &second].map(|tx| receipt_count(&st, tx)), [2, 2]);
 
     // The next block has no payment, so the table is the one that it already asked.
@@ -563,4 +566,172 @@ async fn a_wrong_answer_is_refused_and_a_retry_finds_the_payment() {
     host.tamper.set(|_, _| ());
     let found = client.find(st.wallet().db()).await.unwrap().unwrap();
     assert_eq!(found.found(), [height].into());
+}
+
+/// The blocks that a scan is due to read.
+fn queued(st: &Wallet) -> Vec<std::ops::Range<BlockHeight>> {
+    let ranges = st.wallet().suggest_scan_ranges().unwrap();
+    ranges.iter().map(|r| r.block_range().clone()).collect()
+}
+
+fn first_unchecked(st: &Wallet) -> BlockHeight {
+    let db = st.wallet().db();
+    db.first_block_without_hybrid_check().unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn an_answer_about_another_chain_checks_no_block() {
+    let (mut st, tx, height, prior) = paid_wallet();
+    let params = *st.network();
+    // On the server's chain, the block has no payment to this wallet.
+    let start = u32::from(height);
+    let ranges = |outputs| [(start..=start + 1, outputs)];
+    let host = Host::new(Server::new([5; 32], [0xaa; 32], &ranges(vec![])));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    let wrong = client.find(st.wallet().db()).await.unwrap().unwrap();
+    let ordinary = ordinary_blocks(&st, height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&wrong).unwrap();
+    // The scan stops below the block that shows the difference.
+    chain::scan_cached_blocks(&params, &wrong.over(&ordinary), db, height, &prior, 1).unwrap();
+    assert_eq!(first_unchecked(&st), height);
+
+    let between = st.latest_cached_block().unwrap().chain_state().clone();
+    let (next, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    let ordinary = ordinary_blocks(&st, next, 1);
+    let db = st.wallet_mut().db_mut();
+    let source = wrong.over(&ordinary);
+    let result = chain::scan_cached_blocks(&params, &source, db, next, &between, 1);
+    assert!(matches!(
+        result,
+        Err(ChainError::Scan(ScanError::TagAnswer { at_height, error: TagScanError::WrongChain }))
+            if at_height == next
+    ));
+    scan_without_payloads(&mut st, next, 1, &between);
+    assert_eq!(first_unchecked(&st), height);
+
+    let hash = blocks(&st, next, 1).0[0].hash().0;
+    let paid = slots(&blocks(&st, height, 1).0[0]);
+    host.server
+        .replace(Server::new([5; 32], hash, &ranges(paid)));
+    let found = client.find(st.wallet().db()).await.unwrap().unwrap();
+    assert_eq!(found.found(), [height].into());
+    let ordinary = ordinary_blocks(&st, height, 2);
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&found).unwrap();
+    chain::scan_cached_blocks(&params, &found.over(&ordinary), db, height, &prior, 2).unwrap();
+    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_unchecked(&st), next + 1);
+}
+
+#[tokio::test]
+async fn a_new_answer_takes_over_what_an_earlier_one_did_not_finish() {
+    let (mut st, tx, height, prior) = paid_wallet();
+    let params = *st.network();
+    let between = st.latest_cached_block().unwrap().chain_state().clone();
+    let (next, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    let start = u32::from(height);
+    let ranges = [(start..=start + 1, slots(&blocks(&st, height, 1).0[0]))];
+    let server = |hash| Server::new([5; 32], hash, &ranges);
+    let hash = blocks(&st, next, 1).0[0].hash().0;
+    let host = Host::new(server(hash));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    // The wallet closes after the first of two blocks.
+    let found = client.find(st.wallet().db()).await.unwrap().unwrap();
+    let ordinary = ordinary_blocks(&st, height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&found).unwrap();
+    chain::scan_cached_blocks(&params, &found.over(&ordinary), db, height, &prior, 1).unwrap();
+    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_unchecked(&st), height);
+
+    // The block with the payment does not have to be read again.
+    let found = client.find(st.wallet().db()).await.unwrap().unwrap();
+    assert_eq!(found.found(), [height].into());
+    st.wallet_mut().queue_tagged_blocks(&found).unwrap();
+    assert_eq!(queued(&st), [next..next + 1]);
+    let ordinary = ordinary_blocks(&st, next, 1);
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&params, &found.over(&ordinary), db, next, &between, 1).unwrap();
+    assert_eq!(first_unchecked(&st), next + 1);
+    assert!(queued(&st).is_empty());
+}
+
+#[tokio::test]
+async fn an_address_that_the_server_was_not_asked_for_leaves_the_block_unchecked() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let account = st.test_account().unwrap().id();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 15);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    scan_without_payloads(&mut st, height, 1, &prior);
+    let before = receipt_count(&st, &tx);
+    let start = u32::from(height);
+    let block = blocks(&st, height, 1).0.remove(0);
+    let ranges = [(start..=start, slots(&block))];
+    let host = Host::new(Server::new([5; 32], block.hash().0, &ranges));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    let old = client.find(st.wallet().db()).await.unwrap().unwrap();
+    assert!(old.found().is_empty());
+
+    // A backup says that the wallet gave out more addresses.
+    let db = st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 16).unwrap();
+    db.queue_tagged_blocks(&old).unwrap();
+    assert!(queued(&st).is_empty());
+    let ordinary = ordinary_blocks(&st, height, 1);
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&params, &old.over(&ordinary), db, height, &prior, 1).unwrap();
+    assert_eq!(first_unchecked(&st), height);
+
+    let found = client.find(st.wallet().db()).await.unwrap().unwrap();
+    assert_eq!(found.found(), [height].into());
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&found).unwrap();
+    chain::scan_cached_blocks(&params, &found.over(&ordinary), db, height, &prior, 1).unwrap();
+    assert_eq!(receipt_count(&st, &tx), before + 1);
+    assert_eq!(first_unchecked(&st), height + 1);
+}
+
+#[test]
+fn a_block_that_withholds_a_payload_is_refused() {
+    let (mut st, _, height, prior) = paid_wallet();
+    let params = *st.network();
+    let mut withheld = blocks(&st, height, 1);
+    assert!(withheld.0[0].ironwood_opaque_payloads_included);
+    withheld.0[0].vtx[0].ironwood_opaque_payloads[0].clear();
+    let db = st.wallet_mut().db_mut();
+    db.queue_blocks_without_payloads().unwrap();
+    let result = chain::scan_cached_blocks(&params, &withheld, db, height, &prior, 1);
+    assert!(matches!(
+        result,
+        Err(ChainError::Scan(ScanError::EncodingInvalid { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn a_bad_entry_does_not_show_which_row_the_wallet_read() {
+    let (st, _, height, _) = paid_wallet();
+    let start = u32::from(height);
+    let block = blocks(&st, height, 1).0.remove(0);
+    let mut paid = slots(&block);
+    // The row of the wallet's tag has an output from outside the span.
+    for slot in &mut paid {
+        slot[PAYLOAD_BYTES..PAYLOAD_BYTES + 4].copy_from_slice(&(start + 1).to_le_bytes());
+    }
+    let host = Host::new(Server::new(
+        [5; 32],
+        block.hash().0,
+        &[(start..=start, paid)],
+    ));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    let result = client.find(st.wallet().db()).await;
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert_eq!(host.requests()["query"], BATCH);
 }

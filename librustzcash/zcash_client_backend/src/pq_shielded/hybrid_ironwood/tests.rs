@@ -1116,6 +1116,11 @@ fn indexed(block: &CompactBlock) -> Vec<TaggedOutput> {
     outputs.collect()
 }
 
+/// A tag scan of one account from block 1 on.
+fn tag_scan(account: usize, key: ViewingKey) -> TagScan<usize> {
+    TagScan::from_parts(1.into(), vec![(account, AccountTracker::new(NETWORK, key))])
+}
+
 /// Asks a server for every lookup until an answer adds no more of them.
 fn ask(wallet: &mut TagScan<usize>, index: &[TaggedOutput]) -> Vec<TaggedOutput> {
     let (mut asked, mut ours) = (BTreeSet::new(), vec![]);
@@ -1127,7 +1132,7 @@ fn ask(wallet: &mut TagScan<usize>, index: &[TaggedOutput]) -> Vec<TaggedOutput>
         let answers = index
             .iter()
             .filter(|o| next.contains(&tags::lookup(&o.tag())));
-        ours.extend(answers.filter(|o| wallet.read(o)).cloned());
+        ours.extend(answers.filter(|o| wallet.read((*o).clone())).cloned());
         asked.extend(next);
     }
 }
@@ -1146,21 +1151,20 @@ fn an_answer_that_its_block_does_not_confirm_is_refused() {
     bare.ironwood_opaque_payloads_included = false;
     let mut filled = full.clone();
     filled.vtx[0].ironwood_opaque_payloads[1].clear();
-    let height = BlockHeight::from(5);
     let fill = |last: u32, hash, output: TaggedOutput| {
-        let mut block = bare.clone();
-        TaggedBlocks::new(1.into(), (last.into(), BlockHash(hash)), [output])
-            .fill(&mut block)
-            .map(|()| block)
+        TaggedBlocks::unread(1.into(), (last.into(), BlockHash(hash)), [output]).fill(&bare)
     };
     // The payload that nobody asked for stays unknown.
-    assert_eq!(fill(5, [5; 32], output.clone()), Ok(filled));
+    assert_eq!(fill(5, [5; 32], output.clone()), Ok(Some(filled)));
     assert_eq!(
         fill(5, [6; 32], output.clone()),
-        Err(TagScanError::WrongChain(height))
+        Err(TagScanError::WrongChain)
     );
-    // A block past the last one that the server knows stays without payloads.
-    assert_eq!(fill(4, [4; 32], output.clone()), Ok(bare.clone()));
+    // The answer says nothing about a block past the last one that the server knows, and a block
+    // with its payloads shows more.
+    assert_eq!(fill(4, [4; 32], output.clone()), Ok(None));
+    let answered = TaggedBlocks::unread(1.into(), (5.into(), BlockHash([5; 32])), [output.clone()]);
+    assert_eq!(answered.fill(&full), Ok(None));
 
     // Neither a wrong place nor a wrong field gets through, and a damaged output does not open.
     let damage: [fn(&mut TaggedOutput); 7] = [
@@ -1181,19 +1185,35 @@ fn an_answer_that_its_block_does_not_confirm_is_refused() {
         damage(&mut bad);
         // The block has no payload to compare, but only outputs that open are placed.
         if n < 6 {
-            assert_eq!(
-                fill(9, [9; 32], bad.clone()),
-                Err(TagScanError::Mismatch(height))
-            );
+            assert_eq!(fill(9, [9; 32], bad.clone()), Err(TagScanError::Mismatch));
         }
         if n >= 2 {
-            assert!(!TagScan::of(NETWORK, 2, account(2)).read(&bad));
+            assert!(!tag_scan(2, account(2)).read(bad));
         }
     }
-    assert!(TagScan::of(NETWORK, 2, account(2)).read(&output));
-    let answered = TaggedBlocks::new(1.into(), (height, BlockHash([5; 32])), [output]);
-    assert_eq!(
-        answered.fill(&mut full.clone()),
-        Err(TagScanError::HasPayloads(height))
-    );
+    assert!(tag_scan(2, account(2)).read(output));
+}
+
+#[test]
+fn an_answer_covers_only_the_keys_and_addresses_that_it_was_asked_for() {
+    let mut rng = StdRng::seed_from_u64(73);
+    let mut sender = AccountTracker::new(NETWORK, account(1));
+    let to = account(2).receiver_at(7u32, Scope::External);
+    let other = Pay::Today(*to.ironwood(), 1);
+    let tx = pay(&mut sender, vec![vec![Pay::Hybrid(to, 7), other]], &mut rng);
+    let mut scan = tag_scan(2, account(2));
+    assert!(scan.read(indexed(&compact_block(5, &tx)).remove(0)));
+    let answered = scan.answered((9.into(), BlockHash([9; 32])));
+    let covers = |keys: &[usize], issued: u32, from: u32| {
+        let key = |n: &usize| (*n, account(*n as u8).payment_viewing_key().clone());
+        let issued = keys.iter().map(|n| (*n, issued)).collect();
+        answered.covers(&keys.iter().map(key).collect(), &issued, from.into())
+    };
+    assert!(covers(&[2], 10, 1));
+    assert!(!covers(&[2], 11, 1));
+    // The payment to address 7 made it ask for the 10 addresses after that one, but not before.
+    assert!(!covers(&[2], 11, 5));
+    assert!(covers(&[2], 18, 6));
+    assert!(!covers(&[2], 19, 6));
+    assert!(!covers(&[2, 3], 0, 1));
 }

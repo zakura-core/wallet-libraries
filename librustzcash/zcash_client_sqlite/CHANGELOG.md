@@ -40,7 +40,8 @@ and this library adheres to Rust's notion of
 ### Added
 
 - The wallet remembers which blocks it checked for hybrid payments only by tag, and reads those
-  again once sync downloads payloads.
+  again once sync downloads payloads. Such a check counts once the wallet has the last block that
+  the tag server answered for.
 
 - Store recovered Ironwood sends without inventing a destination or replacing an address saved when the payment was created.
 

@@ -1121,6 +1121,7 @@ mod tests {
             db::INDEX_ADDRESSES_INDICES,
             db::INDEX_ADDRESSES_PUBKEYS,
             db::INDEX_ADDRESSES_T_INDICES,
+            db::INDEX_HYBRID_SCANNED_AWAITS,
             db::INDEX_IRONWOOD_ONE_TIME_OPERATIONS_KEY,
             db::INDEX_IRONWOOD_RNS_NOTE,
             db::INDEX_IRONWOOD_RNS_TX,

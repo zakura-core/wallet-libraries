@@ -29,7 +29,7 @@ mod tag_scan;
 mod tests;
 mod tracker;
 
-pub use tag_scan::{TagScan, TagScanError, TaggedBlocks, TaggedOutput};
+pub use tag_scan::{TagScan, TagScanError, TaggedBlocks, TaggedOutput, TaggedSource};
 pub use tags::{Lookup, TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
 

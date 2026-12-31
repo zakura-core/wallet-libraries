@@ -2117,7 +2117,9 @@ pub trait HybridHistory: HybridAddressStore {
     /// Whether the hybrid scan covers the account from activation or birthday through the tip.
     ///
     /// A wallet that finds payments `by_tag` is a few blocks behind the tip, like its server. The
-    /// last blocks may then be unchecked, if none of them has a transaction of the account.
+    /// last blocks may then be unchecked, if none of them has a transaction of the account and
+    /// none is below [`AccountBirthday::recover_until`]: a restored wallet can't tell that a
+    /// transaction there is its own.
     fn hybrid_coverage(&self, account: Self::AccountId, by_tag: bool) -> Result<bool, Self::Error>;
     /// Each relevant compact transaction with its height and whether it spent a note from this
     /// account. Payloads that the wallet does not know are empty.
@@ -3025,8 +3027,9 @@ pub struct HybridScan<A> {
 pub enum PayloadCheck {
     /// Not at all, or without a payload that the wallet needs.
     Unchecked,
-    /// By tag: the wallet asked for its own payloads and does not know the others.
-    ByTag,
+    /// By tag: the wallet asked for its own payloads and does not know the others. The answer is
+    /// about the chain that ends in this block, so the check counts once the wallet has that one.
+    ByTag(BlockHeight, BlockHash),
     /// By trying every payload of the block, even if it has none.
     Complete,
 }
@@ -4089,9 +4092,12 @@ pub trait WalletWrite:
     }
 
     /// Queues the blocks that a tag server answered for, except those that were checked before
-    /// and in which it found nothing now.
+    /// and in which it found nothing new. It queues nothing if the wallet got a key or issued an
+    /// address that the server was not asked for.
     ///
-    /// Call it before the sync that scans blocks with these answers.
+    /// Call it before the sync that scans blocks with [`TaggedBlocks::over`].
+    ///
+    /// [`TaggedBlocks::over`]: crate::pq_shielded::hybrid_ironwood::TaggedBlocks::over
     #[cfg(feature = "orchard")]
     fn queue_tagged_blocks(
         &mut self,

@@ -1734,12 +1734,17 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         if first > tip {
             return Ok(true);
         }
-        // A transaction of the account in an unchecked block can have used counters.
+        // A transaction of the account in an unchecked block can have used counters. A restored
+        // wallet may not see that one is its own, so it has no such allowance for the blocks
+        // from before it was restored.
         let last_unknown: Option<u32> = self.conn.borrow().query_row(
             "SELECT MAX(b.height) FROM blocks b
              LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
+                 AND h.awaits_height IS NULL AND (h.every_payload OR ?5)
              WHERE b.height BETWEEN ?1 AND ?2 AND h.height IS NULL AND (
-                 b.height <= ?3 OR EXISTS (
+                 b.height <= ?3
+                 OR b.height < (SELECT recover_until_height FROM accounts WHERE uuid = ?4)
+                 OR EXISTS (
                      SELECT 1 FROM transactions t
                      JOIN ironwood_received_note_spends s ON s.transaction_id = t.id_tx
                      JOIN ironwood_received_notes n ON n.id = s.ironwood_received_note_id
@@ -1750,6 +1755,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
                 u32::from(tip),
                 u32::from(tip).saturating_sub(if by_tag { TAG_SERVER_DELAY } else { 0 }),
                 id.0,
+                by_tag,
             ],
             |row| row.get(0),
         )?;
@@ -3972,12 +3978,12 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         let covered: Vec<_> = blocks
             .iter()
             .filter_map(|block| {
-                let every_payload = match block.payload_check() {
+                let awaits = match block.payload_check() {
                     PayloadCheck::Unchecked => return None,
-                    PayloadCheck::ByTag => false,
-                    PayloadCheck::Complete => true,
+                    PayloadCheck::ByTag(height, hash) => Some((height, hash)),
+                    PayloadCheck::Complete => None,
                 };
-                Some((block.height(), block.block_hash(), every_payload))
+                Some((block.height(), block.block_hash(), awaits))
             })
             .collect();
         let scanned_block_identities: Vec<_> = blocks
@@ -4005,14 +4011,22 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         .map_err(SqliteClientError::from)?;
 
         #[cfg(feature = "orchard")]
-        for (height, hash, every_payload) in covered {
-            self.conn.0.execute(
-                "INSERT INTO hybrid_scanned_blocks (height, block_hash, every_payload)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(height) DO UPDATE
-                 SET block_hash = excluded.block_hash, every_payload = excluded.every_payload",
-                rusqlite::params![u32::from(height), hash.0, every_payload],
-            )?;
+        {
+            for (height, hash, awaits) in covered {
+                self.conn.0.execute(
+                    "INSERT OR REPLACE INTO hybrid_scanned_blocks
+                     (height, block_hash, every_payload, awaits_height, awaits_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        u32::from(height),
+                        hash.0,
+                        awaits.is_none(),
+                        awaits.map(|(height, _)| u32::from(height)),
+                        awaits.map(|(_, hash)| hash.0),
+                    ],
+                )?;
+            }
+            wallet::scanning::confirm_tag_checks(self.conn.0)?;
         }
         #[cfg(feature = "orchard")]
         for (txid, height, ..) in &compact {
@@ -4311,7 +4325,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
 
     #[cfg(feature = "orchard")]
     fn queue_blocks_without_payloads(&mut self) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params, None)
+        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params)
     }
 
     #[cfg(feature = "orchard")]
@@ -4319,7 +4333,14 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         answered: &TaggedBlocks,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::scanning::queue_blocks_without_payloads(self.conn.0, &self.params, Some(answered))
+        if !answered.covers(
+            &self.get_switched_ironwood_keys()?,
+            &self.hybrid_address_counts()?,
+            answered.first(),
+        ) {
+            return Ok(());
+        }
+        wallet::scanning::queue_tagged_blocks(self.conn.0, &self.params, answered)
     }
 
     fn update_chain_tip(

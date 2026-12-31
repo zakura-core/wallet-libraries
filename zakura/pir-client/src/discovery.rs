@@ -6,10 +6,9 @@
 //! or watches many tags.
 //!
 //! What the server returns is untrusted. The wallet opens the outputs with its keys, and
-//! [`TaggedBlocks::fill`] checks them against ordinary compact blocks. A server can still hide a
-//! payment.
+//! the scanner checks them against ordinary compact blocks. A server can still hide a payment.
 use crate::native::{P8, ProfileClientExt as _};
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use futures_util::{StreamExt as _, stream};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use rand::{Rng as _, rngs::OsRng};
 use sha2::{Digest as _, Sha256};
@@ -103,7 +102,8 @@ impl<T: Transport> Client<T> {
     /// Looks for the wallet's payments in every block that the server has and that the wallet
     /// did not check yet. Returns `None` if the wallet has no hybrid address.
     ///
-    /// Then queue the blocks that [`TaggedBlocks`] is about and scan them with it.
+    /// Then queue the blocks that [`TaggedBlocks`] is about and scan them through
+    /// [`TaggedBlocks::over`].
     pub async fn find<D: HybridHistory>(
         &mut self,
         db: &D,
@@ -112,9 +112,10 @@ impl<T: Transport> Client<T> {
         D::AccountId: Copy + Eq + Hash,
     {
         let resumed = TagScan::resume(db, self.network).map_err(Error::Wallet)?;
-        let Some((mut scan, first)) = resumed else {
+        let Some(mut scan) = resumed else {
             return Ok(None);
         };
+        let first = scan.first();
         let map = self.get("/map", MAX_MAP_BYTES).await?;
         let map = Map::parse(&map, self.network.genesis())?;
         if map.activation_height > first.into() {
@@ -127,17 +128,15 @@ impl<T: Transport> Client<T> {
         }
 
         let mut spans = self.spans(&map, first.into()).await?;
-        let mut ours = vec![];
         for span in &mut spans {
-            self.search(span, first.into(), &mut scan, &mut ours)
-                .await?;
+            self.search(span, first.into(), &mut scan).await?;
         }
         let current: BTreeSet<_> = spans
             .iter()
             .flat_map(|span| span.tables.iter().map(|table| table.session_id))
             .collect();
         self.answers.retain(|table, _| current.contains(table));
-        Ok(Some(TaggedBlocks::new(first, last, ours)))
+        Ok(Some(scan.answered(last)))
     }
 
     /// The spans with blocks from `first` on.
@@ -166,7 +165,6 @@ impl<T: Transport> Client<T> {
         span: &Span,
         first: u32,
         scan: &mut TagScan<A>,
-        ours: &mut Vec<TaggedOutput>,
     ) -> Result<(), Failure<T, E>> {
         if span.entries_count == 0 {
             return Ok(());
@@ -195,10 +193,7 @@ impl<T: Transport> Client<T> {
                 if entry.height < first || !lookups.contains(&entry.lookup()) || !read.insert(at) {
                     continue;
                 }
-                let output = tagged_output(entry)?;
-                if scan.read(&output) {
-                    ours.push(output);
-                }
+                scan.read(tagged_output(entry)?);
             }
             if scan.lookups().is_subset(&lookups) {
                 return Ok(());
@@ -260,8 +255,11 @@ impl<T: Transport> Client<T> {
                 Ok::<_, Failure<T, E>>(span.read_row(&row)?)
             })
             .buffer_unordered(REQUESTS)
-            .try_collect()
-            .await?;
+            .collect()
+            .await;
+        // All queries of a batch go out, so that a server can't put a bad entry in one row and see
+        // from an early stop that the wallet read it.
+        let replies: Vec<_> = replies.into_iter().collect::<Result<_, _>>()?;
 
         let answers = self.answers.entry(table.session_id).or_default();
         let ours = |entry: &Entry| new.contains(&entry.lookup());

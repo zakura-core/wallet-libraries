@@ -1,10 +1,10 @@
 //! Find hybrid payments by their tags, without the payloads of everyone else's.
 //!
 //! A server indexes the tags of all outputs and answers for one lookup at a time without learning
-//! which. [`TagScan`] says which lookups to ask for and reads the outputs that come back.
-//! [`TaggedBlocks`] then puts their payloads into ordinary compact blocks, for the ordinary
-//! scanner to read. Neither talks to a server.
-use std::collections::{BTreeMap, BTreeSet};
+//! which. [`TagScan`] says which lookups to ask for and reads the outputs that come back. The
+//! ordinary scanner then reads ordinary compact blocks with the payloads of [`TaggedBlocks`].
+//! Neither talks to a server.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orchard::{bundle::opaque_payloads::OpaquePayload, note::ExtractedNoteCommitment, note::Rho};
 use zcash_keys::hybrid::delivery::CompactCandidate;
@@ -12,10 +12,16 @@ use zcash_note_encryption::EphemeralKeyBytes;
 use zcash_primitives::block::BlockHash;
 
 use super::{delivery::NoteKey, tags::Lookup, *};
-use crate::{data_api::HybridHistory, proto::compact_formats::CompactBlock};
+use crate::{
+    data_api::{
+        HybridHistory,
+        chain::{BlockSource, error::Error as ChainError},
+    },
+    proto::compact_formats::CompactBlock,
+};
 
 /// An output that a tag server returned, with its place in the chain. It is untrusted until its
-/// block confirms it, see [`TaggedBlocks::fill`].
+/// block confirms it, which the scanner checks.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TaggedOutput {
     /// The height of its block.
@@ -94,51 +100,58 @@ impl TaggedOutput {
 /// The lookups that a wallet watches, over all its accounts. Read outputs in chain order: reading
 /// one can add lookups for the outputs after it.
 pub struct TagScan<A> {
+    first: BlockHeight,
     accounts: Vec<(A, AccountTracker)>,
+    asked: Vec<AskedAddresses>,
+    found: Vec<TaggedOutput>,
 }
 
 impl<A: Copy + Eq + std::hash::Hash> TagScan<A> {
-    /// Continues from the blocks that the wallet has checked. Returns the first block to ask for,
-    /// or `None` if the wallet has nothing to look for.
-    ///
-    /// Ask for every block from there on, also for those that were checked before: they can have
-    /// payments in a channel that an unchecked block opens.
+    /// Continues from the blocks that the wallet has checked. Returns `None` if the wallet has
+    /// nothing to look for.
     pub fn resume<D: HybridHistory<AccountId = A>>(
         db: &D,
         network: Network,
-    ) -> Result<Option<(Self, BlockHeight)>, D::Error> {
+    ) -> Result<Option<Self>, D::Error> {
         let Some(first) = db.first_block_without_hybrid_check()? else {
             return Ok(None);
         };
         let counts = db.hybrid_address_counts()?;
-        let mut scan = Self { accounts: vec![] };
+        let mut accounts = vec![];
         for (account, fvk) in db.get_switched_ironwood_keys()? {
             let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk));
             tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
-            scan.accounts.push((account, tracker));
             for (height, saved, _) in db.hybrid_transactions(account)? {
                 if height < first {
-                    scan.read_saved(account, height, &saved);
+                    for output in TaggedOutput::known(height, &saved) {
+                        tracker.read_compact(&output);
+                    }
                 }
             }
+            accounts.push((account, tracker));
         }
-        Ok(Some((scan, first)))
+        Ok(Some(Self::from_parts(first, accounts)))
     }
 
-    #[cfg(test)]
-    pub(super) fn of(network: Network, account: A, key: ViewingKey) -> Self {
+    pub(super) fn from_parts(first: BlockHeight, accounts: Vec<(A, AccountTracker)>) -> Self {
+        let asked = accounts.iter().map(|(_, tracker)| AskedAddresses {
+            key: tracker.viewing_key().payment_viewing_key().clone(),
+            counts: BTreeMap::from([(first, tracker.watched_addresses())]),
+        });
         Self {
-            accounts: vec![(account, AccountTracker::new(network, key))],
+            first,
+            asked: asked.collect(),
+            accounts,
+            found: vec![],
         }
     }
 
-    /// Continues the channels of an account from a transaction that the wallet saved.
-    pub(super) fn read_saved(&mut self, account: A, height: BlockHeight, saved: &CompactTx) {
-        for (_, tracker) in self.accounts.iter_mut().filter(|(id, _)| *id == account) {
-            for output in TaggedOutput::known(height, saved) {
-                tracker.read_compact(&output);
-            }
-        }
+    /// The first block to ask for.
+    ///
+    /// Ask for every block from there on, also for those that were checked before: they can have
+    /// payments in a channel that an unchecked block opens.
+    pub fn first(&self) -> BlockHeight {
+        self.first
     }
 
     /// The lookups to ask for. They come sorted, which says nothing about their meaning.
@@ -147,93 +160,153 @@ impl<A: Copy + Eq + std::hash::Hash> TagScan<A> {
         trackers.flat_map(|(_, t)| t.lookups()).collect()
     }
 
-    /// Reads an output that a server returned. Returns whether it is a payment to the wallet.
-    /// Anyone can copy the tag of a first payment, so an output that is not is no error.
-    pub fn read(&mut self, output: &TaggedOutput) -> bool {
-        // Two accounts never expect the same tag for one output, but nothing depends on that.
-        let trackers = self.accounts.iter_mut();
-        trackers.fold(false, |ours, (_, t)| t.read_compact(output) | ours)
+    /// Reads an output that a server returned, and keeps it if it is a payment to the wallet.
+    /// Returns whether it is. Anyone can copy the tag of a first payment, so an output that is
+    /// not is no error.
+    pub fn read(&mut self, output: TaggedOutput) -> bool {
+        let mut ours = false;
+        for ((_, tracker), asked) in self.accounts.iter_mut().zip(&mut self.asked) {
+            // Two accounts never expect the same tag for one output, but nothing depends on that.
+            if tracker.read_compact(&output) {
+                ours = true;
+                asked
+                    .counts
+                    .insert(output.height + 1, tracker.watched_addresses());
+            }
+        }
+        if ours {
+            self.found.push(output);
+        }
+        ours
+    }
+
+    /// The result for the blocks up to `last`, if every lookup was answered for all of them. A
+    /// lookup that came from an output only has to be answered from the block of that output on.
+    pub fn answered(self, last: (BlockHeight, BlockHash)) -> TaggedBlocks {
+        let outputs = self.found.into_iter();
+        TaggedBlocks {
+            first: self.first,
+            last,
+            asked: self.asked,
+            outputs: outputs
+                .map(|o| ((o.height, o.tx_index, o.output_index), o))
+                .collect(),
+        }
     }
 }
 
-/// Why the outputs of a tag server can't be used.
+/// How many external addresses of an account a server was asked for.
+struct AskedAddresses {
+    key: orchard::keys::FullViewingKey,
+    /// The number from each of these blocks on.
+    counts: BTreeMap<BlockHeight, u32>,
+}
+
+/// Why the outputs of a tag server can't be used. Ask again, or ask another server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagScanError {
     /// The server follows another chain than the block source.
-    WrongChain(BlockHeight),
+    WrongChain,
     /// The server returned an output that its block does not have.
-    Mismatch(BlockHeight),
-    /// The block already has payloads.
-    HasPayloads(BlockHeight),
+    Mismatch,
 }
 
 impl fmt::Display for TagScanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::WrongChain(h) => write!(f, "The tag server has another block at height {h}"),
-            Self::Mismatch(h) => write!(f, "The tag server disagrees with the block at height {h}"),
-            Self::HasPayloads(h) => write!(f, "The block at height {h} already has payloads"),
-        }
+        f.write_str(match self {
+            Self::WrongChain => "the tag server has another block there",
+            Self::Mismatch => "the tag server disagrees with the block",
+        })
     }
 }
 
 impl std::error::Error for TagScanError {}
 
 /// The blocks that a tag server answered for, with the wallet's outputs in them.
+///
+/// Pass them to [`WalletWrite::queue_tagged_blocks`], then scan ordinary compact blocks through
+/// [`Self::over`].
+///
+/// [`WalletWrite::queue_tagged_blocks`]: crate::data_api::WalletWrite::queue_tagged_blocks
 pub struct TaggedBlocks {
     first: BlockHeight,
-    last: BlockHeight,
-    last_hash: BlockHash,
+    last: (BlockHeight, BlockHash),
+    asked: Vec<AskedAddresses>,
     outputs: BTreeMap<(BlockHeight, u64, usize), TaggedOutput>,
 }
 
 impl TaggedBlocks {
-    /// The blocks `first` to `last`, if every lookup of the wallet was answered for all of them.
-    /// `outputs` are those for which [`TagScan::read`] returned true.
-    pub fn new(
+    /// Outputs that no wallet read.
+    #[cfg(test)]
+    pub(super) fn unread(
         first: BlockHeight,
-        (last, last_hash): (BlockHeight, BlockHash),
+        last: (BlockHeight, BlockHash),
         outputs: impl IntoIterator<Item = TaggedOutput>,
     ) -> Self {
-        let outputs = outputs
-            .into_iter()
-            .map(|o| ((o.height, o.tx_index, o.output_index), o))
-            .collect();
-        Self {
-            first,
-            last,
-            last_hash,
-            outputs,
-        }
+        let mut scan = TagScan::<u32>::from_parts(first, vec![]);
+        scan.found.extend(outputs);
+        scan.answered(last)
+    }
+
+    /// The first block that the server was asked for.
+    pub fn first(&self) -> BlockHeight {
+        self.first
+    }
+
+    /// The last block that the server answered for. The answer is about the chain that ends in it,
+    /// so it says nothing about a block until the wallet knows that this one follows.
+    pub fn last(&self) -> (BlockHeight, BlockHash) {
+        self.last
+    }
+
+    /// The wallet's outputs, in chain order.
+    pub fn outputs(&self) -> impl Iterator<Item = &TaggedOutput> {
+        self.outputs.values()
     }
 
     /// The blocks with payments to the wallet.
     pub fn found(&self) -> BTreeSet<BlockHeight> {
-        self.outputs.keys().map(|(height, ..)| *height).collect()
+        self.outputs().map(|output| output.height).collect()
     }
 
-    /// The last block that the server answered for.
-    pub fn last(&self) -> (BlockHeight, BlockHash) {
-        (self.last, self.last_hash)
+    /// Whether the server was asked for everything that a wallet with these keys and numbers of
+    /// issued addresses looks for from the block `from` on. If not, the wallet got a key or
+    /// issued an address since then, and must ask again.
+    pub fn covers<A: Eq + std::hash::Hash>(
+        &self,
+        keys: &HashMap<A, orchard::keys::FullViewingKey>,
+        issued: &HashMap<A, u32>,
+        from: BlockHeight,
+    ) -> bool {
+        keys.iter().all(|(account, key)| {
+            let issued = issued.get(account).copied().unwrap_or_default();
+            self.asked.iter().any(|asked| {
+                let mut until = asked.counts.range(..=from.max(self.first));
+                asked.key == *key && until.any(|(_, count)| *count >= issued)
+            })
+        })
+    }
+
+    /// Reads the blocks of `source` with these payloads.
+    pub fn over<'a, S>(&'a self, source: &'a S) -> TaggedSource<'a, S> {
+        TaggedSource {
+            source,
+            answered: self,
+        }
     }
 
     /// Puts the payloads of the wallet's outputs into a block that was downloaded without any.
-    /// The other payloads stay empty, and the scanner skips those outputs.
-    ///
-    /// Leaves a block outside the answered range as it is. The wallet then scans it like any block
-    /// without payloads and has to come back to it.
-    pub fn fill(&self, block: &mut CompactBlock) -> Result<(), TagScanError> {
+    /// The other payloads stay empty. Returns `None` for a block that the server did not answer
+    /// for, and for one that has its payloads, which show more.
+    pub(crate) fn fill(&self, block: &CompactBlock) -> Result<Option<CompactBlock>, TagScanError> {
         let height = block.height();
-        if height < self.first || height > self.last {
-            return Ok(());
+        if height < self.first || height > self.last.0 || block.ironwood_opaque_payloads_included {
+            return Ok(None);
         }
-        if height == self.last && block.hash() != self.last_hash {
-            return Err(TagScanError::WrongChain(height));
+        if height == self.last.0 && block.hash() != self.last.1 {
+            return Err(TagScanError::WrongChain);
         }
-        let empty = |tx: &CompactTx| tx.ironwood_opaque_payloads.is_empty();
-        if block.ironwood_opaque_payloads_included || !block.vtx.iter().all(empty) {
-            return Err(TagScanError::HasPayloads(height));
-        }
+        let mut block = block.clone();
         let mut placed = 0;
         for tx in &mut block.vtx {
             if tx.ironwood_bundle_variant != 1 {
@@ -246,15 +319,42 @@ impl TaggedBlocks {
                 };
                 placed += 1;
                 let known = output.payload.as_bytes().to_vec();
-                (output.is_action(action).then_some(known)).ok_or(TagScanError::Mismatch(height))
+                (output.is_action(action).then_some(known)).ok_or(TagScanError::Mismatch)
             });
             tx.ironwood_opaque_payloads = payloads.collect::<Result<_, _>>()?;
         }
         let range = (height, 0, 0)..=(height, u64::MAX, usize::MAX);
         if placed != self.outputs.range(range).count() {
-            return Err(TagScanError::Mismatch(height));
+            return Err(TagScanError::Mismatch);
         }
         block.ironwood_opaque_payloads_included = true;
-        Ok(())
+        Ok(Some(block))
+    }
+}
+
+/// Ordinary compact blocks together with what a tag server answered for them.
+/// See [`TaggedBlocks::over`].
+pub struct TaggedSource<'a, S> {
+    source: &'a S,
+    answered: &'a TaggedBlocks,
+}
+
+impl<S: BlockSource> BlockSource for TaggedSource<'_, S> {
+    type Error = S::Error;
+
+    fn with_blocks<F, WalletErrT>(
+        &self,
+        from_height: Option<BlockHeight>,
+        limit: Option<usize>,
+        with_block: F,
+    ) -> Result<(), ChainError<WalletErrT, Self::Error>>
+    where
+        F: FnMut(&CompactBlock) -> Result<(), ChainError<WalletErrT, Self::Error>>,
+    {
+        self.source.with_blocks(from_height, limit, with_block)
+    }
+
+    fn answered_by_tag(&self) -> Option<&TaggedBlocks> {
+        Some(self.answered)
     }
 }

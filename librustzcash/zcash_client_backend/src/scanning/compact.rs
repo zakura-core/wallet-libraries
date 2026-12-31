@@ -35,9 +35,13 @@ use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::Tx
 #[cfg(feature = "orchard")]
 impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>, (), (), ()> {
     /// Advance each address window in output order before the usual spend and position pass.
+    ///
+    /// With `by_tag`, this wallet asked a tag server for its own payloads, and an empty one is not
+    /// the wallet's. Otherwise the block must have them all.
     pub(crate) fn trial_payloads(
         &mut self,
         block: &CompactBlock,
+        by_tag: bool,
         windows: &mut [(A, crate::pq_shielded::hybrid_ironwood::Trials)],
         discovered: &mut HashMap<A, u32>,
     ) -> Result<(), ScanError> {
@@ -65,8 +69,7 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 .zip(&tx.ironwood_opaque_payloads)
                 .enumerate()
             {
-                // A scan by tags leaves out the payloads of outputs that are not the wallet's.
-                if bytes.is_empty() {
+                if by_tag && bytes.is_empty() {
                     continue;
                 }
                 let payload =

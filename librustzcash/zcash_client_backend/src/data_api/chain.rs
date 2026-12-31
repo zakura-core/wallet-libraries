@@ -237,6 +237,13 @@ pub trait BlockSource {
     ) -> Result<(), error::Error<WalletErrT, Self::Error>>
     where
         F: FnMut(&CompactBlock) -> Result<(), error::Error<WalletErrT, Self::Error>>;
+
+    /// What a tag server answered for these blocks, if the wallet finds its hybrid payments that
+    /// way. Only then can a scan do without the payloads of others.
+    #[cfg(feature = "orchard")]
+    fn answered_by_tag(&self) -> Option<&crate::pq_shielded::hybrid_ironwood::TaggedBlocks> {
+        None
+    }
 }
 
 /// `BlockCache` is a trait that extends `BlockSource` and defines methods for managing
@@ -1153,6 +1160,11 @@ where
         }
         _ => HashMap::new(),
     };
+    // An answer that misses a key or an address leaves its blocks unchecked.
+    #[cfg(feature = "orchard")]
+    let answered = block_source
+        .answered_by_tag()
+        .filter(|answered| answered.covers(&hybrid.keys, &hybrid.issued, from_height));
     #[cfg(feature = "orchard")]
     let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
@@ -1197,6 +1209,18 @@ where
 
             scan_summary.scanned_range.end = block.height() + 1;
             #[cfg(feature = "orchard")]
+            let filled = match answered {
+                Some(answered) => answered.fill(block).map_err(|error| {
+                    Error::Scan(crate::scanning::ScanError::TagAnswer {
+                        at_height: block.height(),
+                        error,
+                    })
+                })?,
+                None => None,
+            };
+            #[cfg(feature = "orchard")]
+            let block = filled.as_ref().unwrap_or(block);
+            #[cfg(feature = "orchard")]
             let mut single;
             #[cfg(feature = "orchard")]
             let active = if block.ironwood_opaque_payloads_included {
@@ -1231,7 +1255,7 @@ where
                         .collect::<Vec<_>>()
                 });
                 batch
-                    .trial_payloads(block, windows, &mut hybrid.discovered)
+                    .trial_payloads(block, filled.is_some(), windows, &mut hybrid.discovered)
                     .map_err(Error::Scan)?;
                 Some(batch)
             } else {
@@ -1270,10 +1294,12 @@ where
                 let every_payload = (block.vtx.iter())
                     .flat_map(|tx| &tx.ironwood_opaque_payloads)
                     .all(|payload| !payload.is_empty());
-                scanned_block.payload_check = match (known.is_empty(), every_payload) {
-                    (false, _) => crate::data_api::PayloadCheck::Unchecked,
-                    (true, false) => crate::data_api::PayloadCheck::ByTag,
-                    (true, true) => crate::data_api::PayloadCheck::Complete,
+                scanned_block.payload_check = match answered.map(|answered| answered.last()) {
+                    _ if !known.is_empty() => crate::data_api::PayloadCheck::Unchecked,
+                    Some((height, hash)) if !every_payload => {
+                        crate::data_api::PayloadCheck::ByTag(height, hash)
+                    }
+                    _ => crate::data_api::PayloadCheck::Complete,
                 };
             }
             for wtx in &scanned_block.transactions {

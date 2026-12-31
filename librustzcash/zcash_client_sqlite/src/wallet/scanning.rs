@@ -26,7 +26,11 @@ use crate::{
 use super::{block_max_scanned, common::table_constants, wallet_birthday};
 
 #[cfg(feature = "orchard")]
-use zcash_client_backend::data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT};
+use zcash_client_backend::{
+    data_api::{IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT},
+    pq_shielded::hybrid_ironwood::{TaggedBlocks, TaggedOutput},
+    proto::compact_formats::CompactTx,
+};
 
 use ScanPriority::*;
 #[cfg(not(feature = "orchard"))]
@@ -139,7 +143,7 @@ pub(crate) fn first_block_without_hybrid_check<P: consensus::Parameters>(
     let mut checked = conn.prepare_cached(
         "SELECT h.height FROM hybrid_scanned_blocks h
          JOIN blocks b ON b.height = h.height AND b.hash = h.block_hash
-         WHERE h.height >= ?1 ORDER BY h.height",
+         WHERE h.height >= ?1 AND h.awaits_height IS NULL ORDER BY h.height",
     )?;
     let mut next = first;
     for height in checked.query_map([u32::from(first)], |row| row.get::<_, u32>(0))? {
@@ -152,15 +156,13 @@ pub(crate) fn first_block_without_hybrid_check<P: consensus::Parameters>(
 }
 
 /// Reopen the blocks that some account's hybrid payments could be in, but that were scanned
-/// without the payloads that show them. With `tags`, only those that a tag server answered for,
-/// and a check by tag is good enough where it found nothing new.
+/// without the payloads that show them.
 #[cfg(feature = "orchard")]
 pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
-    tags: Option<&zcash_client_backend::pq_shielded::hybrid_ironwood::TaggedBlocks>,
 ) -> Result<(), SqliteClientError> {
-    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, params, tags)?)
+    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, params)?)
 }
 
 /// Reopens the blocks at `heights`, which are in order.
@@ -181,39 +183,72 @@ fn queue_hybrid_rescans(
 fn blocks_without_payloads<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
-    tags: Option<&zcash_client_backend::pq_shielded::hybrid_ironwood::TaggedBlocks>,
 ) -> Result<Vec<u32>, SqliteClientError> {
     let Some(first) = first_hybrid_block(conn, params)? else {
         return Ok(vec![]);
     };
+    let heights = conn
+        .prepare_cached(
+            "SELECT b.height FROM blocks b
+             LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
+             WHERE b.height >= ?1 AND (h.height IS NULL OR NOT h.every_payload)
+             ORDER BY b.height",
+        )?
+        .query_map([u32::from(first)], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(heights)
+}
+
+/// The same for the blocks that a tag server answered for. A check by tag is good enough where
+/// the server found nothing new.
+#[cfg(feature = "orchard")]
+pub(crate) fn queue_tagged_blocks<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+    answered: &TaggedBlocks,
+) -> Result<(), SqliteClientError> {
+    let Some(first) = first_hybrid_block(conn, params)? else {
+        return Ok(());
+    };
+    let first = first.max(answered.first());
+    let (last, last_hash) = answered.last();
+    let range = [u32::from(first), u32::from(last)];
     let mut heights = conn
         .prepare_cached(
             "SELECT b.height FROM blocks b
              LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
-             WHERE b.height BETWEEN ?1 AND ?2
-               AND (h.height IS NULL OR (?3 AND NOT h.every_payload))
-             ORDER BY b.height",
+             WHERE b.height BETWEEN ?1 AND ?2 AND h.height IS NULL",
         )?
-        .query_map(
-            rusqlite::params![
-                u32::from(first),
-                tags.map_or(u32::MAX, |tags| tags.last().0.into()),
-                tags.is_none(),
-            ],
-            |row| row.get::<_, u32>(0),
-        )?
-        .collect::<Result<Vec<_>, _>>()?;
-    if let Some(tags) = tags {
+        .query_map(range, |row| row.get(0))?
+        .collect::<Result<BTreeSet<u32>, _>>()?;
+    for output in answered.outputs() {
         // A payment in a block that was checked before can belong to a channel that is new.
-        for height in tags.found() {
-            if block_is_stored(conn, height)? {
-                heights.push(height.into());
-            }
+        if block_is_stored(conn, output.height)? && !tagged_output_is_stored(conn, output)? {
+            heights.insert(output.height.into());
         }
-        heights.sort();
-        heights.dedup();
     }
-    Ok(heights)
+    queue_hybrid_rescans(conn, &heights.into_iter().collect::<Vec<_>>())?;
+    // The rest of an earlier answer that the wallet did not finish. This one covers it too.
+    conn.execute(
+        "UPDATE hybrid_scanned_blocks SET awaits_height = ?2, awaits_hash = ?3
+         WHERE awaits_height IS NOT NULL AND height BETWEEN ?1 AND ?2",
+        rusqlite::params![range[0], range[1], last_hash.0],
+    )?;
+    confirm_tag_checks(conn)
+}
+
+/// Accept the checks by tag whose chain the wallet now has.
+#[cfg(feature = "orchard")]
+pub(crate) fn confirm_tag_checks(
+    conn: &rusqlite::Transaction<'_>,
+) -> Result<(), SqliteClientError> {
+    conn.prepare_cached(
+        "UPDATE hybrid_scanned_blocks SET awaits_height = NULL, awaits_hash = NULL
+         WHERE awaits_height IS NOT NULL AND EXISTS (
+             SELECT 1 FROM blocks b WHERE b.height = awaits_height AND b.hash = awaits_hash)",
+    )?
+    .execute([])?;
+    Ok(())
 }
 
 #[cfg(feature = "orchard")]
@@ -224,6 +259,40 @@ fn block_is_stored(
     Ok(conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM blocks WHERE height = ?1)")?
         .query_row([u32::from(height)], |row| row.get(0))?)
+}
+
+/// Whether the wallet has the note of an output and also its payload.
+#[cfg(feature = "orchard")]
+fn tagged_output_is_stored(
+    conn: &rusqlite::Connection,
+    output: &TaggedOutput,
+) -> Result<bool, SqliteClientError> {
+    let (Ok(tx_index), Ok(output_index)) = (
+        i64::try_from(output.tx_index),
+        i64::try_from(output.output_index),
+    ) else {
+        return Ok(false);
+    };
+    let compact: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT h.compact FROM hybrid_compact_transactions h
+             JOIN blocks b ON b.height = h.height AND b.hash = h.block_hash
+             JOIN transactions t ON t.txid = h.txid AND t.block = h.height
+             JOIN ironwood_received_notes n ON n.transaction_id = t.id_tx
+             WHERE t.block = ?1 AND t.tx_index = ?2 AND n.action_index = ?3",
+        )?
+        .query_row(
+            rusqlite::params![u32::from(output.height), tx_index, output_index],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(compact) = compact else {
+        return Ok(false);
+    };
+    let compact = <CompactTx as prost::Message>::decode(&*compact)
+        .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+    let payload = compact.ironwood_opaque_payloads.get(output.output_index);
+    Ok(payload.is_some_and(|payload| payload[..] == output.payload.as_bytes()[..]))
 }
 
 /// Reopens the scanned blocks that may hold payments to addresses that the wallet only watches
@@ -248,7 +317,7 @@ pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
         .filter(|range| range.priority() > Scanned)
         .filter_map(|range| range.truncate_start(nu9))
         .map(|range| range.block_range().start);
-    let without_payloads = blocks_without_payloads(conn, params, None)?;
+    let without_payloads = blocks_without_payloads(conn, params)?;
     let first_unread = (without_payloads.first())
         .map(|height| BlockHeight::from(*height))
         .into_iter()

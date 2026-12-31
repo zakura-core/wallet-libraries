@@ -401,6 +401,11 @@ impl AccountTracker {
         self.incoming.watch_addresses(count as usize);
     }
 
+    /// How many external addresses it watches, from the first on.
+    pub(super) fn watched_addresses(&self) -> u32 {
+        u32::try_from(self.incoming.external.len()).unwrap_or(u32::MAX)
+    }
+
     #[cfg(test)]
     pub(super) fn address(&self, index: impl Into<DiversifierIndex>) -> Option<Address> {
         self.incoming.address(index)

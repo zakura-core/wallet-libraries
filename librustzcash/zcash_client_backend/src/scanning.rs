@@ -725,6 +725,14 @@ pub enum ScanError {
         protocol: ShieldedPool,
         at_height: BlockHeight,
     },
+
+    /// What a tag server answered does not fit the block. Drop the answer: the block itself may
+    /// be right.
+    #[cfg(feature = "orchard")]
+    TagAnswer {
+        at_height: BlockHeight,
+        error: crate::pq_shielded::hybrid_ironwood::TagScanError,
+    },
 }
 
 impl ScanError {
@@ -738,6 +746,8 @@ impl ScanError {
             TreeSizeUnknown { .. } => false,
             TreeSizeInvalid { .. } => false,
             TreeSizeOverflow { .. } => false,
+            #[cfg(feature = "orchard")]
+            TagAnswer { .. } => false,
         }
     }
 
@@ -751,6 +761,8 @@ impl ScanError {
             TreeSizeUnknown { at_height, .. } => *at_height,
             TreeSizeInvalid { at_height, .. } => *at_height,
             TreeSizeOverflow { at_height, .. } => *at_height,
+            #[cfg(feature = "orchard")]
+            TagAnswer { at_height, .. } => *at_height,
         }
     }
 }
@@ -809,6 +821,8 @@ impl fmt::Display for ScanError {
                     "Received invalid (potentially default) {protocol:?} note commitment tree size metadata at height {at_height}"
                 )
             }
+            #[cfg(feature = "orchard")]
+            TagAnswer { at_height, error } => write!(f, "At height {at_height}, {error}."),
             TreeSizeOverflow {
                 protocol,
                 at_height,

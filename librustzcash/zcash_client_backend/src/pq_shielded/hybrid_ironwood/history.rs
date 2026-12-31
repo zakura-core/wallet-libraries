@@ -24,7 +24,11 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
     }
 
     /// The same for a wallet that finds its payments with a [`TagScan`]. The account can send
-    /// although the server does not have the last blocks yet, unless it sent something in them.
+    /// although the server does not have the last blocks yet, unless it sent something in them or
+    /// they are from before the wallet was restored. Set [`AccountBirthday::recover_until`] when
+    /// restoring one.
+    ///
+    /// [`AccountBirthday::recover_until`]: crate::data_api::AccountBirthday::recover_until
     pub fn restore_by_tag<D: HybridHistory<AccountId = A>>(
         db: &D,
         network: Network,

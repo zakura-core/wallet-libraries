@@ -3,7 +3,7 @@ use super::{single_note::fund_wallet, *};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 use transparent::bundle::OutPoint;
 use zcash_client_backend::pq_shielded::hybrid_ironwood::{
-    Address, TagScan, TaggedBlocks, TaggedOutput, ViewingKey,
+    Address, TagScan, TaggedOutput, ViewingKey,
 };
 use zcash_primitives::transaction::Transaction;
 
@@ -1051,11 +1051,12 @@ fn a_tag_check_finds_the_payment_that_a_scan_without_payloads_misses() {
     scan_without_payloads(&mut st, height, 1, &prior);
     assert_eq!(receipt_count(&st, &tx), 1);
 
-    let (mut scan, first) = TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
-    assert_eq!(first, height);
+    let resume = |st: &Wallet| TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
+    let mut scan = resume(&st);
+    assert_eq!(scan.first(), height);
     let block = blocks(&st, height, 1).0.remove(0);
     let lookups = scan.lookups();
-    let ours: Vec<_> = tagged_outputs(&block)
+    let ours = tagged_outputs(&block)
         .into_iter()
         .filter(|output| {
             // The lookup is the first half of the tag that ends a payload.
@@ -1063,27 +1064,27 @@ fn a_tag_check_finds_the_payment_that_a_scan_without_payloads_misses() {
             let tag = &payload[payload.len() - 32..];
             lookups.iter().any(|lookup| lookup[..] == tag[..16])
         })
-        .filter(|output| scan.read(output))
-        .collect();
-    assert_eq!(ours.len(), 1);
+        .filter(|output| scan.read(output.clone()))
+        .count();
+    assert_eq!(ours, 1);
+    let lookups = scan.lookups();
 
     fn queued<D: WalletWrite>(db: &D) -> Vec<std::ops::Range<BlockHeight>> {
         let ranges = db.suggest_scan_ranges().unwrap();
         ranges.iter().map(|r| r.block_range().clone()).collect()
     }
-    let db = st.wallet_mut().db_mut();
     // A server that has not reached the block says nothing about it.
-    let behind = TaggedBlocks::new(first, (height - 1, prior.block_hash()), []);
+    let behind = resume(&st).answered((height - 1, prior.block_hash()));
+    let db = st.wallet_mut().db_mut();
     db.queue_tagged_blocks(&behind).unwrap();
     assert!(queued(db).is_empty());
-    let answered = TaggedBlocks::new(first, (height, block.hash()), ours);
+    let answered = scan.answered((height, block.hash()));
     db.queue_tagged_blocks(&answered).unwrap();
     assert_eq!(queued(db), [height..height + 1]);
 
-    let mut ordinary = ordinary_blocks(&st, height, 1);
-    answered.fill(&mut ordinary.0[0]).unwrap();
+    let ordinary = ordinary_blocks(&st, height, 1);
     let db = st.wallet_mut().db_mut();
-    chain::scan_cached_blocks(&params, &ordinary, db, height, &prior, 1).unwrap();
+    chain::scan_cached_blocks(&params, &answered.over(&ordinary), db, height, &prior, 1).unwrap();
     assert_eq!(receipt_count(&st, &tx), 2);
 
     // The next block is newer than the server. That stops neither a send nor the next check.
@@ -1099,16 +1100,46 @@ fn a_tag_check_finds_the_payment_that_a_scan_without_payloads_misses() {
     assert!(!ready(
         WalletHistory::restore(db, NETWORK, birthday).unwrap()
     ));
-    let (resumed, first) = TagScan::resume(db, NETWORK).unwrap().unwrap();
-    assert_eq!(first, next);
-    assert_eq!(resumed.lookups(), scan.lookups());
-    let answered = TaggedBlocks::new(first, (height, block.hash()), []);
+    let resumed = TagScan::resume(db, NETWORK).unwrap().unwrap();
+    assert_eq!(resumed.first(), next);
+    assert_eq!(resumed.lookups(), lookups);
+    let answered = resumed.answered((height, block.hash()));
     db.queue_tagged_blocks(&answered).unwrap();
     assert!(queued(db).is_empty());
 
     // A wallet that goes back to payloads reads them all.
     db.queue_blocks_without_payloads().unwrap();
     assert_eq!(queued(db), [height..next + 1]);
+}
+
+#[test]
+fn a_restored_wallet_checks_every_block_from_before_the_restore_before_it_sends() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let base = st.latest_cached_block().unwrap().chain_state().clone();
+    // Another copy of the wallet received this note and spent it. Without payloads, this one sees
+    // neither.
+    let (receipt, note) = payment_pair(&st, 0);
+    let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
+    let (spend, _) = mixed_payment(&st, 1, Payment::SentWithoutChange(nf), false);
+    let (first, _) = st.generate_next_block_from_tx(1, &receipt);
+    let (tip, _) = st.generate_next_block_from_tx(1, &spend);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    scan_without_payloads(&mut st, first, 2, &base);
+    for (restored_at, ready) in [(Some(tip + 1), false), (Some(first), true), (None, true)] {
+        let conn = st.wallet().conn();
+        conn.execute(
+            "UPDATE accounts SET recover_until_height = ?1",
+            [restored_at.map(u32::from)],
+        )
+        .unwrap();
+        let db = st.wallet_mut().db_mut();
+        let history = WalletHistory::restore_by_tag(db, NETWORK, birthday).unwrap();
+        assert_eq!(history.sender_ready(account), ready);
+    }
 }
 
 #[test]

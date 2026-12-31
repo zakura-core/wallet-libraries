@@ -88,7 +88,9 @@ payload finds it then.
 Queries hide which tags a wallet asks for. Every table of a span gets a query for each of them, and
 their number is rounded up to a multiple of 32. The server still sees when a wallet asks, for which
 spans and in how many rounds. A further round for a span suggests that the wallet found a payment
-there. This assumes an honest server, which could also give each wallet its own table.
+there. This assumes an honest server. A dishonest one can give each wallet its own table, or put a
+forged payment to an address that it knows into one and see from a further round that the wallet has
+that address. All queries of a round go out before the wallet reports a bad row.
 
 ## Application transports
 

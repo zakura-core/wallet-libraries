@@ -316,7 +316,7 @@ fn check_tag_server(world: &World, who: usize) {
         .map(|(height, mined)| compact_block(height, &mined.tx))
         .collect();
     let index: Vec<_> = blocks.iter().flat_map(indexed).collect();
-    let mut wallet = TagScan::of(NETWORK, who, world.keys[who].clone());
+    let mut wallet = tag_scan(who, world.keys[who].clone());
     let ours = ask(&mut wallet, &index);
 
     // An incomplete restore makes a wallet use a change counter again. The tag then finds only the
@@ -339,25 +339,28 @@ fn check_tag_server(world: &World, who: usize) {
     let Some(last) = blocks.last().map(|b| (b.height(), b.hash())) else {
         return;
     };
-    let answered = TaggedBlocks::new(1.into(), last, ours.iter().cloned());
-    let mut resumed = TagScan::of(NETWORK, who, world.keys[who].clone());
+    let lookups = wallet.lookups();
+    let answered = wallet.answered(last);
+    let mut resumed = tag_scan(who, world.keys[who].clone());
     let mut placed = 0;
     for (block, mined) in blocks.iter().zip(&world.chain) {
-        let mut filled = block.clone();
-        for tx in &mut filled.vtx {
+        let mut bare = block.clone();
+        for tx in &mut bare.vtx {
             tx.ironwood_opaque_payloads.clear();
         }
-        filled.ironwood_opaque_payloads_included = false;
-        answered.fill(&mut filled).unwrap();
+        bare.ironwood_opaque_payloads_included = false;
+        let filled = answered.fill(&bare).unwrap().unwrap();
         assert!(filled.ironwood_opaque_payloads_included);
         assert!(is_compact_form(&filled.vtx[0], &mined.tx));
         let known = filled.vtx[0].ironwood_opaque_payloads.iter();
         placed += known.filter(|payload| !payload.is_empty()).count();
-        resumed.read_saved(who, block.height(), &filled.vtx[0]);
+        for output in TaggedOutput::known(block.height(), &filled.vtx[0]) {
+            resumed.read(output);
+        }
     }
     assert_eq!(placed, ours.len());
     // The blocks that the wallet keeps are enough to go on from.
-    assert_eq!(resumed.lookups(), wallet.lookups());
+    assert_eq!(resumed.lookups(), lookups);
 }
 
 /// Everything that a wallet finds in the mined order is what the ledger says, whichever way it
