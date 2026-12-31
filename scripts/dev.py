@@ -49,6 +49,8 @@ CONFIGS = {
     # The wallet step of recovery witnesses; its tests use a SQLite wallet and in-process queries.
     "recovery-witness-wallet": (["-p", "zakura-pir-client"], ["recovery-witness-wallet"]),
     # Public lightwalletd transport remains explicitly selected.
+    # Hybrid payments by tag over PIR. The payment suite of `pq-shielded-regtest` tests it.
+    "discovery": (["-p", "zakura-pir-client"], ["discovery"]),
     "transaction-status-core": (["-p", "zakura-pir-client"], ["status"]),
     "transaction-status-lightwalletd": (["-p", "zakura-pir-client"], ["status", "lightwalletd"]),
     "receiver-protocol": (["-p", "zakura-pir-protocol"], ["receiver"]),

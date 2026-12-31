@@ -75,17 +75,28 @@ pub struct Found {
 #[derive(Default)]
 struct Answers {
     asked: BTreeSet<Lookup>,
-    found: Vec<Entry>,
+    found: BTreeMap<Place, Entry>,
 }
 
-/// A discovery server of one network. Keep it between syncs: it remembers what it asked, so that
-/// a span without new outputs costs nothing and an interrupted search goes on where it stopped.
+/// The height, transaction and output of an entry.
+type Place = (u32, u32, u32);
+
+fn place(entry: &Entry) -> Place {
+    (entry.height, entry.tx_index, entry.output_index)
+}
+
+/// A discovery server of one network, for one wallet. Keep it between syncs: it remembers what it
+/// asked, so that a span without new outputs needs no query and an interrupted search goes on
+/// where it stopped.
 pub struct Client<T> {
     server: Endpoint,
     http: T,
     network: Network,
     parameters: Parameters,
     answers: HashMap<[u8; 32], Answers>,
+    /// Why some of the answers can't be used. The next search must ask for all of them again, even
+    /// if this one stops early.
+    bad: Option<Invalid>,
 }
 
 type Failure<T> = Error<<T as Transport>::Error>;
@@ -99,11 +110,18 @@ impl<T: Transport> Client<T> {
             parameters: Parameters::new(network.genesis()),
             network,
             answers: HashMap::new(),
+            bad: None,
         })
     }
 
     /// Looks for the payments that `tags` expects in every block from `first` on that the server
     /// has. `tags` learns from the outputs, so drop it if this fails.
+    ///
+    /// It reads the blocks in order. A tag that an output adds is asked for from the span of that
+    /// output on, so a payment to a later address in an earlier span is missed.
+    ///
+    /// The server decides how much there is to fetch, so limit the time of the whole search and
+    /// not only that of each request.
     ///
     /// If a scan refuses an output, call [`Self::forget`] before the next search.
     pub async fn find<A>(
@@ -111,23 +129,25 @@ impl<T: Transport> Client<T> {
         tags: &mut TagDiscovery<A>,
         first: BlockHeight,
     ) -> Result<Found, Failure<T>> {
+        if self.bad.is_some() {
+            self.forget();
+        }
         let map = self.get("/map", MAX_MAP_BYTES).await?;
         let map = Map::parse(&map, self.network.genesis(), first.into())?;
         let last = (map.anchor_height.into(), BlockHash(map.anchor_hash));
         let spans = self.spans(&map, first.into()).await?;
-        // The search goes on after a bad entry as if its row were empty. If it stopped, a server
-        // could put one in a row and see that the wallet read it.
-        let mut bad = None;
-        let mut outputs = vec![];
-        for span in &spans {
-            outputs.extend(self.search(span, first.into(), tags, &mut bad).await?);
-        }
         let current: BTreeSet<_> = spans
             .iter()
             .flat_map(|span| span.tables.iter().map(|table| table.session_id))
             .collect();
         self.answers.retain(|table, _| current.contains(table));
-        if let Some(bad) = bad {
+        // The search goes on after a bad entry as if its row were empty. If it stopped, a server
+        // could put one in a row and see that the wallet read it.
+        let mut outputs = vec![];
+        for span in &spans {
+            outputs.extend(self.search(span, first.into(), tags).await?);
+        }
+        if let Some(bad) = self.bad.take() {
             // Asking only some tables again would show where the bad entry was.
             self.forget();
             return Err(bad.into());
@@ -143,6 +163,7 @@ impl<T: Transport> Client<T> {
     /// Drops what the server answered so far, so that the next search asks for all of it again.
     pub fn forget(&mut self) {
         self.answers.clear();
+        self.bad = None;
     }
 
     /// The spans with blocks from `first` on.
@@ -171,7 +192,6 @@ impl<T: Transport> Client<T> {
         span: &Span,
         first: u32,
         tags: &mut TagDiscovery<A>,
-        bad: &mut Option<Invalid>,
     ) -> Result<Vec<TaggedOutput>, Failure<T>> {
         let mut ours = vec![];
         if span.entries_count == 0 {
@@ -187,16 +207,16 @@ impl<T: Transport> Client<T> {
         loop {
             let lookups = tags.lookups();
             for table in &span.tables {
-                self.ask(span, table, &lookups, bad).await?;
+                self.ask(span, table, &lookups).await?;
             }
             let answers = span
                 .tables
                 .iter()
                 .map(|table| &self.answers[&table.session_id]);
-            let found = answers.flat_map(|answers| &answers.found).chain(&spilled);
-            let in_order: BTreeMap<_, _> = found
-                .map(|entry| ((entry.height, entry.tx_index, entry.output_index), entry))
-                .collect();
+            let found = answers
+                .flat_map(|answers| answers.found.values())
+                .chain(&spilled);
+            let in_order: BTreeMap<_, _> = found.map(|entry| (place(entry), entry)).collect();
             for (at, entry) in in_order {
                 if entry.height < first || !lookups.contains(&entry.lookup()) || !read.insert(at) {
                     continue;
@@ -205,7 +225,9 @@ impl<T: Transport> Client<T> {
                     Ok(output) if tags.read(&output) => ours.push(output),
                     // Anyone can copy the tag of a first payment.
                     Ok(_) => {}
-                    Err(error) => *bad = bad.take().or(Some(error)),
+                    Err(error) => {
+                        self.bad.get_or_insert(error);
+                    }
                 }
             }
             if tags.lookups().is_subset(&lookups) {
@@ -220,7 +242,6 @@ impl<T: Transport> Client<T> {
         span: &Span,
         table: &Table,
         lookups: &BTreeSet<Lookup>,
-        bad: &mut Option<Invalid>,
     ) -> Result<(), Failure<T>> {
         let answers = self.answers.entry(table.session_id).or_default();
         let new: BTreeSet<_> = lookups.difference(&answers.asked).copied().collect();
@@ -275,16 +296,26 @@ impl<T: Transport> Client<T> {
         for reply in replies {
             match reply {
                 Ok(row) => entries.extend(row),
-                Err(Error::Invalid(error)) => *bad = bad.take().or(Some(error)),
+                Err(Error::Invalid(error)) => {
+                    self.bad.get_or_insert(error);
+                }
                 Err(error) => return Err(error),
             }
         }
 
         let answers = self.answers.entry(table.session_id).or_default();
         let ours = |entry: &Entry| new.contains(&entry.lookup());
-        // Two lookups can share a row, and `search` drops what comes twice.
-        answers.found.extend(entries.into_iter().filter(ours));
+        // Two lookups can share a row.
+        for entry in entries.into_iter().filter(ours) {
+            answers.found.entry(place(&entry)).or_insert(entry);
+        }
         answers.asked.extend(new);
+        // Each payment can lead to a tag that the wallet asks for next. A server that makes them up
+        // as it goes could keep the wallet asking.
+        if answers.found.len() > table.entries_count as usize {
+            answers.found.clear();
+            self.bad.get_or_insert(Invalid::Malformed("table size"));
+        }
         Ok(())
     }
 

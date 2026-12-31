@@ -49,6 +49,7 @@ python3 scripts/dev.py verify
 | `pq-shielded-transactions` | Backend proposals and proofs for NU9 Sapling withdrawals, Orchard and Ironwood key switches, and Ironwood payments. |
 | `pq-shielded-regtest` | [PQ shielded wallet proofs](../zakura/pir-client/tests/regtest/README.md) with a local Regtest node and optional live services |
 | `recovery-witness-wallet` | PIR client; `recovery-witness-wallet`: the wallet step of recovery witnesses, tested with a SQLite wallet and encrypted queries |
+| `discovery` | PIR client; `discovery`: hybrid payments by their tags, without a wallet store |
 | `transaction-status-core` | Status source selection and observations, without the bundled lightwalletd adapter |
 | `transaction-status-lightwalletd` | Status policy plus the explicit lightwalletd adapter, including payload validation and cancellation |
 | `receiver-protocol` | PIR protocol; `receiver` alone: the receiver codec and formats without Common |

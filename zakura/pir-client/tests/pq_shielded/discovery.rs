@@ -253,7 +253,13 @@ struct Host {
     /// Every route asked for, with the length of what the wallet sent.
     requests: RefCell<Vec<(String, usize)>>,
     tamper: Cell<Tamper>,
+    /// A path that fails, or nothing.
+    broken: RefCell<Option<String>>,
 }
+
+/// Why a request failed.
+#[derive(Debug)]
+struct Unreachable;
 
 impl Host {
     fn new(server: Server) -> Self {
@@ -261,16 +267,26 @@ impl Host {
             server: server.into(),
             requests: RefCell::default(),
             tamper: Cell::new(|_, _| ()),
+            broken: RefCell::default(),
         }
     }
 
-    fn deliver(&self, url: &str, sent: usize, limit: usize, answer: Vec<u8>) -> Vec<u8> {
+    fn deliver(
+        &self,
+        url: &str,
+        sent: usize,
+        limit: usize,
+        answer: Vec<u8>,
+    ) -> Result<Vec<u8>, Unreachable> {
         let route = url.strip_prefix(ORIGIN).unwrap();
         self.requests.borrow_mut().push((route.into(), sent));
+        if (self.broken.borrow().as_ref()).is_some_and(|broken| route.ends_with(broken)) {
+            return Err(Unreachable);
+        }
         let mut answer = answer;
         self.tamper.get()(route, &mut answer);
         assert!(answer.len() <= limit);
-        answer
+        Ok(answer)
     }
 
     /// Forgets the requests so far, and counts those of each kind.
@@ -288,18 +304,18 @@ impl Host {
 }
 
 impl Transport for &Host {
-    type Error = std::convert::Infallible;
+    type Error = Unreachable;
 
     async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Self::Error> {
         let route = url.strip_prefix("https://pir.test/discovery/v1").unwrap();
         let file = self.server.borrow().files[route].clone();
-        Ok(self.deliver(url, 0, limit, file))
+        self.deliver(url, 0, limit, file)
     }
 
     async fn post(&self, url: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, Self::Error> {
         let route = url.strip_prefix("https://pir.test/discovery/v1").unwrap();
         let reply = self.server.borrow().answer(route, &body);
-        Ok(self.deliver(url, body.len(), limit, reply))
+        self.deliver(url, body.len(), limit, reply)
     }
 }
 
@@ -380,7 +396,7 @@ async fn find(
     client: &mut Client<&Host>,
     st: &Wallet,
     first: BlockHeight,
-) -> Result<Found, Error<std::convert::Infallible>> {
+) -> Result<Found, Error<Unreachable>> {
     let keys = st.wallet().get_switched_ironwood_keys().unwrap();
     let accounts = keys.into_iter().map(|(account, key)| (account, key, 0));
     let mut tags = TagDiscovery::new(NETWORK, accounts);
@@ -621,4 +637,53 @@ async fn a_bad_entry_does_not_stop_the_queries_for_later_blocks() {
         queries.push(host.requests()["query"]);
     }
     assert_eq!(queries, [2 * BATCH; 2]);
+}
+
+#[tokio::test]
+async fn a_bad_answer_is_not_forgotten_when_the_search_fails_later() {
+    let (st, _, height, _) = paid_wallet();
+    let start = u32::from(height);
+    let paid = slots(&blocks(&st, height, 1).0[0]);
+    let mut later = vec![1; ENTRY_BYTES];
+    later[PAYLOAD_BYTES..PAYLOAD_BYTES + 4].copy_from_slice(&(start + 1).to_le_bytes());
+    let ranges = [(start..=start, paid), (start + 1..=start + 1, vec![later])];
+    let host = Host::new(Server::new([5; 32], [1; 32], &ranges));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    // The first table answers wrongly, and then the second can't be reached.
+    host.tamper.set(|route, answer| {
+        if route.contains("/query/") {
+            answer[HEADER_BYTES - 1] ^= 1;
+        }
+    });
+    let second = hex::encode(host.server.borrow().map().epochs[1].tables[0].session_id);
+    host.broken.replace(Some(format!("/setup/{second}")));
+    let failed = find(&mut client, &st, height).await;
+    assert!(matches!(failed, Err(Error::Transport(Unreachable))));
+
+    host.tamper.set(|_, _| ());
+    host.broken.take();
+    let found = find(&mut client, &st, height).await.unwrap();
+    assert_eq!(heights(&found), [height]);
+}
+
+#[tokio::test]
+async fn a_table_can_not_return_more_outputs_than_it_has() {
+    let (mut st, first, height, _) = paid_wallet();
+    let second = repeat(&st, &first, 1);
+    let (last, _) = st.generate_next_block_from_tx(1, &second);
+    let new = blocks(&st, height, 2).0;
+    let outputs: Vec<_> = new.iter().flat_map(slots).collect();
+    assert_eq!(outputs.len(), 4);
+    let ranges = [(height.into()..=last.into(), outputs)];
+    let host = Host::new(Server::new([5; 32], new[1].hash().0, &ranges));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    host.tamper.set(|route, answer| {
+        if route.ends_with("/map") {
+            let map = String::from_utf8_lossy(answer);
+            *answer = map.replace("entries_count\":4", "entries_count\":1").into();
+        }
+    });
+    let refused = find(&mut client, &st, height).await;
+    let reason = Invalid::Malformed("table size");
+    assert!(matches!(refused, Err(Error::Invalid(invalid)) if invalid == reason));
 }
