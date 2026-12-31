@@ -349,7 +349,8 @@ pub enum Request {
     KeySwitchPayment(Payment),
     /// Pay these addresses from notes already held under the account's switched key, which gets the
     /// change. That is up to [`PAYMENT_RECIPIENTS`] with an Ironwood receiver, or a single
-    /// transparent or PQ transparent one, whose amount is then public.
+    /// transparent or PQ transparent one, whose amount is then public. If that takes more than five
+    /// notes, so is about what each group of up to five is worth.
     ///
     /// A [`Shielding`] spends transparent coins instead of notes, see [`ReviewedTerms::coins`]. It
     /// pays one address with an Ironwood receiver, or none if the account shields them for itself.
@@ -761,8 +762,8 @@ fn pay_several(values: &[u64], amounts: &[u64]) -> Option<(u64, Vec<u64>)> {
 
 /// The fee and the outputs of a transaction that takes `amount` out of the pool from notes with
 /// these `values`. Everyone sees what each JoinSplit takes out, so they take the same if they can,
-/// which tells nothing of the notes. Otherwise they take in proportion to what they hold, since one
-/// that took all of it would show what its notes are worth. Each makes its own change.
+/// and otherwise in proportion to what they hold. That is often close to what the notes of each are
+/// worth, since a payment spends as few as cover it. Each makes its own change.
 fn take_out(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
     let joinsplits = joinsplits(values)?;
     let held = joinsplits.iter().map(|j| j.2);
@@ -2345,8 +2346,7 @@ mod tests {
         assert_eq!(key_switch(&proofs(&apart), &[]), None);
     }
 
-    /// What each JoinSplit takes out doesn't show what its notes are worth, even if they can't all
-    /// take the same.
+    /// None is emptied to spare the others.
     #[test]
     fn joinsplits_take_out_the_same_or_in_proportion() {
         let eleven = [100_000; 11];
