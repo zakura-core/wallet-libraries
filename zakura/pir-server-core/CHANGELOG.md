@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Added
 
 - `native::prepare_byte_table` derives the same public setup for publication and query evaluation.

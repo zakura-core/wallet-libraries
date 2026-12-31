@@ -7,6 +7,12 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Changed
+
+- Use the Common 8 wallet stack with the 0.3.0-alpha.1 backend, SQLite and PCZT crates. The Zakura backend supports switched Ironwood notes, recovery paths and hybrid payments.
+
 ## [0.2.0-rc.14] - 2026-12-22
 
 ### Changed

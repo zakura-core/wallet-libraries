@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Fixed
 
 - `HybridAddressStore::retain_hybrid_addresses` must queue again the scanned blocks above the lowest
@@ -155,7 +157,7 @@ and this library adheres to Rust's notion of
 - Public enhancement now tries hybrid recovery only when an account cannot read an Ironwood JoinSplit output with its ordinary keys.
 
 - `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
-- Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
+- Use Common 8.0.0-alpha.10. The standard fee rule now takes `IronwoodFeeInputs`
   so fees account for opaque payloads as well as the number of actions.
 
 ## [0.2.0-rc.14] - 2026-12-22
