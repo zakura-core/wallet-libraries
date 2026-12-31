@@ -141,7 +141,7 @@ pub struct Map {
     pub genesis_hash: [u8; 32],
     /// The first block that it covers.
     pub activation_height: u32,
-    /// The last block that it covers.
+    /// The last block that it covers. It covers none if this is before the first one.
     pub anchor_height: u32,
     /// The hash of that block.
     #[serde(with = "hex32")]
@@ -163,14 +163,15 @@ struct Chunk {
 }
 
 impl Map {
-    /// Reads a map of the network with this genesis block.
-    pub fn parse(bytes: &[u8], genesis: &[u8; 32]) -> Result<Self, Invalid> {
+    /// Reads a map of the network with this genesis block, for a wallet that asks for blocks from
+    /// `first` on.
+    pub fn parse(bytes: &[u8], genesis: &[u8; 32], first: u32) -> Result<Self, Invalid> {
         let map: Self =
             serde_json::from_slice(bytes).map_err(|_| Invalid::Malformed("not a map"))?;
         if map.protocol != PROTOCOL || map.profile != PROFILE {
             return Err(Invalid::Version);
         }
-        if map.genesis_hash != *genesis {
+        if map.genesis_hash != *genesis || map.activation_height > first {
             return Err(Invalid::Coverage);
         }
         if map.anchor_height < map.activation_height {
@@ -292,10 +293,15 @@ impl Span {
     /// The outputs of a row.
     pub fn read_row(&self, row: &[u8]) -> Result<Vec<Entry>, Invalid> {
         check(row.len() == ROW_BYTES, "row length")?;
-        let slots = row.as_chunks().0.iter().take(ROW_ENTRIES);
-        // Used slots come first.
-        slots
-            .take_while(|slot| slot.iter().any(|byte| *byte != 0))
+        let used = |slot: &[u8; ENTRY_BYTES]| slot.iter().any(|byte| *byte != 0);
+        let (slots, _) = row.as_chunks();
+        let slots = &slots[..ROW_ENTRIES];
+        // Used slots come first. Zeros fill the rest of the row.
+        let count = slots.iter().take_while(|slot| used(slot)).count();
+        let rest = &row[count * ENTRY_BYTES..];
+        check(rest.iter().all(|byte| *byte == 0), "row padding")?;
+        slots[..count]
+            .iter()
             .map(|slot| self.read_entry(slot))
             .collect()
     }
