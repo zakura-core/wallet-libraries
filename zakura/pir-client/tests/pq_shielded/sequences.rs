@@ -1566,6 +1566,44 @@ fn a_hybrid_payment_downloaded_before_its_payloads_has_its_history() {
     futures::executor::block_on(check_case(&Case { seed: 0, steps }));
 }
 
+/// Older wallets saved the payloads and memos but missed the sender of change and payments
+/// without change. Reading the same blocks again must repair both without another download.
+#[test]
+fn rescanning_saved_hybrid_payments_repairs_incomplete_history() {
+    let mut world = World::new(0, false);
+    let expected = futures::executor::block_on(world.run_all(&[
+        Step::PayMixed,
+        Step::SwitchKey { hybrid: true },
+        Step::Spend {
+            account: 0,
+            to_own: false,
+            hybrid: true,
+            change: None,
+            together: false,
+        },
+    ]));
+
+    // Keep the full transactions, compact records and received memos intact.
+    let db = world.app.st.wallet().conn();
+    let removed = db
+        .execute(
+            "DELETE FROM sent_notes WHERE transaction_id IN (
+                SELECT t.id_tx FROM transactions t
+                JOIN hybrid_compact_transactions h ON h.txid = t.txid
+                WHERE t.raw IS NOT NULL)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 3, "the switch and both outputs of the payment");
+    assert_ne!(world.app.history(&world.chain), expected);
+
+    let blocks = NU9..world.chain.height() + 1;
+    for _ in 0..2 {
+        world.app.scan_blocks(&world.chain, blocks.clone(), true);
+        assert_eq!(world.app.history(&world.chain), expected);
+    }
+}
+
 /// A restore that reads the newest blocks first can download a transaction for its ordinary note
 /// before it knows the hybrid address that the other output pays. It must still show both memos.
 #[test]
