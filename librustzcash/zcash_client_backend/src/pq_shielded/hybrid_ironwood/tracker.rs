@@ -199,12 +199,13 @@ impl OutgoingTracker {
     /// Resolve history once for all outputs going to this address in a proposal.
     #[cfg(any(test, feature = "hybrid-kem"))]
     pub(super) fn tags_for(&self, key: &ViewingKey, to: &Address) -> OutputTags {
-        let counters =
-            if *to.ironwood() == key.payment_viewing_key().address_at(0u32, Scope::Internal) {
-                Some(self.change.clone())
-            } else {
-                self.channel(to)
-            };
+        let counters = if !to.pir_discovery() {
+            None
+        } else if *to.ironwood() == key.payment_viewing_key().address_at(0u32, Scope::Internal) {
+            Some(self.change.clone())
+        } else {
+            self.channel(to)
+        };
         OutputTags {
             network: self.network,
             counters,
@@ -230,6 +231,7 @@ impl OutputTags {
         rng: &mut impl CryptoRng,
     ) -> Result<(JoinSplitOutput, OpaquePayload), EncryptionError> {
         let tag = match &self.counters {
+            _ if !to.pir_discovery() => [0; 32], // Common replaces this with fresh random bytes.
             Some(counters) => counters.tag(&self.network, counters.next, &commitment(note)),
             None => first_tag(&self.network.genesis, to),
         };
@@ -241,6 +243,9 @@ impl OutputTags {
             tag,
             rng,
         )?;
+        if !to.pir_discovery() {
+            return Ok((output, payload));
+        }
         match &mut self.counters {
             Some(counters) => counters.advance(counters.next),
             None => {

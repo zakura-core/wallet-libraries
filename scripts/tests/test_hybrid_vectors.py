@@ -332,7 +332,7 @@ class Vectors(unittest.TestCase):
         for case in self.all["unknown_schemes"]:
             with self.subTest(scheme=case["scheme"]):
                 self.assertNotEqual(case["scheme"], 0)
-                raw = first["ironwood"] + bytes([case["scheme"]]) + ek[:case["data_len"]]
+                raw = first["ironwood"] + bytes([case["scheme"], 0]) + ek[:case["data_len"]]
                 self.assertEqual(sha256(raw), case["raw_sha256"])
                 self.assertEqual(sha256(unified_address(raw)), case["text_sha256"])
 
@@ -362,8 +362,8 @@ class Vectors(unittest.TestCase):
                     self.assertEqual(seed, address["kem_seed"])
                     ek, _ = kem_keys(seed)
                     self.assertEqual(address["scheme"], 0)
-                    raw = address["ironwood"] + bytes([address["scheme"]]) + ek
-                    self.assertEqual(len(raw), 1612)
+                    raw = address["ironwood"] + bytes([address["scheme"], 0]) + ek
+                    self.assertEqual(len(raw), 1613)
                     self.assertEqual(sha256(raw), address["raw_sha256"])
                     text = unified_address(raw)
                     self.assertEqual(sha256(text), address["text_sha256"])
