@@ -494,9 +494,10 @@ impl<A> Proposal<A> {
         Self { locks, ..self }
     }
 
-    /// Lets only the recipients read what the transaction pays, for an account whose keys others
-    /// have too. Without this, whoever has them can see who was paid. A Keystone can't approve
-    /// such a transaction.
+    /// Keeps the account's keys from reading a shielded payment's recipient, amount and memo, for
+    /// an account whose keys others have too. They still read any change, which tells the amount,
+    /// and nothing hides what is public, such as a withdrawal. A Keystone can't approve such a
+    /// transaction, and none can pay a hybrid address.
     pub fn unreadable_by_sender(self) -> Self {
         Self {
             readable: false,

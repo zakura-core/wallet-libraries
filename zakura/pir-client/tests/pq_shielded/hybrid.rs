@@ -1376,6 +1376,10 @@ fn hybrid_creation_requires_known_sender_history_only_for_hybrid_outputs() {
     assert!(history.sender_ready(account));
     let tree = store_tree(&mut st);
     let db = st.wallet_mut().db_mut();
+    // Hybrid delivery encrypts every payment for the sender too.
+    let hidden = proposal.clone().unreadable_by_sender();
+    let refused = create(db, &network, &spending, &hidden, &tree, &history);
+    assert!(matches!(refused, Err(TransactionError::Invalid(_))));
     let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
     assert_eq!(db.get_unmined_ironwood_spends(account).unwrap(), [id]);
     let restarted = WalletHistory::restore(db, NETWORK, birthday).unwrap();
