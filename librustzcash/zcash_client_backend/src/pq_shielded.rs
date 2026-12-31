@@ -1569,6 +1569,10 @@ where
         (Request::IronwoodPayment(_), [payment], [Payee::Transparent]) if coins.is_none() => {
             transparent_payment(db, params, account, tip + 1, payment)?.map(Arc::new)
         }
+        // This would spend notes only to pay the fee.
+        (Request::IronwoodPayment(_), [], _) if coins.is_none() => {
+            return Err(Error::Invalid("A payment needs a recipient"));
+        }
         _ if payees.iter().any(|payee| payee.ironwood().is_none()) => {
             return Err(Error::Invalid(
                 "Only a payment from new notes, and to nobody else, can pay this address",

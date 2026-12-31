@@ -639,6 +639,8 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     assert!(matches!(over, Err(TransactionError::TooManyNotes)));
     let missing = review(&st, payment(&st, 2_000_000), MIN);
     assert!(matches!(missing, Err(TransactionError::InsufficientFunds)));
+    let nobody = review(&st, Request::IronwoodPayment(vec![]), MIN);
+    refused(nobody, "A payment needs a recipient");
 
     let to = stranger(&st).payment_viewing_key().unwrap();
     let to = to.address_at(0u32, zip32::Scope::External);
