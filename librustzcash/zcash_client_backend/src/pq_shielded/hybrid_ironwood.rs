@@ -35,7 +35,9 @@ pub use discovery::{TagDiscovery, TaggedOutput};
 pub use progress::{BlockLink, DiscoveryAnswer, DiscoverySession};
 pub use supplemental::{SupplementalPayloadError, SupplementalPayloadSource, SupplementalPayloads};
 pub use tags::{Lookup, TAG_LEN, Tag, tag};
-pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};
+pub use tracker::{
+    ADDRESS_WINDOW, AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput,
+};
 
 /// The hash of Testnet's genesis block, in the byte order of block headers. Its forks have it too.
 const TESTNET_GENESIS: [u8; 32] = [

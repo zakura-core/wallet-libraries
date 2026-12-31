@@ -5,13 +5,54 @@ use std::collections::BTreeSet;
 use prost::Message as _;
 use rusqlite::{OptionalExtension as _, params};
 use zcash_client_backend::{
-    pq_shielded::hybrid_ironwood::{BlockLink, DiscoveryAnswer, TaggedOutput},
+    pq_shielded::hybrid_ironwood::{ADDRESS_WINDOW, BlockLink, DiscoveryAnswer, TaggedOutput},
     proto::compact_formats::CompactTx,
 };
 use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
 
 use super::{one_time_ivk::queue_rescan, scanning::runs};
-use crate::error::SqliteClientError;
+use crate::{AccountUuid, error::SqliteClientError};
+
+/// How many blocks are read again for one. Which ones only depends on the height, so the block
+/// server learns in which of these ranges the wallet has something, but not in which block.
+const REREAD_BLOCKS: u32 = 1_000;
+
+/// The blocks to read again for the one at `height`, first and last.
+fn around(height: BlockHeight) -> [u32; 2] {
+    let first = u32::from(height) / REREAD_BLOCKS * REREAD_BLOCKS;
+    [first, first.saturating_add(REREAD_BLOCKS - 1)]
+}
+
+/// Forgets which blocks were searched if the wallet is about to have `count` addresses and did not
+/// ask for all of them.
+pub(crate) fn forget_if_unwatched(
+    conn: &rusqlite::Connection,
+    account: AccountUuid,
+    count: u32,
+) -> Result<(), SqliteClientError> {
+    conn.execute(
+        "DELETE FROM hybrid_discovered_blocks WHERE EXISTS (
+             SELECT 1 FROM switched_ironwood_keys k JOIN accounts a ON a.id = k.account_id
+             WHERE a.uuid = ?1 AND k.hybrid_address_count + ?2 < ?3)",
+        params![account.0, ADDRESS_WINDOW as u32, count],
+    )?;
+    Ok(())
+}
+
+/// Reopens the block at `height`, which was searched, and the other searched blocks around it.
+pub(crate) fn reopen(
+    conn: &rusqlite::Transaction<'_>,
+    height: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let mut heights = conn
+        .prepare_cached(
+            "DELETE FROM hybrid_discovered_blocks WHERE height BETWEEN ?1 AND ?2 RETURNING height",
+        )?
+        .query_map(around(height), |row| row.get(0))?
+        .collect::<Result<Vec<u32>, _>>()?;
+    heights.sort_unstable();
+    runs(&heights).try_for_each(|range| queue_rescan(conn, range))
+}
 
 /// The first block that some account's hybrid payments could be in.
 fn first_hybrid_block<P: consensus::Parameters>(
@@ -105,8 +146,17 @@ pub(crate) fn queue<P: consensus::Parameters>(
     let outputs = answer.payloads().outputs();
     for output in outputs.filter(|output| (first..=last).contains(&output.height)) {
         // A payment in a block that was searched before can belong to a channel that is new.
-        if block_is_stored(conn, output.height)? && !is_stored(conn, output)? {
-            heights.insert(output.height.into());
+        if !heights.contains(&output.height.into())
+            && block_is_stored(conn, output.height)?
+            && !is_stored(conn, output)?
+        {
+            let [start, end] = around(output.height);
+            let near = [start.max(range[0]), end.min(range[1])];
+            let mut stored =
+                conn.prepare_cached("SELECT height FROM blocks WHERE height BETWEEN ?1 AND ?2")?;
+            for height in stored.query_map(near, |row| row.get(0))? {
+                heights.insert(height?);
+            }
         }
     }
     for range in runs(&heights.into_iter().collect::<Vec<_>>()) {

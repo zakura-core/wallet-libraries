@@ -1764,6 +1764,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         count: u32,
     ) -> Result<(), Self::Error> {
         wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
+            wallet::hybrid_discovery::forget_if_unwatched(conn, account, count)?;
             let raised = conn.execute(
                 "UPDATE switched_ironwood_keys SET hybrid_address_count = ?2
                  WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)

@@ -48,7 +48,8 @@ and this library adheres to Rust's notion of
 - `WalletDb` implements `DiscoveryStore`: it remembers which blocks were searched for hybrid payments
   by tag. They still count as unscanned for a wallet that downloads all payloads. The migration
   `SWITCHED_IRONWOOD_KEYS` creates one more table for this. A database that already ran an
-  unreleased version of it must be created again.
+  unreleased version of it must be created again. A payment or spend that shows up late reopens the
+  searched blocks of the same 1,000 heights, so that the block server does not learn which one it is.
 
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved.
 

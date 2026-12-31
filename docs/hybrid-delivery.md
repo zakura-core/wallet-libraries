@@ -502,6 +502,14 @@ search starts after them. A block counts as searched only if all of these hold:
 Read every block that the server answered for again, not only those with a payment. The server of
 the ordinary blocks would otherwise learn where the payments are.
 
+Sometimes a block that was already searched must be read once more, because it has a payment or a
+spend that the wallet could not see before. Read it together with the other searched blocks of the
+same 1,000 heights. The server of the blocks then learns in which of these ranges the wallet has
+something, but not in which block.
+
+If the number of issued addresses goes up by more than the ten that the wallet watches ahead, for
+example from a backup, no block counts as searched any more.
+
 ### When the chain rolls back
 
 A payment that is gone may have opened a channel or used a counter. If a sender goes on with that
