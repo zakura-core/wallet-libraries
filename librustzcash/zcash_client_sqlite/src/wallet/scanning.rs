@@ -98,7 +98,7 @@ pub(crate) fn suggest_scan_ranges(
 /// finish the scan queue without checking the newly discoverable payments.
 #[cfg(feature = "orchard")]
 pub(super) fn queue_hybrid_rescan(
-    conn: &rusqlite::Transaction<'_>,
+    conn: &rusqlite::Connection,
     range: Range<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
     conn.execute(
@@ -115,13 +115,16 @@ pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
 ) -> Result<(), SqliteClientError> {
-    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, params)?)
+    let Some(start) = first_hybrid_height(conn, params)? else {
+        return Ok(());
+    };
+    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, start)?)
 }
 
 /// Reopens the blocks at `heights`, which are in order.
 #[cfg(feature = "orchard")]
 fn queue_hybrid_rescans(
-    conn: &rusqlite::Transaction<'_>,
+    conn: &rusqlite::Connection,
     heights: &[u32],
 ) -> Result<(), SqliteClientError> {
     for run in heights.chunk_by(|height, next| height + 1 == *next) {
@@ -131,26 +134,39 @@ fn queue_hybrid_rescans(
     Ok(())
 }
 
-/// The heights of the scanned blocks that [`queue_blocks_without_payloads`] reopens, lowest first.
+/// The first height that can hold a hybrid payment to some account. There is none without a switched
+/// key, since no account has a hybrid address then.
 #[cfg(feature = "orchard")]
-fn blocks_without_payloads<P: consensus::Parameters>(
+fn first_hybrid_height<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
+) -> Result<Option<BlockHeight>, SqliteClientError> {
+    let birthday: Option<u32> = conn.query_row(
+        "SELECT MIN(a.birthday_height) FROM accounts a
+         JOIN switched_ironwood_keys k ON k.account_id = a.id",
+        [],
+        |row| row.get(0),
+    )?;
+    let nu9 = params.activation_height(NetworkUpgrade::Nu9);
+    Ok(nu9
+        .zip(birthday)
+        .map(|(nu9, birthday)| nu9.max(birthday.into())))
+}
+
+/// The heights from `start` on of the scanned blocks that were read without payloads, lowest first.
+#[cfg(feature = "orchard")]
+fn blocks_without_payloads(
+    conn: &rusqlite::Connection,
+    start: BlockHeight,
 ) -> Result<Vec<u32>, SqliteClientError> {
-    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
-        return Ok(vec![]);
-    };
-    // Without a switched key there is no hybrid address, and the query matches nothing.
     let heights = conn
         .prepare_cached(
             "SELECT b.height FROM blocks b
              LEFT JOIN hybrid_scanned_blocks h ON h.height = b.height AND h.block_hash = b.hash
-             WHERE h.height IS NULL AND b.height >= MAX(?1, (
-                 SELECT MIN(a.birthday_height) FROM accounts a
-                 JOIN switched_ironwood_keys k ON k.account_id = a.id))
+             WHERE h.height IS NULL AND b.height >= ?1
              ORDER BY b.height",
         )?
-        .query_map([u32::from(nu9)], |row| row.get::<_, u32>(0))?
+        .query_map([u32::from(start)], |row| row.get::<_, u32>(0))?
         .collect::<Result<_, _>>()?;
     Ok(heights)
 }
@@ -159,43 +175,16 @@ fn blocks_without_payloads<P: consensus::Parameters>(
 /// since it read `batch`. The batch itself was already tried with all of them.
 ///
 /// All blocks after the batch were read with fewer addresses. So were those before it, but they
-/// matter only above a block that the wallet has yet to read. A payment there can bring a later one
-/// within reach without adding an address, so nothing would reopen the later one then. With no such
-/// block, the chain up to the batch was read in order, and nothing in it is reopened.
+/// matter only above a block that the wallet has yet to read, as [`rescan_above_unread_block`]
+/// says.
 #[cfg(feature = "orchard")]
 pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
     batch: Range<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
-    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
-        return Ok(());
-    };
     let ranges = suggest_scan_ranges(conn, Scanned)?;
-    let unread = ranges
-        .iter()
-        .filter(|range| range.priority() > Scanned)
-        .filter_map(|range| range.truncate_start(nu9))
-        .map(|range| range.block_range().start);
-    let without_payloads = blocks_without_payloads(conn, params)?;
-    let first_unread = (without_payloads.first())
-        .map(|height| BlockHeight::from(*height))
-        .into_iter()
-        .chain(unread)
-        .min();
-    if let Some(first_unread) = first_unread {
-        // The blocks without payloads are reopened separately, by `queue_blocks_without_payloads`.
-        let heights = conn
-            .prepare_cached(
-                "SELECT height FROM hybrid_scanned_blocks
-                 WHERE height > ?1 AND height < ?2 ORDER BY height",
-            )?
-            .query_map([u32::from(first_unread), u32::from(batch.start)], |row| {
-                row.get(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        queue_hybrid_rescans(conn, &heights)?;
-    }
+    rescan_above_unread_block(conn, params, Some(batch.start))?;
     for range in ranges {
         if range.priority() == Scanned
             && let Some(later) = range.truncate_start(batch.end)
@@ -204,6 +193,53 @@ pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
         }
     }
     Ok(())
+}
+
+/// Reopens the blocks read with payloads, below `end` if given, that lie above a block that the
+/// wallet has yet to read. Call this when it starts to watch more addresses.
+///
+/// A payment in the unread block can bring a later one within reach without adding an address, so
+/// nothing would reopen the later one then. With no unread block, the chain was read in order, and
+/// nothing is reopened.
+#[cfg(feature = "orchard")]
+pub(crate) fn rescan_above_unread_block<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    end: Option<BlockHeight>,
+) -> Result<(), SqliteClientError> {
+    let Some(start) = first_hybrid_height(conn, params)? else {
+        return Ok(());
+    };
+    let ranges = suggest_scan_ranges(conn, Scanned)?;
+    let unread = ranges
+        .iter()
+        .filter(|range| range.priority() > Scanned)
+        .filter_map(|range| range.truncate_start(start))
+        .map(|range| range.block_range().start);
+    let without_payloads = blocks_without_payloads(conn, start)?;
+    let Some(first_unread) = (without_payloads.first())
+        .map(|height| BlockHeight::from(*height))
+        .into_iter()
+        .chain(unread)
+        .min()
+    else {
+        return Ok(());
+    };
+    // The blocks without payloads are reopened separately, by `queue_blocks_without_payloads`.
+    let heights = conn
+        .prepare_cached(
+            "SELECT height FROM hybrid_scanned_blocks
+             WHERE height > ?1 AND height < ?2 ORDER BY height",
+        )?
+        .query_map(
+            [
+                u32::from(first_unread),
+                end.map_or(u32::MAX, BlockHeight::into),
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    queue_hybrid_rescans(conn, &heights)
 }
 
 pub(crate) fn insert_queue_entries<'a>(
@@ -267,7 +303,7 @@ impl WalletError for WalletMigrationError {
 }
 
 pub(crate) fn replace_queue_entries<E: WalletError>(
-    conn: &rusqlite::Transaction<'_>,
+    conn: &rusqlite::Connection,
     query_range: &Range<BlockHeight>,
     entries: impl Iterator<Item = ScanRange>,
     force_rescans: bool,

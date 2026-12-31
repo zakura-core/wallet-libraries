@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- `HybridAddressStore::retain_hybrid_addresses` must queue again the scanned blocks above the lowest
+  unread one when it raises the count. Custom stores must do the same.
+
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 

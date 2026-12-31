@@ -1448,7 +1448,7 @@ async fn check_case(case: &Case) {
     );
 
     // The seed alone restores what is within reach of the addresses paid before. In any order it
-    // finds at least that, since a newly found address makes it read the later blocks again.
+    // finds at least that, since it reads again what a newly found address may bring within reach.
     let mut seed_only = App::new(TestDbFactory::default());
     let tip = chain.height().into();
     seed_only.st.wallet_mut().update_chain_tip(tip).unwrap();
@@ -1705,6 +1705,35 @@ fn a_restore_finds_a_payment_between_two_to_an_earlier_address() {
             assert!(notes.contains_key(&id), "{id:?} is missing");
         }
     }
+}
+
+/// The same must hold if the app gives out the early address while the restore is still reading.
+/// The payment to it then adds no address, so finding it doesn't bring back the late payment.
+#[test]
+fn an_address_issued_during_a_restore_hides_no_payment() {
+    let mut world = World::new(0, false);
+    world.issued[0] = 11;
+    let early = pay_address(&mut world, 0);
+    let late = pay_address(&mut world, 10);
+    let (chain, tip) = (&world.chain, world.chain.height());
+    let mut restored = App::new(TestDbFactory::default());
+    let account = restored.accounts[0];
+    let db = restored.st.wallet_mut().db_mut();
+    db.update_chain_tip(tip.into()).unwrap();
+    restored.scan_blocks(chain, tip..tip + 1, true);
+    let db = restored.st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 1).unwrap();
+
+    let rng = &mut world.scan_rng;
+    restored.scan(chain, Order::NewestFirst, true, 1_000, rng);
+    assert!(restored.up_to_date(chain));
+    let notes = restored.notes();
+    assert!(notes.contains_key(&early) && notes.contains_key(&late));
+
+    // Once it has read everything, a new address needs no block again.
+    let db = restored.st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 20).unwrap();
+    assert!(restored.up_to_date(chain));
 }
 
 /// A wallet that has read only the newest blocks can go back to a block before them and then read
