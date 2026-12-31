@@ -1,5 +1,5 @@
 //! Build, approve and prove exactly the inputs and output amounts that were reviewed.
-use super::*;
+use super::{keystone::CoinKey, *};
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
@@ -202,8 +202,7 @@ fn joinsplit<const N: usize, const M: usize>(
     let spent = inputs.iter().map(|(note, _)| *note).collect();
     let notes = outputs.each_ref().map(|output| {
         let to = match output.to {
-            // An internal address, so that the wallet trusts the note like any other change.
-            To::Change => keys.switched.address_at(0u32, zip32::Scope::Internal),
+            To::Change => change_address(&keys.switched),
             To::Address(receiver, _) | To::Padding(receiver) => receiver,
         };
         (to, NoteValue::from_raw(output.value))
@@ -295,6 +294,8 @@ pub struct Draft<A> {
     pub(super) outputs: Vec<Output>,
     /// The keys of the account, unless the wallet doesn't have them yet.
     pub(super) keys: Option<ViewingKeys>,
+    /// Where the keys of the coins that it spends come from, for a Keystone.
+    pub(super) coin_keys: Vec<CoinKey>,
     seed: [u8; 32],
 }
 
@@ -313,6 +314,7 @@ impl<A: Copy> Draft<A> {
             inputs,
             outputs,
             keys,
+            coin_keys: vec![],
             seed: rand::random(),
         }
     }
@@ -348,8 +350,8 @@ impl<A: Copy> Draft<A> {
         }
         let built = self.built(keys, delivery)?;
         let notes = self.outputs.iter().zip(built.notes()).enumerate();
-        let outputs = notes
-            .filter(|(_, (output, _))| output.value != 0)
+        let mut outputs: Vec<_> = notes
+            .filter(|(_, (output, _))| output.value != 0 || output.memo != MemoBytes::empty())
             .filter_map(|(index, (output, note))| {
                 let recipient = match &output.to {
                     // The account holds its own change from now on instead of having sent it.
@@ -373,6 +375,9 @@ impl<A: Copy> Draft<A> {
                 ))
             })
             .collect();
+        if let Some(coins) = self.proposal.terms.coins() {
+            outputs.extend(coin_outputs(coins)?);
+        }
         Ok(Unsigned {
             record: Record {
                 switched: Some(keys.switched.clone()),
@@ -444,10 +449,7 @@ impl Built {
         }
 
         let mut open = vec![];
-        let (effects, witnesses) = if matches!(
-            terms.request,
-            Request::IronwoodPayment(_) | Request::MixedPayment(_)
-        ) {
+        let (effects, witnesses) = if matches!(terms.request, Request::IronwoodPayment(_)) {
             // See the function `joinsplits` for which notes each takes.
             let mut spent = spent.rchunks(JOINSPLIT_NOTES).flatten().cloned();
             let (mut joinsplits, mut fives, mut two) = (vec![], vec![], None);
@@ -701,10 +703,7 @@ impl<A> Unsigned<A> {
         let tx = effects
             .authorize_with_transparent(authorization, scripts)
             .map_err(failed)?;
-        if let Some(coins) = &self.coins {
-            coins
-                .verify_vault_signatures(&tx)
-                .map_err(|_| Error::Invalid("Invalid vault signature"))?;
+        if self.coins.is_some() {
             let fee = tx.pq_shielded().and_then(|op| op.fee_inputs());
             let fee = fee.and_then(FeeInputs::minimum_fee).map(u64::from);
             if fee != Some(self.record.proposal.terms.fee) {
@@ -763,7 +762,7 @@ impl<A: Copy> Proven<A> {
     /// The wallet must have scanned every block through its current tip, or every one after those
     /// that the caller of [`Spendable::Checked`] has checked, since a new one could spend the notes
     /// too. If it hasn't, store the same transaction again once it has. The coins
-    /// of [`propose_mixed`](super::propose_mixed) are the caller's to check again.
+    /// of a [`Shielding`] are the caller's to check again.
     ///
     /// Serialize wallet writes during this call, as for [`create`]. Two connections that store
     /// different transactions at the same moment could otherwise both find the same note unspent.
@@ -833,67 +832,40 @@ mod tests {
     use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqSigner, SeedPqSigner};
     use zcash_primitives::transaction::{
         TransactionData, TxVersion,
-        pq::pczt::{self as section, KeyOrigin},
+        pq::pczt::KeyOrigin,
         v7::{PqTxOut, pq_shielded::Verifier},
     };
     use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType, TEST_NETWORK};
 
+    /// The notes also cover what the output adds to the fee.
     #[test]
-    fn mixed_payment_pays_both_address_types_and_preserves_the_fee() {
-        use zcash_script::script::Evaluable as _;
-        let keys =
-            SpendingKeys::from_seed(&MAIN_NETWORK, &[23; 32], zip32::AccountId::ZERO).unwrap();
-        let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
-        let legacy = transparent::pczt::Output::parse(
-            100_000,
-            transparent::address::TransparentAddress::PublicKeyHash([1; 20])
-                .script()
-                .to_bytes(),
-            None,
-            Default::default(),
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let vault = section::Output::parse(
-            50_000,
-            0,
-            1,
-            [7; 32],
-            None,
-            Default::default(),
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let coins = IronwoodPayment::new(
-            MAIN_NETWORK.network_type(),
-            to.address(),
-            Funding::WithNotes,
-            transparent::pczt::Bundle::parse(vec![], vec![legacy]).unwrap(),
-            section::Bundle::parse(vec![], vec![vault]).unwrap(),
-            vec![],
-        )
-        .unwrap();
-        let request = Request::MixedPayment(to);
-        let other = IronwoodReceiver::from_keys(&keys, 1).unwrap();
-        assert!(terms(&Request::MixedPayment(other), Some(&coins), &[300_000], &[]).is_none());
-        let (fee, values) = terms(&request, Some(&coins), &[300_000], &[]).unwrap();
-        assert_eq!(fee, 65_200);
-        assert_eq!(values, vec![42_400, 42_400]);
-        assert!(terms(&request, Some(&coins), &[150_000 + fee - 1], &[]).is_none());
-        assert!(
-            terms(
-                &Request::KeySwitch(OldPool::Ironwood),
-                Some(&coins),
-                &[300_000],
-                &[]
-            )
-            .is_none()
-        );
-        let outputs = coin_outputs::<(), ()>(&MAIN_NETWORK, &coins).unwrap();
-        assert_eq!(outputs[0].output_index(), 0);
-        assert_eq!(outputs[1].output_index(), 1);
+    fn notes_pay_a_transparent_address() {
+        let network = MAIN_NETWORK.network_type();
+        let keys = SpendingKeys::from_seed(&MAIN_NETWORK, &[23; 32], zip32::AccountId::ZERO);
+        let key = keys.unwrap().payment_viewing_key().unwrap();
+        let to = Destination::Legacy {
+            network,
+            address: TransparentAddress::PublicKeyHash([1; 20]),
+        };
+        let amount = Zatoshis::const_from_u64(100_000);
+        let coins = shield::pay_from_notes(network, &to, amount, change_address(&key)).unwrap();
+        let outputs = coin_outputs::<()>(&coins).unwrap();
+        let [output] = &outputs[..] else { panic!() };
+        let Recipient::External {
+            recipient_address, ..
+        } = output.recipient()
+        else {
+            panic!()
+        };
+        let payment = Payment::without_memo(recipient_address.clone(), amount);
+        let request = Request::IronwoodPayment(vec![payment]);
+        let pays = |notes: &[u64]| terms(&request, Some(&coins), notes, &[]);
+        let fee = 64_000 + 400;
+        assert_eq!(pays(&[300_000]), Some((fee, vec![200_000 - fee, 0])));
+        assert_eq!(pays(&[100_000 + fee]), Some((fee, vec![0, 0])));
+        assert_eq!(pays(&[100_000 + fee - 1]), None);
+        let switch = Request::KeySwitch(OldPool::Ironwood);
+        assert!(terms(&switch, Some(&coins), &[300_000], &[]).is_none());
     }
 
     /// The spending keys of the wallet that [`shielding`] is for.
@@ -902,7 +874,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Shields part of a transparent and a PQ transparent coin without any notes. Returns the
+    /// Shields part of a transparent and a PQ transparent coin. Returns the
     /// reviewed terms and the transaction to sign.
     fn shielding(
         seed: &SecretVec<u8>,
@@ -910,7 +882,7 @@ mod tests {
         legacy_key: &SecretKey,
     ) -> (ReviewedTerms, Unsigned<()>) {
         let keys = keys(seed);
-        let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
+        let viewing = keys.viewing_keys().unwrap();
         let first = PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap();
         let (policy, account) = (PqKeyPolicy::first_slice(), zip32::AccountId::ZERO);
         let owned = signer.keygen_public(account, policy, first).ok().unwrap();
@@ -937,15 +909,20 @@ mod tests {
         let tx = TransactionData::from_parts(version, branch, 0, 0.into(), None, None, None, None);
         let tx = tx.freeze().unwrap();
         let amount = PaymentAmount::Exact(Zatoshis::const_from_u64(600_000));
-        let plan = plan_shielding(NetworkType::Main, &[(legacy, tx.clone()), (pq, tx)], amount);
+        let plan = plan_shielding(
+            NetworkType::Main,
+            &[(legacy, tx.clone()), (pq, tx)],
+            amount,
+            CoinSigner::Software,
+        );
         let plan = plan.unwrap();
         assert_eq!(plan.coins().len(), 2);
         assert!(plan.change().is_positive());
-        let coins = plan.payment(to.address()).unwrap();
-        let request = Request::MixedPayment(to);
+        let coins = plan.payment(change_address(&viewing.switched)).unwrap();
+        let request = Request::IronwoodPayment(vec![]);
         let (fee, outputs) = terms(&request, Some(&coins), &[], &[]).unwrap();
         assert_eq!(fee, plan.fee().into_u64());
-        assert_eq!(outputs.iter().sum::<u64>(), 600_000);
+        assert_eq!(outputs, [600_000, 0]);
         let terms = ReviewedTerms {
             request,
             coins: Some(Arc::new(coins)),
@@ -957,15 +934,15 @@ mod tests {
         };
         let proposal = Proposal {
             network: MAIN_NETWORK.network_type(),
-            recipient: None,
+            payees: vec![],
             account: (),
             spendable: Spendable::Confirmed(ConfirmationsPolicy::MIN),
             locks: LockedInputPolicy::Exclude,
+            change_memo: None,
             terms: terms.clone(),
             readable: true,
         };
-        let viewing = keys.viewing_keys().unwrap();
-        let made = ironwood_outputs(&MAIN_NETWORK, &proposal, false).unwrap();
+        let made = ironwood_outputs(&proposal, false).unwrap();
         let inputs = Inputs {
             legacy: viewing.legacy.clone(),
             switched: Some(viewing.switched.clone()),
@@ -1019,7 +996,6 @@ mod tests {
             tx.pq_shielded().unwrap().fee_inputs(),
             Some(coins.fee_inputs())
         );
-        coins.verify_vault_signatures(&tx).unwrap();
         let spent = coins.transparent().inputs().iter();
         let spent = spent.map(|coin| TxOut::new(*coin.value(), coin.script_pubkey().into()));
         let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();

@@ -1072,7 +1072,7 @@ fn a_wallet_that_only_reads_hybrid_payments_refuses_to_make_one() {
     let payment =
         zip321::Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
     assert!(matches!(
-        crate::pq_shielded::receiver(&MAIN_NETWORK, &payment),
+        crate::pq_shielded::payee(&MAIN_NETWORK, &payment),
         Err("This wallet can't pay hybrid addresses")
     ));
 }

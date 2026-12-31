@@ -78,7 +78,7 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy + Eq + std::hash::Hash,
 {
-    let Some(IronwoodRecipient::Hybrid(to)) = proposal.recipient.as_ref() else {
+    let [Payee::Hybrid(to)] = &proposal.payees[..] else {
         return Err(Error::Invalid("Expected a hybrid Ironwood payment"));
     };
     if !proposal.readable {

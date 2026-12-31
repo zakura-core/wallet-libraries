@@ -79,12 +79,14 @@ and this library adheres to Rust's notion of
   withdrawals, key switches and Ironwood payments of NU9, and storing one marks
   every note it spends as spent.
 - `pq_shielded::propose_payment` pays from an account's switched notes or, if these don't cover it
-  and the signer can approve a key switch, from its old Ironwood notes.
+  and the signer can approve a key switch, from its old Ironwood notes. Only switched notes can pay
+  a transparent or PQ transparent address.
   `pq_shielded::propose_max_payment` proposes the largest such payment, and
   `ReviewedTerms::key_switch_change` tells what one moves to the switched key.
 - From NU9, `pq_shielded::plan_shielding` chooses the transparent and PQ transparent coins that one
-  transaction shields, with its fee and change. `Shielding::propose` proposes the payment, and
-  `pq_shielded::sign_coins` signs the coins for `pq_shielded::create_with_signer`.
+  transaction shields, with its fee and change. `Shielding::propose` proposes the transaction,
+  which shields them for the account or pays someone else's shielded address. For a software
+  account, `pq_shielded::sign_coins` signs the coins for `pq_shielded::create_with_signer`.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, key switches
   and Ironwood payments. A key switch pays the account's switched key, which is
@@ -101,7 +103,10 @@ and this library adheres to Rust's notion of
   locked, and `NotScanned` that the wallet has to scan a new block first.
   `pq_shielded::plan_key_switches` lists all the key switches that the account
   can make now for one pool. A payment sends an exact amount and a memo from up
-  to 15 notes and returns the change. `pq_shielded::largest_payment` is the
+  to 15 notes and returns the change. It pays one address of any kind, or up to
+  `pq_shielded::PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
+  `Proposal::with_change_memo` leaves the account a memo with its change.
+  `pq_shielded::largest_payment` is the
   most that one can send, and `TooManyNotes` means that the account can send an
   amount only in several payments. `Request::KeySwitchPayment` sends the amount
   from up to 20 old Ironwood notes instead, and
@@ -122,8 +127,9 @@ and this library adheres to Rust's notion of
   `Draft::keystone_request` and `Draft::read_keystone_approval` get the device's
   approval. A key switch doesn't need the device's new keys, since the reply has
   them. `ViewingKeys::from_keystone` reads the ones that the device shares when a
-  wallet connects. The device shows the recipient's address as the `Payment` has
-  it. Transparent coins and Sapling withdrawals still need the software keys.
+  wallet connects. The device shows each recipient's address as the `Payment` has
+  it. It also signs for the transparent and PQ transparent coins that a
+  transaction shields. Sapling withdrawals still need the software keys.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

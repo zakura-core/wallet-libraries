@@ -188,6 +188,9 @@ fn requested(mut request: &[u8]) -> Vec<([u8; 32], &str)> {
     if switches {
         let proofs = take(1)[0];
         take(usize::from(proofs) * 10 * NOTE);
+    } else {
+        // No coins, and no payment to a transparent address.
+        assert_eq!(take(2), [0, 0]);
     }
     assert!(request.is_empty());
     outputs
@@ -269,7 +272,7 @@ fn store_path_with_frontier(st: &mut Wallet, pool: Pool) -> (TreeState, Recovery
 
 /// Stores the Ironwood tree at the tip as a private update does, which downloads no blocks. Every
 /// note scanned so far has to be the wallet's own.
-fn store_head(st: &mut Wallet) -> TreeState {
+pub(super) fn store_head(st: &mut Wallet) -> TreeState {
     let db = st.wallet_mut().db_mut();
     let notes = db.recovery_head_notes().unwrap();
     // Other people's notes fill the group, so that the wallet needs siblings from the server.
@@ -508,7 +511,9 @@ fn an_answer_with_other_keys_is_refused_without_change() {
         assert_eq!(proposal.terms().outputs(), outputs);
         let tree = store_head(&mut st);
         let draft = draft(st.wallet().db(), &network, None, &proposal, &tree, None).unwrap();
-        let reply = keys(&st).keystone_approval_reply(&draft).unwrap();
+        let reply = keys(&st)
+            .keystone_approval_reply(&draft, |_, _| Ok(vec![]))
+            .unwrap();
         // The public key, the secret and both, which follow the six bytes that start a reply.
         let other = stranger(&st).keystone_shares();
         for swapped in [0..36, 36..68, 0..68] {
@@ -913,13 +918,15 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 }
                 _ => assert_eq!(recipients[..2], ["change", "padding"]),
             }
-            let reply = keys.keystone_approval_reply(&draft).unwrap();
+            let reply = keys
+                .keystone_approval_reply(&draft, |_, _| Ok(vec![]))
+                .unwrap();
             // The firmware's tests expect the same: a payment's reply has the public key, and that
             // of a key switch the other keys and the `SigHash` too. The approval has its length.
             let start = if pays {
-                [b"HWKS\x0f\x04", &shared[..36]].concat()
+                [b"HWKS\x10\x04", &shared[..36]].concat()
             } else {
-                [b"HWKS\x0f\x02", &shared[..]].concat()
+                [b"HWKS\x10\x02", &shared[..]].concat()
             };
             let rest = &reply.strip_prefix(&start[..]).unwrap()[if pays { 0 } else { 32 }..];
             let (len, approval) = rest.split_at(4);
@@ -930,9 +937,9 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
                 damaged[damaged_at] ^= 1;
                 assert!(draft.read_keystone_approval(&damaged).is_err());
             }
-            let (unsigned, approval) = draft.read_keystone_approval(&reply).unwrap();
+            let (unsigned, approval, scripts) = draft.read_keystone_approval(&reply).unwrap();
             assert_eq!(unsigned.viewing_keys().to_bytes(), viewing.to_bytes());
-            (request, unsigned.prove(&approval, vec![]).unwrap())
+            (request, unsigned.prove(&approval, scripts).unwrap())
         });
         let id = match &proven {
             Some((_, proven)) => {

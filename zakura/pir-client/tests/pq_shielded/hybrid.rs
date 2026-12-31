@@ -1278,7 +1278,7 @@ fn internal_receivers_are_reserved_at_every_index() {
                 st.wallet().db(),
                 st.network(),
                 account,
-                Request::IronwoodPayment(payment),
+                Request::IronwoodPayment(vec![payment]),
                 MIN
             ),
             Err(TransactionError::Invalid(
@@ -1321,10 +1321,10 @@ fn hybrid_payments_require_a_nu9_target_height() {
     let to = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
         .receiver_at(0u32, zip32::Scope::External)
         .encode(st.network().network_type());
-    let request = Request::IronwoodPayment(pq_shielded::Payment::without_memo(
+    let request = Request::IronwoodPayment(vec![pq_shielded::Payment::without_memo(
         to.parse().unwrap(),
         Zatoshis::const_from_u64(36_000),
-    ));
+    )]);
     // Keep the wallet and target block fixed. Only the activation height changes.
     let at_activation = LocalNetwork {
         nu9: Some(tip + 1),
@@ -1387,7 +1387,7 @@ fn hybrid_creation_requires_known_sender_history_only_for_hybrid_outputs() {
         st.wallet().db(),
         &network,
         account,
-        Request::IronwoodPayment(pay),
+        Request::IronwoodPayment(vec![pay]),
         MIN,
     )
     .unwrap();
@@ -1568,7 +1568,7 @@ fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
             db,
             &network,
             account,
-            Request::IronwoodPayment(payment),
+            Request::IronwoodPayment(vec![payment]),
             MIN,
         )
         .unwrap();
@@ -1665,7 +1665,7 @@ fn concurrent_payment(mine: bool) {
             db,
             &network,
             account,
-            Request::IronwoodPayment(payment),
+            Request::IronwoodPayment(vec![payment]),
             MIN,
         )
         .unwrap()
@@ -1820,7 +1820,7 @@ async fn a_sender_restored_from_its_seed_continues_with_the_same_recipient() {
         let (value, text) = (Zatoshis::const_from_u64(PAID), memo(text));
         let payment =
             pq_shielded::Payment::new(address, Some(value), Some(text), None, None, vec![]);
-        let request = Request::IronwoodPayment(payment.unwrap());
+        let request = Request::IronwoodPayment(vec![payment.unwrap()]);
         let proposal = propose(db, &network, account, request, MIN).unwrap();
         let id = if to.is_some() {
             let birthday = db.get_account_birthday(account).unwrap();
