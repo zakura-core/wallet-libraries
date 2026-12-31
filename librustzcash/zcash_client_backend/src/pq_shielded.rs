@@ -17,11 +17,16 @@
 //! [`Draft::keystone_request`], and [`Draft::read_keystone_approval`] gets the unsigned
 //! transaction and its approval from the answer.
 //!
+//! To shield transparent and PQ transparent coins, let [`plan_shielding`] choose them, propose the
+//! reviewed [`Shielding`], and create the transaction with [`create_with_signer`] and
+//! [`sign_coins`].
+//!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
 pub mod hybrid_ironwood;
 mod keystone;
 mod prove;
+mod shield;
 
 use crate::{
     data_api::{
@@ -50,6 +55,7 @@ pub use pczt::v3::{Funding, IronwoodPayment};
 pub use prove::{Approval, Draft, Proven, Unsigned};
 use prove::{NoteDelivery, Output, Record, To};
 use sapling::zip32::ExtendedSpendingKey;
+pub use shield::{Shielding, plan_shielding, sign_coins};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashMap},

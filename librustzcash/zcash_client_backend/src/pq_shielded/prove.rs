@@ -821,12 +821,21 @@ impl<A: Copy> Proven<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use transparent::pq::{ParameterSet, bonsai as vault, output::SIGNING_CONTEXT, single_key};
-    use zcash_primitives::transaction::{
-        pq::{pczt as section, single_key_script_sig, single_key_script_sig_len},
-        v7::pq_shielded::Verifier,
+    use crate::pq_transparent::payment::{PaymentAmount, SelectedCoin};
+    use secp256k1::{PublicKey, SecretKey};
+    use secrecy::{ExposeSecret, SecretVec};
+    use transparent::{
+        address::TransparentAddress,
+        bundle::{OutPoint, TxOut},
+        pq::{ParameterSet, single_key},
     };
-    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType};
+    use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqSigner, SeedPqSigner};
+    use zcash_primitives::transaction::{
+        TransactionData, TxVersion,
+        pq::pczt::{self as section, KeyOrigin},
+        v7::{PqTxOut, pq_shielded::Verifier},
+    };
+    use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType, TEST_NETWORK};
 
     #[test]
     fn mixed_payment_pays_both_address_types_and_preserves_the_fee() {
@@ -886,61 +895,72 @@ mod tests {
         assert_eq!(outputs[1].output_index(), 1);
     }
 
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "proof generation requires --release")]
-    fn shield_vault_coin_with_no_notes_and_verify_the_signed_quote() {
-        let keys =
-            SpendingKeys::from_seed(&MAIN_NETWORK, &[42; 32], zip32::AccountId::ZERO).unwrap();
+    /// The spending keys of the wallet that [`shielding`] is for.
+    fn keys(seed: &SecretVec<u8>) -> SpendingKeys {
+        SpendingKeys::from_seed(&MAIN_NETWORK, seed.expose_secret(), zip32::AccountId::ZERO)
+            .unwrap()
+    }
+
+    /// Shields part of a transparent and a PQ transparent coin without any notes. Returns the
+    /// reviewed terms and the transaction to sign.
+    fn shielding(
+        seed: &SecretVec<u8>,
+        signer: &mut impl PqSigner,
+        legacy_key: &SecretKey,
+    ) -> (ReviewedTerms, Unsigned<()>) {
+        let keys = keys(seed);
         let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
-        let key = vault::SigningKey::from_seed(vault::KeyMode::Regular, &[3; vault::SEED_BYTES]);
-        let body = single_key::body(ParameterSet::Bonsai, &key.public_key()).unwrap();
-        let lock = single_key::commitment(ParameterSet::Bonsai, &key.public_key()).unwrap();
-        let input = section::Input::parse(
-            [3; 32],
-            0,
-            None,
-            None,
-            None,
-            None,
-            500_000,
-            0,
-            1,
-            lock,
-            Some(body.0.clone()),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        )
-        .unwrap();
-        let coins = IronwoodPayment::new(
-            NetworkType::Regtest,
-            to.address(),
-            Funding::CoinsOnly,
-            transparent::pczt::Bundle::parse(vec![], vec![]).unwrap(),
-            section::Bundle::parse(vec![input], vec![]).unwrap(),
-            vec![single_key_script_sig_len(
+        let first = PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap();
+        let (policy, account) = (PqKeyPolicy::first_slice(), zip32::AccountId::ZERO);
+        let owned = signer.keygen_public(account, policy, first).ok().unwrap();
+        let public_key = owned[0].public_key;
+        let lock = single_key::commitment(ParameterSet::Bonsai, &public_key).unwrap();
+        let pq = SelectedCoin::PqTransparent {
+            outpoint: OutPoint::new([3; 32], 0),
+            coin: PqTxOut::new(
+                Zatoshis::const_from_u64(500_000),
                 ParameterSet::Bonsai,
-                body.0.len(),
-            )],
-        )
-        .unwrap();
+                lock,
+            ),
+            public_key,
+            origin: KeyOrigin::new([1; 32], 333, vec![133, 0, 0, 0], 1, 0),
+        };
+        let public_key = PublicKey::from_secret_key(legacy_key);
+        let script = TransparentAddress::from_pubkey(&public_key).script().into();
+        let legacy = SelectedCoin::Legacy {
+            outpoint: OutPoint::new([4; 32], 0),
+            coin: TxOut::new(Zatoshis::const_from_u64(300_000), script),
+            public_key,
+        };
+        let (version, branch) = (TxVersion::V5, BranchId::Nu5);
+        let tx = TransactionData::from_parts(version, branch, 0, 0.into(), None, None, None, None);
+        let tx = tx.freeze().unwrap();
+        let amount = PaymentAmount::Exact(Zatoshis::const_from_u64(600_000));
+        let plan = plan_shielding(NetworkType::Main, &[(legacy, tx.clone()), (pq, tx)], amount);
+        let plan = plan.unwrap();
+        assert_eq!(plan.coins().len(), 2);
+        assert!(plan.change().is_positive());
+        let coins = plan.payment(to.address()).unwrap();
         let request = Request::MixedPayment(to);
         let (fee, outputs) = terms(&request, Some(&coins), &[], &[]).unwrap();
+        assert_eq!(fee, plan.fee().into_u64());
+        assert_eq!(outputs.iter().sum::<u64>(), 600_000);
+        let terms = ReviewedTerms {
+            request,
+            coins: Some(Arc::new(coins)),
+            inputs: vec![],
+            value: 0,
+            released: None,
+            fee,
+            outputs,
+        };
         let proposal = Proposal {
             network: MAIN_NETWORK.network_type(),
             recipient: None,
             account: (),
             confirmations: ConfirmationsPolicy::MIN,
             locks: LockedInputPolicy::Exclude,
-            terms: ReviewedTerms {
-                request,
-                coins: Some(Arc::new(coins)),
-                inputs: vec![],
-                value: 0,
-                released: None,
-                fee,
-                outputs,
-            },
+            terms: terms.clone(),
         };
         let viewing = keys.viewing_keys().unwrap();
         let made = ironwood_outputs(&MAIN_NETWORK, &proposal, false).unwrap();
@@ -961,27 +981,52 @@ mod tests {
             ironwood: Some([0; 32]),
         };
         let draft = Draft::new(&MAIN_NETWORK, &proposal, inputs, made, None);
-        let unsigned = draft.build(&viewing, None).unwrap();
-        let digest = unsigned.effects().signature_hashes().unwrap();
-        let digest = digest.pq_signature_hash(0).unwrap();
-        let signature = key.sign(digest.as_ref(), SIGNING_CONTEXT).unwrap();
-        let approval = keys.approve(&unsigned).unwrap();
-        let coins = proposal.terms().coins().unwrap();
-        assert!(coins.check_scripts(unsigned.effects(), &[]).is_err());
-        let scripts = vec![single_key_script_sig(&signature, &body.0)];
-        let tx = unsigned.prove(&approval, scripts).unwrap().tx;
+        (terms, draft.build(&viewing, None).unwrap())
+    }
+
+    #[test]
+    fn signed_coins_match_the_reviewed_fee() {
+        let seed = SecretVec::new(vec![42; 32]);
+        let height = 4_000_000.into();
+        let mut signer = SeedPqSigner::new(&seed, &MAIN_NETWORK, height).unwrap();
+        let key = SecretKey::from_secret_bytes([7; 32]).unwrap();
+        let (terms, unsigned) = shielding(&seed, &mut signer, &key);
+        let (coins, effects) = (terms.coins().unwrap(), unsigned.effects());
+        let scripts = sign_coins::<()>(coins, effects, |_| Some(key), &mut signer).unwrap();
+        coins.check_scripts(effects, &scripts).unwrap();
+        assert!(coins.check_scripts(effects, &scripts[1..]).is_err());
+        let other = SecretKey::from_secret_bytes([8; 32]).unwrap();
+        assert!(sign_coins::<()>(coins, effects, |_| Some(other), &mut signer).is_err());
+        let mut other = SeedPqSigner::new(&seed, &TEST_NETWORK, 5_000_000.into()).unwrap();
+        assert!(sign_coins::<()>(coins, effects, |_| Some(key), &mut other).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "proof generation requires --release")]
+    fn shield_coins_with_no_notes_and_verify_the_transaction() {
+        let seed = SecretVec::new(vec![42; 32]);
+        let height = 4_000_000.into();
+        let mut signer = SeedPqSigner::new(&seed, &MAIN_NETWORK, height).unwrap();
+        let key = SecretKey::from_secret_bytes([7; 32]).unwrap();
+        let (terms, unsigned) = shielding(&seed, &mut signer, &key);
+        let coins = terms.coins().unwrap();
+        let scripts = sign_coins::<()>(coins, unsigned.effects(), |_| Some(key), &mut signer);
+        let approval = keys(&seed).approve(&unsigned).unwrap();
+        let tx = unsigned.prove(&approval, scripts.unwrap()).unwrap().tx;
         assert_eq!(
             tx.pq_shielded().unwrap().fee_inputs(),
             Some(coins.fee_inputs())
         );
         coins.verify_vault_signatures(&tx).unwrap();
+        let spent = coins.transparent().inputs().iter();
+        let spent = spent.map(|coin| TxOut::new(*coin.value(), coin.script_pubkey().into()));
         let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
         assert!(tx.verify_pq_shielded_with_coins(
             Verifier::IronwoodPayment {
                 two: Some(&verifier),
                 five: None
             },
-            &[],
+            &spent.collect::<Vec<_>>(),
             &coins.pq_transparent().coins()
         ));
     }

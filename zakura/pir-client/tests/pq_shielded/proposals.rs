@@ -18,8 +18,8 @@ use zcash_client_backend::{
     pq_shielded::{
         Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
         Proposal, Request, ReviewedTerms, SpendingKeys, ViewingKeys, largest_key_switch_payment,
-        largest_payment, plan_sapling_withdrawals, propose, propose_max_payment, propose_mixed,
-        propose_payment,
+        largest_payment, plan_sapling_withdrawals, plan_shielding, propose, propose_max_payment,
+        propose_mixed, propose_payment,
     },
     pq_transparent::PqTransparentReceiver,
     wallet::NoteId,
@@ -348,6 +348,73 @@ fn a_mixed_payment_prefers_a_different_transaction_only_if_it_can_pay() {
     st.scan_cached_blocks(tip, 1);
     st.generate_and_scan_empty_blocks(1);
     assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
+}
+
+/// Shielding needs none of the wallet's notes, only the transactions that made the coins and the
+/// key that it pays.
+#[test]
+fn shielding_takes_what_the_user_reviewed() {
+    use transparent::{
+        bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
+        keys::TransparentKeyScope,
+    };
+    use zcash_client_backend::pq_transparent::payment::{PaymentAmount, SelectedCoin};
+    use zcash_primitives::transaction::{TransactionData, TxVersion};
+
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let account = st.test_account().unwrap().clone();
+    let key = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    st.generate_and_scan_empty_blocks(3);
+    let note = Zatoshis::const_from_u64(500_000);
+    let (tip, _, _) = st.generate_next_block(&key, AddressType::Internal, note);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+
+    let (address, index) = account.usk().default_transparent_address();
+    let public_key = (account.usk().transparent().to_account_pubkey())
+        .derive_address_pubkey(TransparentKeyScope::EXTERNAL, index)
+        .unwrap();
+    let coin = TxOut::new(Zatoshis::const_from_u64(300_000), address.script().into());
+    let funding = |lock_time| {
+        let bundle = Bundle {
+            vin: vec![TxIn::from_parts(
+                OutPoint::new([1; 32], 0),
+                Default::default(),
+                0,
+            )],
+            vout: vec![coin.clone()],
+            authorization: Authorized,
+        };
+        let (version, branch) = (TxVersion::V5, BranchId::Nu5);
+        let (expiry, bundle) = (0.into(), Some(bundle));
+        TransactionData::from_parts(version, branch, lock_time, expiry, bundle, None, None, None)
+            .freeze()
+            .unwrap()
+    };
+    let tx = funding(0);
+    let spent = SelectedCoin::Legacy {
+        outpoint: OutPoint::new(*tx.txid().as_ref(), 0),
+        coin: coin.clone(),
+        public_key,
+    };
+    let network = st.network().network_type();
+    let propose = |spent, tx| {
+        let plan = plan_shielding(network, &[(spent, tx)], PaymentAmount::Max).unwrap();
+        let proposal = plan.propose(st.wallet().db(), st.network(), account.id(), MIN);
+        proposal.map(|proposal| (plan, proposal))
+    };
+    let (plan, proposal) = propose(spent.clone(), tx).unwrap();
+    assert_eq!(plan.amount(), Zatoshis::const_from_u64(300_000 - 64_400));
+    let terms = proposal.terms();
+    assert!(terms.inputs().is_empty());
+    assert_eq!(terms.fee(), plan.fee().into_u64());
+    let own = IronwoodReceiver::from_keys(&keys(&st), 0)
+        .unwrap()
+        .address();
+    assert!(matches!(terms.request(), Request::MixedPayment(to) if to.address() == own));
+    // It made no such coin.
+    assert!(propose(spent, funding(1)).is_err());
 }
 
 /// New notes pay if they can, then old ones, and the account hears if it needs several payments.
