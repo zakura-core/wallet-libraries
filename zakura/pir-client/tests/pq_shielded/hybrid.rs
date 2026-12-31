@@ -11,9 +11,14 @@ use zcash_primitives::transaction::Transaction;
 pub(super) enum Delivery {
     Regular,
     Hybrid,
+    /// A later payment of the channel with this secret.
+    Repeat {
+        secret: [u8; 32],
+        counter: u64,
+    },
 }
 
-fn payment_pair(
+pub(super) fn payment_pair(
     st: &Wallet,
     index: u8,
 ) -> (zcash_primitives::transaction::Transaction, orchard::Note) {
@@ -153,11 +158,19 @@ pub(super) fn joinsplit(
             Delivery::Regular => {
                 JoinSplitOutput::encrypt(Some(ovk), note, *text.as_array(), rng).unwrap()
             }
-            Delivery::Hybrid => {
-                use zcash_keys::hybrid::delivery;
-                let tag = delivery::tags::first_tag(&[5; 32], to.to);
+            Delivery::Hybrid | Delivery::Repeat { .. } => {
+                use zcash_keys::hybrid::delivery::{self, tags};
+                let tag = match to.delivery {
+                    Delivery::Repeat { secret, counter } => {
+                        let cmx = note.commitment().into();
+                        let cmx = orchard::note::ExtractedNoteCommitment::to_bytes(cmx);
+                        tags::Sequence::Channel.tag(&[5; 32], &secret, counter, &cmx)
+                    }
+                    _ => tags::first_tag(&[5; 32], to.to),
+                };
+                let asking = to.to.clone().with_pir_discovery(true);
                 let (output, payload, _) =
-                    delivery::encrypt(&note, text.as_array(), to.to, ovk, tag, rng).unwrap();
+                    delivery::encrypt(&note, text.as_array(), &asking, ovk, tag, rng).unwrap();
                 (output, payload)
             }
         };
@@ -326,7 +339,7 @@ fn failed_compact_write_does_not_advance_addresses_or_scan_progress() {
     );
 }
 
-fn receipt_count(st: &Wallet, tx: &zcash_primitives::transaction::Transaction) -> usize {
+pub(super) fn receipt_count(st: &Wallet, tx: &zcash_primitives::transaction::Transaction) -> usize {
     st.wallet().conn().query_row(
         "SELECT COUNT(*) FROM ironwood_received_notes n JOIN transactions t ON t.id_tx=n.transaction_id WHERE t.txid=?1",
         [tx.txid().as_ref()], |row| row.get(0),
@@ -949,7 +962,7 @@ fn a_new_switched_key_needs_a_fresh_scan_with_payloads() {
 }
 
 /// The blocks as a wallet gets them that does not download the payloads.
-fn ordinary_blocks(st: &Wallet, height: BlockHeight, limit: usize) -> Blocks {
+pub(super) fn ordinary_blocks(st: &Wallet, height: BlockHeight, limit: usize) -> Blocks {
     let mut ordinary = blocks(st, height, limit);
     for block in &mut ordinary.0 {
         block.ironwood_opaque_payloads_included = false;

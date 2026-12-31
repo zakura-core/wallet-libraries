@@ -79,8 +79,10 @@ which the SQLite wallet implements with its `recovery-trees` and `orchard` featu
 [Recovery witness PIR](recovery-witness-pir.md).
 
 Discovery finds hybrid payments by their tags. The formats of its map, tables and outputs are in the
-protocol's `discovery`. wallet-pir's `ironwood-shared` builds and serves the tables, and both
-repositories test against the same frozen map.
+protocol's `discovery`. The client's `discovery` asks for the tags that the backend's `TagDiscovery`
+expects and reads no wallet storage. wallet-pir's `ironwood-shared` builds and serves the tables, and
+both repositories test against the same frozen map. See
+[Hybrid note delivery](hybrid-delivery.md#finding-payments-by-tag).
 
 Transparent and Receiver share their directory primitives. The protocol's `directory`
 module holds choice tables, bucket rows and tag salts, and the publisher's holds

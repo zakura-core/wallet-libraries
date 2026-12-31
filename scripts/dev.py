@@ -73,7 +73,7 @@ CONFIGS = {
     "pir-server": (["-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server"], ["enhance", "status", "transparent", "receiver", "receiver-crypto", "recovery-witness"]),
     "pir-client": (["-p", "zakura-pir-client"], ["enhance", "status", "transparent", "receiver", "recovery-witness", "native"]),
     # Final local feature-interaction coverage; independent CI lanes remain authoritative.
-    "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "recovery-witness", "recovery-witness-wallet", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
+    "pir-integration": (["-p", "zakura-pir-protocol", "-p", "zakura-pir-server-core", "-p", "zakura-pir-publisher", "-p", "zakura-pir-query-server", "-p", "zakura-pir-client"], ["enhance", "status", "transparent", "transparent-inputs", "receiver-wallet", "receiver-crypto", "recovery-witness", "recovery-witness-wallet", "discovery", "native", "http-endpoint", "sqlite", "testing", "engine-conformance", "reqwest", "lightwalletd", "cli"]),
 }
 
 VERIFY = ("dependency-boundary", "zakura-graph", "wallet-lib-modes", "vendor-ancestry", "dependency-graph")
