@@ -2116,6 +2116,26 @@ pub trait HybridAddressStore: WalletRead {
 pub trait HybridHistory: HybridAddressStore {
     /// Whether the hybrid scan covers the account from activation or birthday through the tip.
     fn hybrid_coverage(&self, account: Self::AccountId) -> Result<bool, Self::Error>;
+
+    /// Whether the wallet knows enough of what this account sent to choose its next tags, although
+    /// it searches for payments by tag and did not scan every block in full.
+    ///
+    /// Every block through the tip must be scanned, and in addition:
+    /// - The blocks below the account's `recover_until` height must be scanned in full. The seed
+    ///   can have been in use there, and a search by tag does not find change without a tag, nor
+    ///   what that change was spent on.
+    /// - Each later block with a transaction that spends the account's notes must be searched by
+    ///   tag or scanned in full.
+    ///
+    /// Other blocks that the server does not have yet do not matter, however many there are, since
+    /// what the account receives has no effect on its next tags. This does not cover another
+    /// wallet with the same seed: it can spend a note that this one has not found yet.
+    ///
+    /// A store that keeps no record of such searches needs a full scan.
+    fn hybrid_discovery_coverage(&self, account: Self::AccountId) -> Result<bool, Self::Error> {
+        self.hybrid_coverage(account)
+    }
+
     /// Each relevant compact transaction and whether it spent a note from this account.
     fn hybrid_transactions(
         &self,
@@ -2196,6 +2216,7 @@ pub trait HybridPayment<A, E> {
     fn store<D>(self, db: &mut D) -> Result<TxId, Self::Error>
     where
         D: PendingIronwoodSpends
+            + HybridHistory
             + WalletWrite
             + WalletRead<AccountId = A, Error = E>
             + InputSource<AccountId = A, Error = E>;

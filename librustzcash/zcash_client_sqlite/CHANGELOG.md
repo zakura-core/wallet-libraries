@@ -39,6 +39,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
+  payments, and scanned those from before a restore in full.
+
 - `WalletDb` implements `DiscoveryStore`: it remembers which blocks were searched for hybrid payments
   by tag. They still count as unscanned for a wallet that downloads all payloads. The migration
   `SWITCHED_IRONWOOD_KEYS` creates one more table for this. A database that already ran an

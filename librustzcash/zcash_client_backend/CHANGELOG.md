@@ -24,7 +24,16 @@ and this library adheres to Rust's notion of
 
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
+- `data_api::HybridPayment::store` also requires `HybridHistory` of the store, and so do the
+  functions that create a hybrid payment.
+
 ### Added
+
+- `pq_shielded::hybrid_ironwood::WalletHistory::restore_for_discovery` lets a wallet that finds its
+  payments by tag send without a full scan of every block. Its addresses request tags and its change
+  has them. Set `AccountBirthday::recover_until` when restoring such a wallet, since it needs a full
+  scan of the blocks below. `HybridHistory::hybrid_discovery_coverage` says whether it can send. By
+  default that needs a full scan.
 
 - `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
   and `DiscoveryAnswer` records which blocks were searched. They need a store with

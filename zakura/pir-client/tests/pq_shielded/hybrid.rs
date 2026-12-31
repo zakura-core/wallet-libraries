@@ -1404,7 +1404,7 @@ use zcash_client_backend::{
     pq_shielded::{self, hybrid_ironwood::create},
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
 };
-fn store_tree(st: &mut Wallet) -> TreeState {
+pub(super) fn store_tree(st: &mut Wallet) -> TreeState {
     let first = ACTIVATION + 3;
     let height = st.wallet().chain_height().unwrap().unwrap().into();
     let mut tree = RecoveryFrontier::new(Pool::Ironwood);
@@ -1799,6 +1799,38 @@ fn concurrent_sync_cannot_settle_a_send_under_stale_history() {
     concurrent_payment(true);
 }
 
+/// Gives the wallet a note of its own in a block that it scans in full, and proposes to pay a
+/// stranger with it.
+pub(super) fn fund_and_propose(
+    st: &mut Wallet,
+    amount: u64,
+) -> pq_shielded::Proposal<zcash_client_sqlite::AccountUuid> {
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    let fvk = IronwoodFvk(keys(st).payment_viewing_key().unwrap());
+    let recipient = ViewingKey::new(stranger(st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true)
+        .encode(network.network_type());
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (height, _, _) = st.generate_next_block(
+        &fvk,
+        AddressType::DefaultExternal,
+        Zatoshis::from_u64(amount).unwrap(),
+    );
+    let mut block = blocks(st, height, 1);
+    block.0[0].ironwood_opaque_payloads_included = true;
+    let db = st.wallet_mut().db_mut();
+    db.update_chain_tip(height).unwrap();
+    chain::scan_cached_blocks(&network, &block, db, height, &prior, 1).unwrap();
+    let payment = pq_shielded::Payment::without_memo(
+        recipient.parse().unwrap(),
+        Zatoshis::const_from_u64(100_000),
+    );
+    let request = Request::IronwoodPayment(payment);
+    propose(db, &network, account, request, MIN).unwrap()
+}
+
 // Pause one sender after proving. Another connection saves a payment, and
 // optionally scans it, before the first sender tries to commit.
 fn concurrent_payment(mine: bool) {
@@ -1811,35 +1843,6 @@ fn concurrent_payment(mine: bool) {
     let account = st.test_account().unwrap().id();
     let network = *st.network();
     let spending = keys(&st);
-    let fvk = IronwoodFvk(spending.payment_viewing_key().unwrap());
-    let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
-        .receiver_at(0u32, zip32::Scope::External)
-        .encode(network.network_type());
-    let fund_and_propose = |st: &mut Wallet, amount| {
-        let prior = st.latest_cached_block().unwrap().chain_state().clone();
-        let (height, _, _) = st.generate_next_block(
-            &fvk,
-            AddressType::DefaultExternal,
-            Zatoshis::from_u64(amount).unwrap(),
-        );
-        let mut block = blocks(st, height, 1);
-        block.0[0].ironwood_opaque_payloads_included = true;
-        let db = st.wallet_mut().db_mut();
-        db.update_chain_tip(height).unwrap();
-        chain::scan_cached_blocks(&network, &block, db, height, &prior, 1).unwrap();
-        let payment = pq_shielded::Payment::without_memo(
-            recipient.parse().unwrap(),
-            Zatoshis::const_from_u64(100_000),
-        );
-        propose(
-            db,
-            &network,
-            account,
-            Request::IronwoodPayment(payment),
-            MIN,
-        )
-        .unwrap()
-    };
     // The second proposal picks the larger note. Both inputs remain eligible
     // independently, so ordinary input revalidation cannot catch counter reuse.
     let first = fund_and_propose(&mut st, 500_000);

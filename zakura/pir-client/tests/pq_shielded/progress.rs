@@ -21,15 +21,15 @@ use zcash_client_backend::{
 use zcash_client_sqlite::AccountUuid;
 use zcash_primitives::block::BlockHash;
 
-type Session = DiscoverySession<AccountUuid>;
+pub(super) type Session = DiscoverySession<AccountUuid>;
 
-fn resume(st: &Wallet) -> Session {
+pub(super) fn resume(st: &Wallet) -> Session {
     let session = DiscoverySession::resume(st.wallet().db(), NETWORK).unwrap();
     session.unwrap()
 }
 
 /// What a server that has these blocks answers. It looks at every output, as a full table does.
-fn answer(mut session: Session, blocks: &[CompactBlock]) -> DiscoveryAnswer {
+pub(super) fn answer(mut session: Session, blocks: &[CompactBlock]) -> DiscoveryAnswer {
     let last = blocks.last().map(|b| (b.height(), b.hash())).unwrap();
     let new = blocks.iter().filter(|b| b.height() >= session.first());
     let outputs: Vec<_> = new.flat_map(tagged_outputs).collect();
@@ -41,7 +41,7 @@ fn answer(mut session: Session, blocks: &[CompactBlock]) -> DiscoveryAnswer {
 }
 
 /// The blocks that an answer found payments in.
-fn found(answer: &DiscoveryAnswer) -> Vec<BlockHeight> {
+pub(super) fn found(answer: &DiscoveryAnswer) -> Vec<BlockHeight> {
     let outputs = answer.payloads().outputs();
     outputs.map(|output| output.height).collect()
 }
@@ -52,12 +52,12 @@ fn queued(st: &Wallet) -> Vec<Range<BlockHeight>> {
     ranges.iter().map(|r| r.block_range().clone()).collect()
 }
 
-fn queue(st: &mut Wallet, answer: &DiscoveryAnswer) -> bool {
+pub(super) fn queue(st: &mut Wallet, answer: &DiscoveryAnswer) -> bool {
     st.wallet_mut().db_mut().queue_discovery(answer).unwrap()
 }
 
 /// Reads blocks without payloads together with an answer, and records them.
-fn search(
+pub(super) fn search(
     st: &mut Wallet,
     answer: &DiscoveryAnswer,
     source: &Blocks,
@@ -71,13 +71,13 @@ fn search(
     answer.record(db, source, from, limit).unwrap()
 }
 
-fn first_undiscovered(st: &Wallet) -> BlockHeight {
+pub(super) fn first_undiscovered(st: &Wallet) -> BlockHeight {
     let db = st.wallet().db();
     db.first_undiscovered_block().unwrap().unwrap()
 }
 
 /// Adds an empty block. Returns it with the state of the chain before it.
-fn empty_block(st: &mut Wallet) -> (BlockHeight, chain::ChainState) {
+pub(super) fn empty_block(st: &mut Wallet) -> (BlockHeight, chain::ChainState) {
     let prior = st.latest_cached_block().unwrap().chain_state().clone();
     let (height, _) = st.generate_empty_block();
     st.wallet_mut().update_chain_tip(height).unwrap();

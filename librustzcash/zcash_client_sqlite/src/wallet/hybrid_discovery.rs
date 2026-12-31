@@ -11,7 +11,7 @@ use zcash_client_backend::{
 use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
 
 use super::{one_time_ivk::queue_rescan, scanning::runs};
-use crate::error::SqliteClientError;
+use crate::{AccountUuid, error::SqliteClientError};
 
 /// The first block that some account's hybrid payments could be in.
 fn first_hybrid_block<P: consensus::Parameters>(
@@ -56,6 +56,37 @@ pub(crate) fn first_undiscovered_block<P: consensus::Parameters>(
         next = next + 1;
     }
     Ok(Some(next))
+}
+
+/// See `HybridHistory::hybrid_discovery_coverage`. The wallet must have scanned every block.
+pub(crate) fn knows_sent(
+    conn: &rusqlite::Connection,
+    account: AccountUuid,
+    first: BlockHeight,
+) -> Result<bool, SqliteClientError> {
+    let unknown: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM blocks b
+                 WHERE b.height >= ?2
+                 AND b.height < (SELECT recover_until_height FROM accounts WHERE uuid = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM hybrid_scanned_blocks h
+                                 WHERE h.height = b.height AND h.block_hash = b.hash)
+             ) OR EXISTS (
+                 SELECT 1 FROM accounts a
+                 JOIN ironwood_received_notes n ON n.account_id = a.id
+                 JOIN ironwood_received_note_spends s ON s.ironwood_received_note_id = n.id
+                 JOIN transactions t ON t.id_tx = s.transaction_id
+                 JOIN blocks b ON b.height = t.block
+                 WHERE a.uuid = ?1 AND b.height >= ?2
+                 AND NOT EXISTS (SELECT 1 FROM hybrid_scanned_blocks h
+                                 WHERE h.height = b.height AND h.block_hash = b.hash)
+                 AND NOT EXISTS (SELECT 1 FROM hybrid_discovered_blocks d
+                                 WHERE d.height = b.height AND d.block_hash = b.hash
+                                 AND d.awaits_height IS NULL))",
+        )?
+        .query_row(params![account.0, u32::from(first)], |row| row.get(0))?;
+    Ok(!unknown)
 }
 
 /// See `DiscoveryStore::discovered_transactions`.

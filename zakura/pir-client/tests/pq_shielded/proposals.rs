@@ -9,6 +9,7 @@ mod progress;
 mod sequences;
 #[path = "single_note.rs"]
 mod single_note;
+mod spending;
 use secrecy::ExposeSecret;
 use std::num::NonZeroU32;
 use transparent::address::TransparentAddress;

@@ -1704,26 +1704,34 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
 }
 
 #[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// The first block that can have hybrid payments of an account, and the tip. `None` before
+    /// the wallet has scanned every block, or without NU9.
+    fn scanned_hybrid_blocks(
+        &self,
+        id: AccountUuid,
+    ) -> Result<Option<(BlockHeight, BlockHeight)>, SqliteClientError> {
+        let nu9 = consensus::NetworkUpgrade::Nu9;
+        let (Some(tip), Some(nu9)) = (self.chain_height()?, self.params.activation_height(nu9))
+        else {
+            return Ok(None);
+        };
+        let scanned = self.block_fully_scanned()?;
+        if scanned.is_none_or(|block| block.block_height() != tip) {
+            return Ok(None);
+        }
+        Ok(Some((self.get_account_birthday(id)?.max(nu9), tip)))
+    }
+}
+
+#[cfg(feature = "orchard")]
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridHistory
     for WalletDb<C, P, CL, R>
 {
     fn hybrid_coverage(&self, id: AccountUuid) -> Result<bool, Self::Error> {
-        let Some(tip) = self.chain_height()? else {
+        let Some((first, tip)) = self.scanned_hybrid_blocks(id)? else {
             return Ok(false);
         };
-        if self
-            .block_fully_scanned()?
-            .is_none_or(|block| block.block_height() != tip)
-        {
-            return Ok(false);
-        }
-        let Some(nu9) = self
-            .params
-            .activation_height(consensus::NetworkUpgrade::Nu9)
-        else {
-            return Ok(false);
-        };
-        let first = self.get_account_birthday(id)?.max(nu9);
         if first > tip {
             return Ok(true);
         }
@@ -1731,6 +1739,13 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
             "SELECT COUNT(*) FROM hybrid_scanned_blocks h JOIN blocks b ON b.height=h.height AND b.hash=h.block_hash
              WHERE h.height BETWEEN ?1 AND ?2",rusqlite::params![u32::from(first),u32::from(tip)],|r|r.get(0))?;
         Ok(count == u64::from(tip) - u64::from(first) + 1)
+    }
+
+    fn hybrid_discovery_coverage(&self, id: AccountUuid) -> Result<bool, Self::Error> {
+        let Some((first, _)) = self.scanned_hybrid_blocks(id)? else {
+            return Ok(false);
+        };
+        wallet::hybrid_discovery::knows_sent(self.conn.borrow(), id, first)
     }
 
     fn hybrid_transactions(

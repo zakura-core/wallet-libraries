@@ -424,6 +424,23 @@ watches](#what-the-recipient-watches), makes sure that a scan which sees the spe
 change. It also can't know of a transaction that the seed made elsewhere and that is not mined yet,
 so whoever restores it must wait for that one.
 
+A wallet that [finds payments by tag](#finding-payments-by-tag) can send without a full scan of every
+block. It needs to know what it sent, not everything that it received. All of these must hold:
+
+- It has read every block up to its last one, at least without payloads. This shows every spend of a
+  note that it knows.
+- It did a full scan of the blocks from before it was restored, if it was. The seed may have been in
+  use there, with change that has no tag.
+- It has searched each later block with a transaction that spends its notes, by tag or in full, and
+  has that whole transaction.
+
+So a server that is behind holds up a send only if the wallet sent something in the blocks that the
+server lacks. There is no limit on how far behind it may be. A second wallet with the same seed is
+not safe, as before: it can spend a note that this one has not found yet.
+
+A search can add older payments without a new block. The wallet must check that its history is still
+the same when it saves the payment. It never asks a server while it builds one.
+
 ### What the recipient watches
 
 | Tags | Which |

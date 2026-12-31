@@ -1,6 +1,6 @@
 //! Payments to hybrid addresses.
 use super::{Address, tracker::OutputTags, *};
-use crate::data_api::{HybridPayment, PendingIronwoodSpends};
+use crate::data_api::{HybridHistory, HybridPayment, PendingIronwoodSpends};
 use crate::pq_shielded::{
     prove::{NoteDelivery, NoteDeliveryContext, OutputRole},
     *,
@@ -53,6 +53,7 @@ where
     D: RecoveryTreeRead
         + RecoveryHeadRead
         + crate::data_api::HybridPaymentStore
+        + HybridHistory
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy + Eq + std::hash::Hash,
@@ -74,6 +75,7 @@ where
     D: RecoveryTreeRead
         + RecoveryHeadRead
         + crate::data_api::HybridPaymentStore
+        + HybridHistory
         + WalletRead<AccountId = A, Error = E>
         + InputSource<AccountId = A, Error = E>,
     A: Copy + Eq + std::hash::Hash,
@@ -86,7 +88,9 @@ where
     if tracker.network().kind != params.network_type() {
         return Err(Error::Invalid("The scanner is for another network"));
     }
-    let change = key.receiver_at(0u32, Scope::Internal);
+    let change = key
+        .receiver_at(0u32, Scope::Internal)
+        .with_pir_discovery(history.by_tag());
     let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
     if &viewing.switched != key.payment_viewing_key() {
         return Err(Error::Invalid(WRONG_KEYS));
@@ -132,6 +136,7 @@ impl<A: Copy + Eq + std::hash::Hash, E> HybridPayment<A, E> for PaymentToStore<'
     fn store<D>(self, db: &mut D) -> Result<TxId, Self::Error>
     where
         D: PendingIronwoodSpends
+            + HybridHistory
             + WalletWrite
             + WalletRead<AccountId = A, Error = E>
             + InputSource<AccountId = A, Error = E>,
@@ -141,7 +146,7 @@ impl<A: Copy + Eq + std::hash::Hash, E> HybridPayment<A, E> for PaymentToStore<'
     }
 }
 
-fn check_sender<'a, D: PendingIronwoodSpends>(
+fn check_sender<'a, D: PendingIronwoodSpends + HybridHistory>(
     db: &D,
     account: D::AccountId,
     history: &'a WalletHistory<D::AccountId>,
@@ -153,6 +158,9 @@ fn check_sender<'a, D: PendingIronwoodSpends>(
     let tracker = history
         .tracker(account)
         .ok_or(Error::SenderHistoryPending)?;
+    if !history.is_current(db, account).map_err(Error::Wallet)? {
+        return Err(Error::SenderHistoryPending);
+    }
     for txid in db
         .get_unmined_ironwood_spends(account)
         .map_err(Error::Wallet)?
