@@ -386,11 +386,7 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
         ValuePool::Orchard => ShieldedPool::Orchard,
         ValuePool::Ironwood => ShieldedPool::Ironwood,
     };
-    let TableConstants {
-        table_prefix,
-        switched_note,
-        ..
-    } = table_constants::<SqliteClientError>(shielded_pool)?;
+    let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(shielded_pool)?;
     let external_scope = KeyScope::EXTERNAL.encode();
     let internal_scope = KeyScope::INTERNAL.encode();
     let ironwood_columns = if shielded_pool == ShieldedPool::Ironwood {
@@ -412,7 +408,6 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
          INNER JOIN transactions t ON t.id_tx = rn.transaction_id
          WHERE accounts.uuid = :account_uuid
            AND t.mined_height <= :height
-           AND NOT {switched_note}
            AND rn.nf IS NOT NULL
            AND rn.commitment_tree_position IS NOT NULL
            AND rn.recipient_key_scope IN ({external_scope}, {internal_scope})

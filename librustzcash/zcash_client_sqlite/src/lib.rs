@@ -5843,8 +5843,12 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
         )
     }
 
-    /// Returns every Ironwood note received by `height` that was unspent at that height, except
-    /// those of the account's switched key.
+    /// Returns every Ironwood note received by `height` that was unspent at that height,
+    /// including notes received by the account's switched key.
+    ///
+    /// The returned note retains its actual recipient. Callers that need the receiving
+    /// key should match the recipient and scope against the account's keys, including
+    /// [`WalletRead::get_switched_ironwood_keys`].
     ///
     /// This does not apply transaction construction filters or check witness availability.
     /// Use [`Self::generate_ironwood_witnesses_at_historical_height`] to check the latter.
