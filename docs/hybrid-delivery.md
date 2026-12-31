@@ -522,6 +522,9 @@ Rust code.
   change from a time when the wallet did not tag it. The wallet can't know that it misses them.
 - A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
   payments.
+- A PIR server learns how many queries a wallet makes and for which spans. A second round for a span
+  suggests that the wallet found a payment there. A server that returns forged outputs can use this
+  to test whether a wallet has an address that it knows.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not

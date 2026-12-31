@@ -92,7 +92,11 @@ pub struct TagDiscovery<A> {
 
 impl<A> TagDiscovery<A> {
     /// Starts from the keys of the accounts, each with the number of external addresses that it
-    /// issued. It also expects payments to the ten addresses after those.
+    /// issued or saw a payment to, as [`WalletRead::hybrid_address_counts`] has it. It also expects
+    /// payments to the ten addresses after those. Only payments with a tag add to them, so start
+    /// again if the wallet learns of a later address in another way.
+    ///
+    /// [`WalletRead::hybrid_address_counts`]: crate::data_api::WalletRead::hybrid_address_counts
     pub fn new(
         network: Network,
         accounts: impl IntoIterator<Item = (A, orchard::keys::FullViewingKey, u32)>,
@@ -125,7 +129,7 @@ impl<A> TagDiscovery<A> {
         ours
     }
 
-    /// Reads the payments of a transaction that the wallet knows, to go on from there.
+    /// Reads the payments with a tag of a transaction that the wallet knows, to go on from there.
     pub fn read_known(&mut self, height: BlockHeight, tx: &CompactTx) {
         for output in TaggedOutput::known(height, tx) {
             self.read(&output);

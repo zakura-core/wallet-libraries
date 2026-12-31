@@ -426,8 +426,8 @@ impl AccountTracker {
     /// [`Self::read_tagged`] does. Returns whether it pays the account under a watched tag.
     ///
     /// The note commitment stands in for the authentication of the whole ciphertext. The key of
-    /// the note covers the payload, the commitment and the ephemeral key, so an output that a
-    /// server altered does not open.
+    /// the note covers the payload, the commitment and the ephemeral key, so an output that someone
+    /// altered does not open, unless they know the note.
     pub(super) fn read_compact(&mut self, output: &TaggedOutput) -> bool {
         self.change.receive_compact(output) || self.incoming.receive_compact(output)
     }

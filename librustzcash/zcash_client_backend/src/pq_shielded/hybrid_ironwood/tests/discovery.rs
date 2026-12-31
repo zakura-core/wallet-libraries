@@ -117,7 +117,8 @@ proptest! {
             .map(|key| AccountTracker::new(NETWORK, key)).collect::<Vec<_>>();
         // Only a payment with a tag shows a wallet that works by tag which addresses are in use.
         let mut window = [10; 2];
-        let (mut blocks, mut tagged, mut all) = (vec![], vec![], 0);
+        let (mut blocks, mut txs) = (vec![], vec![]);
+        let (mut tagged, mut all) = (vec![], 0);
         for (height, payment) in (1u32..).zip(&payments) {
             let index = payment.address % window[payment.to];
             if payment.tagged {
@@ -138,6 +139,7 @@ proptest! {
             let tx = pay(&mut senders[payment.from], vec![record], &mut rng);
             all -= full.iter_mut().map(|account| account.read(&tx).received.len()).sum::<usize>();
             blocks.push(compact_block(height, &tx));
+            txs.push(tx);
         }
         // Reading every payload finds everything, tagged or not.
         prop_assert_eq!(all, 0);
@@ -165,6 +167,27 @@ proptest! {
         let rest = ask(&mut restarted, &after);
         prop_assert_eq!(places(first.iter().chain(&rest)), places(&found));
         prop_assert_eq!(restarted.lookups(), wallet.lookups());
+
+        // In whatever order they are mined, an output changes the expected tags as its whole
+        // transaction does. A payment of an account to itself is left out, since the transaction
+        // shows it even without the tag.
+        let mut order: Vec<_> = (0..txs.len())
+            .filter(|n| payments[*n].from != payments[*n].to)
+            .collect();
+        order.sort_by_cached_key(|_| rng.random::<u64>());
+        let mut compact = discovery(ours);
+        let mut whole = ours.iter().cloned()
+            .map(|key| AccountTracker::new(NETWORK, key)).collect::<Vec<_>>();
+        for n in order {
+            for output in indexed(&blocks[n]) {
+                compact.read(&output);
+            }
+            for account in &mut whole {
+                account.read_tagged(&txs[n]);
+            }
+            let expected = whole.iter().flat_map(|account| account.lookups()).collect();
+            prop_assert_eq!(compact.lookups(), expected);
+        }
     }
 }
 
