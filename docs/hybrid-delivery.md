@@ -481,6 +481,8 @@ compact record and its payload.
 
 A block is checked only if all of these hold:
 
+- The block immediately before the requested range, if known when the wallet derived the tags,
+  is still in the wallet's chain. A replacement can change which channels the wallet watches.
 - The server answered for every listed tag, with the keys and issued addresses that the wallet has
   when it stores the block. If it got more since it asked, it must ask again.
 - The wallet has the last block that the server answered for, with the hash that the server gave.

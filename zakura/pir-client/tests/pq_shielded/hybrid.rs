@@ -1021,7 +1021,7 @@ async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction()
 }
 
 /// What a server's index of tags has for a block.
-fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
+pub(super) fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
     let outputs = block.vtx.iter().flat_map(|tx| {
         let actions = tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads);
         actions
@@ -1864,4 +1864,46 @@ fn concurrent_payment(mine: bool) {
     } else {
         assert_eq!(pending, [id]);
     }
+}
+
+#[test]
+fn tag_discovery_after_full_scan_keeps_lookahead_for_an_unexpected_tag() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let account = st.test_account().unwrap().id();
+    let (first, _) = ironwood_pair(
+        &st,
+        9,
+        Delivery::Repeat {
+            secret: [7; 32],
+            counter: 1,
+        },
+        Payment::Incoming,
+        false,
+    );
+    let (height, _) = st.generate_next_block_from_tx(1, &first);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(receipt_count(&st, &first), 2);
+    assert_eq!(st.wallet().db().hybrid_address_count(account).unwrap(), 10);
+
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (second, _) = payment_pair(&st, 10);
+    let (next, _) = st.generate_next_block_from_tx(1, &second);
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    scan_without_payloads(&mut st, next, 1, &prior);
+    let mut scan = TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
+    assert_eq!(scan.first(), next);
+    // Twenty addresses and twenty change counters, with no new channel.
+    assert_eq!(scan.lookups().len(), 40);
+    let block = blocks(&st, next, 1).0.remove(0);
+    assert!(scan.read(tagged_outputs(&block).remove(0)));
+    let answer = scan.answered((next, block.hash()));
+    let ordinary = ordinary_blocks(&st, next, 1);
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&answer).unwrap();
+    chain::scan_cached_blocks(&params, &answer.over(&ordinary), db, next, &prior, 1).unwrap();
+    assert_eq!(receipt_count(&st, &second), 2);
 }

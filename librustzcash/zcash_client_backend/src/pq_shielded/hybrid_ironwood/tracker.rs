@@ -437,6 +437,25 @@ impl AccountTracker {
         self.change.receive_compact(output) || self.incoming.receive_compact(output)
     }
 
+    /// A full scan can save a receipt under an unexpected tag. Only a watched
+    /// tag can advance a channel, but any receipt can extend the address window.
+    pub(super) fn replay_compact(&mut self, output: &TaggedOutput) {
+        if self.read_compact(output) {
+            return;
+        }
+        // Earlier addresses already have the full lookahead.
+        let incoming = &mut self.incoming;
+        for receiver in incoming.external.iter().rev().take(ADDRESS_WINDOW) {
+            if output
+                .open(&incoming.ivk, &receiver.kem, receiver.address.ironwood())
+                .is_some()
+            {
+                incoming.move_window(receiver.at);
+                break;
+            }
+        }
+    }
+
     fn own(&self, to: &orchard::Address) -> Option<AddressIndex> {
         std::iter::once(&self.change.receiver)
             .chain(&self.incoming.external)

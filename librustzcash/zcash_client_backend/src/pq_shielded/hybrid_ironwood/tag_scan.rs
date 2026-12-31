@@ -101,6 +101,7 @@ impl TaggedOutput {
 /// one can add lookups for the outputs after it.
 pub struct TagScan<A> {
     first: BlockHeight,
+    predecessor: Option<(BlockHeight, BlockHash)>,
     accounts: Vec<(A, AccountTracker)>,
     asked: Vec<AskedAddresses>,
     found: Vec<TaggedOutput>,
@@ -116,6 +117,13 @@ impl<A: Copy + Eq + std::hash::Hash> TagScan<A> {
         let Some(first) = db.first_block_without_hybrid_check()? else {
             return Ok(None);
         };
+        // A rewind can change the channels used for these lookups even when the
+        // server's last block, the wallet keys and the issued addresses all match.
+        let predecessor = if first > BlockHeight::from(0) {
+            db.get_block_hash(first - 1)?.map(|hash| (first - 1, hash))
+        } else {
+            None
+        };
         let counts = db.hybrid_address_counts()?;
         let mut accounts = vec![];
         for (account, fvk) in db.get_switched_ironwood_keys()? {
@@ -124,22 +132,27 @@ impl<A: Copy + Eq + std::hash::Hash> TagScan<A> {
             for (height, saved, _) in db.hybrid_transactions(account)? {
                 if height < first {
                     for output in TaggedOutput::known(height, &saved) {
-                        tracker.read_compact(&output);
+                        tracker.replay_compact(&output);
                     }
                 }
             }
             accounts.push((account, tracker));
         }
-        Ok(Some(Self::from_parts(first, accounts)))
+        Ok(Some(Self::from_parts(first, predecessor, accounts)))
     }
 
-    pub(super) fn from_parts(first: BlockHeight, accounts: Vec<(A, AccountTracker)>) -> Self {
+    pub(super) fn from_parts(
+        first: BlockHeight,
+        predecessor: Option<(BlockHeight, BlockHash)>,
+        accounts: Vec<(A, AccountTracker)>,
+    ) -> Self {
         let asked = accounts.iter().map(|(_, tracker)| AskedAddresses {
             key: tracker.viewing_key().payment_viewing_key().clone(),
             counts: BTreeMap::from([(first, tracker.watched_addresses())]),
         });
         Self {
             first,
+            predecessor,
             asked: asked.collect(),
             accounts,
             found: vec![],
@@ -186,6 +199,7 @@ impl<A: Copy + Eq + std::hash::Hash> TagScan<A> {
         let outputs = self.found.into_iter();
         TaggedBlocks {
             first: self.first,
+            predecessor: self.predecessor,
             last,
             asked: self.asked,
             outputs: outputs
@@ -229,6 +243,7 @@ impl std::error::Error for TagScanError {}
 ///
 /// [`WalletWrite::queue_tagged_blocks`]: crate::data_api::WalletWrite::queue_tagged_blocks
 pub struct TaggedBlocks {
+    predecessor: Option<(BlockHeight, BlockHash)>,
     first: BlockHeight,
     last: (BlockHeight, BlockHash),
     asked: Vec<AskedAddresses>,
@@ -243,7 +258,7 @@ impl TaggedBlocks {
         last: (BlockHeight, BlockHash),
         outputs: impl IntoIterator<Item = TaggedOutput>,
     ) -> Self {
-        let mut scan = TagScan::<u32>::from_parts(first, vec![]);
+        let mut scan = TagScan::<u32>::from_parts(first, None, vec![]);
         scan.found.extend(outputs);
         scan.answered(last)
     }
@@ -251,6 +266,12 @@ impl TaggedBlocks {
     /// The first block that the server was asked for.
     pub fn first(&self) -> BlockHeight {
         self.first
+    }
+
+    /// The last local block used to derive the lookups, if known. Discard this
+    /// answer if that block is missing or has changed since the query began.
+    pub fn predecessor(&self) -> Option<(BlockHeight, BlockHash)> {
+        self.predecessor
     }
 
     /// The last block that the server answered for. The answer is about the chain that ends in it,

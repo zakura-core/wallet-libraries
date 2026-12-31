@@ -1136,6 +1136,7 @@ where
     #[cfg(feature = "orchard")]
     let mut hybrid = super::HybridScan {
         tip: stored_tip,
+        tag_predecessor: None,
         keys: scanning_keys.registered.clone(),
         issued: data_db.hybrid_address_counts().map_err(Error::Wallet)?,
         discovered: found,
@@ -1162,9 +1163,19 @@ where
     };
     // An answer that misses a key or an address leaves its blocks unchecked.
     #[cfg(feature = "orchard")]
-    let answered = block_source
-        .answered_by_tag()
-        .filter(|answered| answered.covers(&hybrid.keys, &hybrid.issued, from_height));
+    let answered = match block_source.answered_by_tag() {
+        Some(answer) if answer.covers(&hybrid.keys, &hybrid.issued, from_height) => {
+            if let Some((height, hash)) = answer.predecessor()
+                && data_db.get_block_hash(height).map_err(Error::Wallet)? != Some(hash)
+            {
+                None
+            } else {
+                hybrid.tag_predecessor = answer.predecessor();
+                Some(answer)
+            }
+        }
+        _ => None,
+    };
     #[cfg(feature = "orchard")]
     let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {

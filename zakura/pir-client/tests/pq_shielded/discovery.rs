@@ -735,3 +735,63 @@ async fn a_bad_entry_does_not_show_which_row_the_wallet_read() {
     assert!(matches!(result, Err(Error::Invalid(_))));
     assert_eq!(host.requests()["query"], BATCH);
 }
+
+#[test]
+fn tag_discovery_after_rewind_requires_the_history_used_for_lookups() {
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::TagScan;
+
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let account = st.test_account().unwrap().id();
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 1)
+        .unwrap();
+    let start = st.latest_cached_block().unwrap().chain_state().clone();
+    let (height, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let mut empty = blocks(&st, height, 1);
+    empty.0[0].ironwood_opaque_payloads_included = true;
+    chain::scan_cached_blocks(&params, &empty, st.wallet_mut().db_mut(), height, &start, 1)
+        .unwrap();
+    let old = TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
+    let next = height + 1;
+    assert_eq!(old.first(), next);
+
+    // The replacement block opens a channel, without changing the issued addresses.
+    st.truncate_to_height(next - 2);
+    let (first, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &first);
+    assert_eq!(height + 1, next);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let second = repeat(&st, &first, 1);
+    st.generate_next_block_from_tx(1, &second);
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    scan_without_payloads(&mut st, next, 1, &prior);
+    let block = blocks(&st, next, 1).0.remove(0);
+    let ordinary = ordinary_blocks(&st, next, 1);
+    assert!(!old.lookups().contains(&lookup(&slots(&block)[0])));
+
+    // The server knows the right tip but wasn't asked about the new channel.
+    let stale = old.answered((next, block.hash()));
+    let db = st.wallet_mut().db_mut();
+    assert!(db.suggest_scan_ranges().unwrap().is_empty());
+    db.queue_tagged_blocks(&stale).unwrap();
+    assert!(db.suggest_scan_ranges().unwrap().is_empty());
+    chain::scan_cached_blocks(&params, &stale.over(&ordinary), db, next, &prior, 1).unwrap();
+    assert_eq!(first_unchecked(&st), next);
+
+    let mut fresh = TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
+    assert!(fresh.lookups().contains(&lookup(&slots(&block)[0])));
+    assert!(fresh.read(super::hybrid::tagged_outputs(&block).remove(0)));
+    let answer = fresh.answered((next, block.hash()));
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&answer).unwrap();
+    chain::scan_cached_blocks(&params, &answer.over(&ordinary), db, next, &prior, 1).unwrap();
+    assert_eq!(receipt_count(&st, &second), 2);
+    assert_eq!(first_unchecked(&st), next + 1);
+}

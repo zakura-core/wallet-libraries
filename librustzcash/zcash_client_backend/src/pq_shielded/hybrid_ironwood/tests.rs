@@ -1118,7 +1118,11 @@ fn indexed(block: &CompactBlock) -> Vec<TaggedOutput> {
 
 /// A tag scan of one account from block 1 on.
 fn tag_scan(account: usize, key: ViewingKey) -> TagScan<usize> {
-    TagScan::from_parts(1.into(), vec![(account, AccountTracker::new(NETWORK, key))])
+    TagScan::from_parts(
+        1.into(),
+        None,
+        vec![(account, AccountTracker::new(NETWORK, key))],
+    )
 }
 
 /// Asks a server for every lookup until an answer adds no more of them.

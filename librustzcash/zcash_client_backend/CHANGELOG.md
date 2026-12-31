@@ -9,6 +9,10 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Hybrid discovery discards answers based on blocks replaced by a rewind. Switching from
+  a full scan to tag discovery keeps watching the ten addresses after a receipt even when
+  its tag was unexpected.
+
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 

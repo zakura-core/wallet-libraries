@@ -3015,6 +3015,8 @@ pub struct HybridScan<A> {
     pub tip: Option<(BlockHeight, BlockHash)>,
     /// All registered switched keys, including accounts outside this range.
     pub keys: HashMap<A, orchard::keys::FullViewingKey>,
+    /// The block that fixed the tag lookups. Recheck it before committing the scan.
+    pub tag_predecessor: Option<(BlockHeight, BlockHash)>,
     /// Address counts before scanning.
     pub issued: HashMap<A, u32>,
     /// Minimum address counts after scanning.

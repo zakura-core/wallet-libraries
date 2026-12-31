@@ -3928,6 +3928,13 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
 
         #[cfg(feature = "orchard")]
         if let Some(scan) = blocks.first().and_then(|block| block.hybrid_scan()) {
+            if let Some((height, hash)) = scan.tag_predecessor
+                && self.get_block_hash(height)? != Some(hash)
+            {
+                return Err(SqliteClientError::BadAccountData(
+                    "Payment history changed during tag scanning. Retry the range.".into(),
+                ));
+            }
             // Without a key the scan looked for no hybrid payment, so its tip doesn't matter.
             if self.get_switched_ironwood_keys()? != scan.keys
                 || self
@@ -4333,6 +4340,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         answered: &TaggedBlocks,
     ) -> Result<(), <Self as WalletRead>::Error> {
+        if let Some((height, hash)) = answered.predecessor()
+            && self.get_block_hash(height)? != Some(hash)
+        {
+            return Ok(());
+        }
         if !answered.covers(
             &self.get_switched_ironwood_keys()?,
             &self.hybrid_address_counts()?,
