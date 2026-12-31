@@ -29,10 +29,10 @@ use {
     },
 };
 
-#[cfg(feature = "hybrid-kem")]
+#[cfg(feature = "orchard")]
 use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::TxId};
 
-#[cfg(feature = "hybrid-kem")]
+#[cfg(feature = "orchard")]
 impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>, (), (), ()> {
     /// Advance each address window in output order before the usual spend and position pass.
     pub(crate) fn trial_payloads(
@@ -179,7 +179,7 @@ pub(crate) struct BatchRunners<
     TI: IronwoodTasks<IvkTag>,
 > {
     /// Ironwood notes from the current compact payloads, by transaction and output.
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     pub(crate) delivered:
         HashMap<TxId, HashMap<usize, DecryptedOutput<IvkTag, IronwoodDomain, ()>>>,
     sapling: TaggedSaplingBatchRunner<IvkTag, TS>,
@@ -203,7 +203,7 @@ where
         scanning_keys: &ScanningKeys<AccountId, IvkTag>,
     ) -> Self {
         BatchRunners {
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             delivered: HashMap::new(),
             sapling: BatchRunner::new(
                 batch_size_threshold,
@@ -593,7 +593,7 @@ where
                 |txid| {
                     #[allow(unused_mut)]
                     let mut notes = runners.ironwood.collect_results(cur_hash, txid);
-                    #[cfg(feature = "hybrid-kem")]
+                    #[cfg(feature = "orchard")]
                     notes.extend(runners.delivered.remove(&txid).unwrap_or_default());
                     notes
                 }

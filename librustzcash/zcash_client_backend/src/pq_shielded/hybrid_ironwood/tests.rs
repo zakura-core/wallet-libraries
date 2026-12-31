@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use orchard::{
     Note, Proof,
     bundle::opaque_payloads::{OPAQUE_PAYLOAD_LEN, OpaquePayload},
+    keys::{FullViewingKey, SpendingKey},
     note::{NoteVersion, Nullifier, RandomSeed, Rho},
     note_encryption::IronwoodDomain,
     value::NoteValue,
@@ -10,10 +11,14 @@ use orchard::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use zcash_keys::keys::UnifiedAddressRequest;
 use zcash_note_encryption::try_note_decryption;
-use zcash_primitives::transaction::v7::ironwood_joinsplit::{
-    Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
+use zcash_primitives::transaction::v7::{
+    Header,
+    ironwood_joinsplit::{Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind},
 };
-use zcash_protocol::consensus::MAIN_NETWORK;
+use zcash_protocol::{
+    consensus::{BranchId, MAIN_NETWORK},
+    value::Zatoshis,
+};
 
 use super::{
     delivery::{Candidate, encrypt},
@@ -24,6 +29,7 @@ use super::{
 use crate::decrypt_transaction_with_switched_keys;
 
 use zcash_address::unified::hybrid as ua;
+#[cfg(feature = "pq-shielded-transactions")]
 mod vectors;
 
 const FEE: Zatoshis = Zatoshis::const_from_u64(800);
@@ -996,4 +1002,17 @@ fn hybrid_payloads_look_like_filler() {
         let leading = leading[kind] as f64 / (5 * COUNT) as f64;
         assert!((leading - 127.5).abs() < 20.0, "{kind}: {leading}");
     }
+}
+
+#[cfg(all(feature = "pq-shielded-transactions", not(feature = "hybrid-kem")))]
+#[test]
+fn a_wallet_that_only_reads_hybrid_payments_refuses_to_make_one() {
+    let address = account(1).receiver_at(0u32, Scope::External);
+    let encoded = address.encode(MAIN_NETWORK.network_type());
+    let payment =
+        zip321::Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
+    assert!(matches!(
+        crate::pq_shielded::receiver(&MAIN_NETWORK, &payment),
+        Err("This wallet can't pay hybrid addresses")
+    ));
 }

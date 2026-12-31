@@ -722,7 +722,11 @@ where
         Some(from_height),
         Some(limit),
         |block| {
-            blocks.push(DecryptedBlock::new(params, block));
+            blocks.push(DecryptedBlock::new(
+                params,
+                block,
+                scanning_keys.read_payloads(),
+            ));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -836,8 +840,18 @@ struct AccountKeys<AccountId> {
 /// A key registered during decryption must invalidate the write, even on a cache retry.
 struct RangeKeys<A> {
     active: ScanningKeys<A, AccountKeyTag<A>>,
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     registered: HashMap<A, orchard::keys::FullViewingKey>,
+}
+
+impl<A> RangeKeys<A> {
+    /// Whether some key can open hybrid payments.
+    fn read_payloads(&self) -> bool {
+        #[cfg(feature = "orchard")]
+        return !self.registered.is_empty();
+        #[cfg(not(feature = "orchard"))]
+        false
+    }
 }
 
 /// The encoding of each account's unified and switched viewing keys, to compare.
@@ -863,7 +877,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys
 
     /// The keys to try on each output of the blocks.
     fn into_scanning_keys(self) -> RangeKeys<AccountId> {
-        #[cfg(feature = "hybrid-kem")]
+        #[cfg(feature = "orchard")]
         let registered = self.switched.clone();
         #[cfg(feature = "orchard")]
         let switched = {
@@ -876,7 +890,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash + Send + Sync + 'static> AccountKeys
                 #[cfg(feature = "orchard")]
                 switched,
             ),
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             registered,
         }
     }
@@ -918,7 +932,7 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
 #[derive(Clone, PartialEq, Eq)]
 struct DecryptedBlock {
     // A replacement with the same header can still change the outputs.
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     payload_block: Option<Vec<u8>>,
     /// The block's hash, by which its decryption results are looked up.
     hash: BlockHash,
@@ -928,11 +942,15 @@ struct DecryptedBlock {
 }
 
 impl DecryptedBlock {
-    fn new<ParamsT: consensus::Parameters>(params: &ParamsT, block: &CompactBlock) -> Self {
+    /// `_payloads` is whether some key reads the payloads, which are not kept otherwise.
+    fn new<ParamsT: consensus::Parameters>(
+        params: &ParamsT,
+        block: &CompactBlock,
+        _payloads: bool,
+    ) -> Self {
         DecryptedBlock {
-            #[cfg(feature = "hybrid-kem")]
-            payload_block: block
-                .ironwood_opaque_payloads_included
+            #[cfg(feature = "orchard")]
+            payload_block: (_payloads && block.ironwood_opaque_payloads_included)
                 .then(|| prost::Message::encode_to_vec(block)),
             hash: block.hash(),
             zip212_enforcement: zip212_enforcement(params, block.height()),
@@ -970,7 +988,11 @@ where
         Some(from_height),
         Some(limit),
         |block| {
-            decrypted_blocks.push(DecryptedBlock::new(params, block));
+            decrypted_blocks.push(DecryptedBlock::new(
+                params,
+                block,
+                scanning_keys.read_payloads(),
+            ));
             runners.add_block(params, block).map_err(|e| e.into())
         },
     )?;
@@ -1017,9 +1039,13 @@ enum ScanPass<AccountId> {
     Stale,
 }
 
-/// The wallet error with which [`scan_with_runners`] stops reading the block source at a
-/// block whose decryption the runners do not hold.
-struct StaleDecryption;
+/// Why [`scan_with_runners`] stops reading the block source.
+enum ScanStopped<E> {
+    /// The runners do not hold the decryption of this block.
+    StaleDecryption,
+    /// Reading the wallet failed.
+    Wallet(E),
+}
 
 /// The scanning half of [`scan_blocks`], with the blocks' trial decryption optionally already
 /// queued on `runners`.
@@ -1049,16 +1075,17 @@ where
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
-    #[cfg(feature = "hybrid-kem")]
+    let stored_tip = data_db.get_max_height_hash().map_err(Error::Wallet)?;
+    #[cfg(feature = "orchard")]
     let mut hybrid = super::HybridScan {
-        tip: data_db.get_max_height_hash().map_err(Error::Wallet)?,
+        tip: stored_tip,
         keys: scanning_keys.registered.clone(),
         issued: data_db.hybrid_address_counts().map_err(Error::Wallet)?,
         discovered: HashMap::new(),
     };
     // A previous scan may have seen the spend without the hybrid payloads.
     // Recover it by ID on a repeat scan even if we no longer track the input.
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     let mut known_spends = match hybrid.tip {
         Some((tip, _)) if tip >= from_height && !hybrid.keys.is_empty() => {
             let last = u32::from(from_height)
@@ -1069,7 +1096,7 @@ where
         }
         _ => HashMap::new(),
     };
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
         data_db
@@ -1084,20 +1111,37 @@ where
 
     let mut scanned_blocks = vec![];
     let mut scan_summary = ScanSummary::for_range(from_height..from_height);
-    let read = block_source.with_blocks::<_, StaleDecryption>(
+    let read = block_source.with_blocks::<_, ScanStopped<DbT::Error>>(
         Some(from_height),
         Some(limit),
         |block: &CompactBlock| {
             if decrypted_blocks.is_some_and(|decrypted| {
-                decrypted.get(scanned_blocks.len()) != Some(&DecryptedBlock::new(params, block))
+                decrypted.get(scanned_blocks.len())
+                    != Some(&DecryptedBlock::new(
+                        params,
+                        block,
+                        scanning_keys.read_payloads(),
+                    ))
             }) {
-                return Err(Error::Wallet(StaleDecryption));
+                return Err(Error::Wallet(ScanStopped::StaleDecryption));
+            }
+            // A rescan can start below a block that a reorg replaced, so the first block's link
+            // to its parent does not show the reorg. Report it here, so that the caller rewinds.
+            if stored_tip.is_some_and(|(tip, _)| block.height() <= tip)
+                && data_db
+                    .get_block_hash(block.height())
+                    .map_err(|e| Error::Wallet(ScanStopped::Wallet(e)))?
+                    .is_some_and(|stored| stored != block.hash())
+            {
+                return Err(Error::Scan(crate::scanning::ScanError::PrevHashMismatch {
+                    at_height: block.height(),
+                }));
             }
 
             scan_summary.scanned_range.end = block.height() + 1;
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             let mut single;
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             let active = if block.ironwood_opaque_payloads_included {
                 let batch = if let Some(batch) = runners.as_mut() {
                     batch
@@ -1136,7 +1180,7 @@ where
             } else {
                 runners.as_mut()
             };
-            #[cfg(not(feature = "hybrid-kem"))]
+            #[cfg(not(feature = "orchard"))]
             let active = runners.as_mut();
             #[allow(unused_mut)]
             let mut scanned_block = scan_block_with_runners::<_, _, _, (), (), ()>(
@@ -1149,7 +1193,7 @@ where
             )
             .map_err(Error::Scan)?;
 
-            #[cfg(feature = "hybrid-kem")]
+            #[cfg(feature = "orchard")]
             if block.ironwood_opaque_payloads_included {
                 let mut known = known_spends.remove(&block.height()).unwrap_or_default();
                 let relevant: std::collections::HashSet<_> = scanned_block
@@ -1187,7 +1231,8 @@ where
     );
     match read {
         Ok(()) => {}
-        Err(Error::Wallet(StaleDecryption)) => return Ok(ScanPass::Stale),
+        Err(Error::Wallet(ScanStopped::StaleDecryption)) => return Ok(ScanPass::Stale),
+        Err(Error::Wallet(ScanStopped::Wallet(e))) => return Err(Error::Wallet(e)),
         Err(Error::BlockSource(e)) => return Err(Error::BlockSource(e)),
         Err(Error::Scan(e)) => return Err(Error::Scan(e)),
     }
@@ -1195,7 +1240,7 @@ where
         return Ok(ScanPass::Stale);
     }
 
-    #[cfg(feature = "hybrid-kem")]
+    #[cfg(feature = "orchard")]
     if windows.is_some()
         && let Some(first) = scanned_blocks.first_mut()
     {

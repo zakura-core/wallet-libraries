@@ -2,13 +2,18 @@
 //! with an implementation of its own.
 use libcrux_ml_kem::mlkem1024;
 use serde_json::{Value, json};
+use zcash_keys::address::UnifiedAddress;
 use zcash_note_encryption::Domain;
 use zcash_protocol::consensus::TEST_NETWORK;
 
 use super::*;
-use crate::pq_shielded::hybrid_ironwood::{
-    delivery::{test_decode, test_outgoing_key},
-    tags::{Sequence, channel_secret, key_digest},
+use crate::pq_shielded::{
+    Payment, SpendingKeys,
+    hybrid_ironwood::{
+        delivery::{test_decode, test_outgoing_key},
+        tags::{Sequence, channel_secret, key_digest},
+    },
+    receiver,
 };
 
 const VECTORS: &str = include_str!("../../../../../../docs/hybrid-delivery-vectors.json");

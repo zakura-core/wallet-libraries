@@ -1,6 +1,9 @@
 //! Reconstruct authenticated channels from the surviving chain in mining order.
 use super::*;
-use crate::data_api::{HybridAddressStore, HybridHistory};
+use crate::{
+    data_api::{HybridAddressStore, HybridHistory},
+    pq_shielded::Error,
+};
 use zcash_primitives::block::BlockHash;
 
 /// The sender and recipient channels reconstructed by sync. Discard this snapshot on rewind.

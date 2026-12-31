@@ -217,7 +217,16 @@ spend-index = ["transparent-inputs"]
 ## `zcash_primitives`, which always requires it because every v5+ transaction
 ## carries an Orchard bundle type); this feature gates the wallet's
 ## Orchard note-handling code, not the crate linkage.
-orchard = ["zakura-pir-protocol/receiver", "dep:pasta_curves", "dep:zakura-one-time-ivk", "zcash_keys/orchard"]
+## This includes reading payments whose notes are encrypted under both ECDH and ML-KEM-1024, since
+## anyone who has a wallet's hybrid address can send them.
+orchard = [
+    "zakura-pir-protocol/receiver",
+    "dep:libcrux-ml-kem",
+    "dep:pasta_curves",
+    "dep:zakura-one-time-ivk",
+    "zcash_keys/hybrid-delivery",
+    "zcash_keys/orchard",
+]
 
 ## Enables compatibility with legacy zcashd wallet data
 zcashd-compat = ["zcash_keys/zcashd-compat"]
@@ -268,14 +277,10 @@ recovery-trees = ["dep:zakura-recovery-tree", "lightwalletd-tonic"]
 ## Propose and prove Sapling withdrawals, key switches and Ironwood payments.
 pq-shielded-transactions = ["recovery-trees", "orchard", "dep:bonsai-reference", "zcash_primitives/pq-shielded-transaction"]
 
-## Experimental: pay with notes encrypted under both ECDH and ML-KEM-1024. See
+## Experimental: issue addresses for payments encrypted under both ECDH and ML-KEM-1024, and make
+## such payments. Every build with `orchard` reads them. See
 ## `docs/hybrid-delivery.md`. The receiver typecode is provisional.
-hybrid-kem = [
-    "zcash_address/hybrid-kem",
-    "zcash_keys/hybrid-delivery",
-    "pq-shielded-transactions",
-    "dep:libcrux-ml-kem",
-]
+hybrid-kem = ["pq-shielded-transactions"]
 
 ## Exposes a Tor client for hiding a wallet's IP address while performing certain wallet
 ## operations.
