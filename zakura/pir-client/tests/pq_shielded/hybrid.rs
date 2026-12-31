@@ -543,6 +543,39 @@ async fn mixed_receipt_uses_one_public_download_and_keeps_both_notes() {
     assert_eq!(count, 2);
 }
 
+#[test]
+fn a_single_public_response_checks_the_transaction_and_current_route() {
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::{
+        EnhancementError, apply_public_transaction,
+    };
+    let mut st = ready_wallet();
+    let params = *st.network();
+    let (tx, _) = payment_pair(&st, 9);
+    let (other, _) = payment_pair(&st, 2);
+    let id = tx.txid();
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    let context = db.public_context(id).unwrap().unwrap();
+    assert!(matches!(
+        apply_public_transaction(&params, NETWORK, db, id, &context, &other),
+        Err(EnhancementError::Mismatch(_))
+    ));
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    assert!(!apply_public_transaction(&params, NETWORK, db, id, &context, &tx).unwrap());
+    assert!(db.get_transaction(id).unwrap().is_none());
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    assert!(apply_public_transaction(&params, NETWORK, db, id, &context, &tx).unwrap());
+    assert_eq!(
+        db.get_memo(NoteId::new(id, ShieldedPool::Ironwood, 0))
+            .unwrap(),
+        Some("hybrid".parse::<Memo>().unwrap())
+    );
+}
+
 #[tokio::test]
 async fn private_enhancement_never_falls_back_to_public_transport() {
     let mut st = ready_wallet();
