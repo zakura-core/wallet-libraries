@@ -332,12 +332,11 @@ fn a_key_switch_needs_no_switched_key() {
     };
     let why = "Transaction requires a NU9 target height";
     assert!(matches!(largest(&later), Err(TransactionError::Invalid(e)) if e == why));
-    let why = "Invalid transaction amount or insufficient funds";
     let result = review(pays(380_001), MIN);
-    assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+    assert!(matches!(result, Err(TransactionError::InsufficientFunds)));
     // Those from new notes need some.
     let result = review(payment(&st, 100_000), MIN);
-    assert!(matches!(result, Err(TransactionError::Invalid(_))));
+    assert!(matches!(result, Err(TransactionError::InsufficientFunds)));
     // The note is new, and the app may ask for more confirmations.
     let result = review(switch, ConfirmationsPolicy::default());
     assert!(matches!(result, Err(TransactionError::NotesWaiting)));
@@ -406,7 +405,7 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
     assert_eq!(values.map(|v| v.inner()).collect::<Vec<_>>(), [380_000]);
     // The note is spent now.
     let result = propose(st.wallet().db(), &network, account, request, checked(new));
-    assert!(matches!(result, Err(TransactionError::Invalid(_))));
+    assert!(matches!(result, Err(TransactionError::InsufficientFunds)));
 }
 
 #[test]
@@ -1061,10 +1060,9 @@ fn prove_save_and_verify_a_transaction_from_each_pool() {
             }
         }
         let again = propose(st.wallet().db(), &network, account, recipient, MIN);
-        let waits = "Transaction requires an unlocked note with enough confirmations";
         assert!(match again {
             Err(TransactionError::NothingToMove) => !pays && !first,
-            Err(TransactionError::Invalid(e)) => (pays || first) && e == waits,
+            Err(TransactionError::InsufficientFunds) => pays || first,
             _ => false,
         });
         // The account holds what a key switch made and the change of a payment from the moment

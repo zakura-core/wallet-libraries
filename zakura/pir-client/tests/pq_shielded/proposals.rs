@@ -441,8 +441,7 @@ fn a_payment_comes_from_the_notes_that_can_make_it() {
         .unwrap()
     };
     let is_short = |result: Result<ReviewedTerms, _>| {
-        let why = "Invalid transaction amount or insufficient funds";
-        matches!(result, Err(TransactionError::Invalid(e)) if e == why)
+        matches!(result, Err(TransactionError::InsufficientFunds))
     };
     // One new note pays all but the fee of 64,000, and two old ones all but 120,000.
     for key_switch in [false, true] {
@@ -639,7 +638,7 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     let over = review(&st, payment(&st, largest + 1), MIN);
     assert!(matches!(over, Err(TransactionError::TooManyNotes)));
     let missing = review(&st, payment(&st, 2_000_000), MIN);
-    refused(missing, "Invalid transaction amount or insufficient funds");
+    assert!(matches!(missing, Err(TransactionError::InsufficientFunds)));
 
     let to = stranger(&st).payment_viewing_key().unwrap();
     let to = to.address_at(0u32, zip32::Scope::External);
@@ -651,10 +650,10 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     refused(expires, "Addresses that expire aren't supported");
 
     let policy = ConfirmationsPolicy::default();
-    let waits = "Transaction requires an unlocked note with enough confirmations";
     let mined = u32::from(policy.untrusted()) - 1;
     st.generate_and_scan_empty_blocks(mined as usize - 1);
-    refused(review(&st, payment(&st, 1), policy), waits);
+    let waits = review(&st, payment(&st, 1), policy);
+    assert!(matches!(waits, Err(TransactionError::InsufficientFunds)));
     let none = largest_payment(st.wallet().db(), account, policy).unwrap();
     assert_eq!(none, None);
     st.generate_and_scan_empty_blocks(1);

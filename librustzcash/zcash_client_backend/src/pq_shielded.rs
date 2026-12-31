@@ -131,6 +131,9 @@ pub enum Error<E = Infallible> {
     NothingToMove,
     /// Old notes that are worth moving need more confirmations or are locked. Ask again later.
     NotesWaiting,
+    /// The notes that the account can spend now don't cover the amount and its fee, or the amount is
+    /// zero.
+    InsufficientFunds,
     /// The account can send this amount only in several payments, since one spends up to 15 notes,
     /// or 20 old ones, see [`Request::KeySwitch`]. Each can send up to [`largest_payment`], or
     /// [`largest_key_switch_payment`]. [`propose_payment`] also returns this if only the two kinds
@@ -154,6 +157,9 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
             Self::NotScanned => f.write_str("Finish scanning the wallet first"),
             Self::NothingToMove => f.write_str("No old notes are worth moving"),
             Self::NotesWaiting => f.write_str("Old notes need more confirmations or are locked"),
+            Self::InsufficientFunds => {
+                f.write_str("Invalid transaction amount or insufficient funds")
+            }
             Self::TooManyNotes => f.write_str("One transaction can't spend enough notes for this"),
             Self::Proof(reason) => write!(f, "Proof failed: {reason}"),
         }
@@ -174,6 +180,7 @@ impl Error {
             Self::NotScanned => Error::NotScanned,
             Self::NothingToMove => Error::NothingToMove,
             Self::NotesWaiting => Error::NotesWaiting,
+            Self::InsufficientFunds => Error::InsufficientFunds,
             Self::TooManyNotes => Error::TooManyNotes,
             Self::Proof(reason) => Error::Proof(reason),
         }
@@ -847,8 +854,6 @@ fn spends_coins(coins: &IronwoodPayment) -> bool {
 
 type InputNote<R> = ReceivedNote<R, Note>;
 
-const INSUFFICIENT: &str = "Invalid transaction amount or insufficient funds";
-
 /// `note` as the wallet holds it, in the Ironwood pool.
 fn ironwood_note(note: orchard::Note) -> Note {
     Note::Orchard {
@@ -1060,11 +1065,8 @@ fn select<D: InputSource>(
                 choose(request, None, notes).is_some()
             })
         }
-        _ if held.is_empty() => {
-            Error::Invalid("Transaction requires an unlocked note with enough confirmations")
-        }
         _ if several => Error::TooManyNotes,
-        _ => Error::Invalid(INSUFFICIENT),
+        _ => Error::InsufficientFunds,
     })
 }
 
@@ -1344,7 +1346,7 @@ where
     let mut plan = vec![];
     while let Some(spent) = take_pair(&mut notes, covers) {
         let value = total(&values(&spent));
-        let (fee, _) = withdraw(value).ok_or(Error::Invalid(INSUFFICIENT))?;
+        let (fee, _) = withdraw(value).ok_or(Error::InsufficientFunds)?;
         plan.push(SaplingWithdrawal {
             network: params.network_type(),
             account,
@@ -1402,12 +1404,17 @@ where
     let amount = payment.amount();
     let new = Request::IronwoodPayment(vec![payment.clone()]);
     let from_new = propose(db, params, account, new.clone(), confirmations);
-    if !old_pay || !matches!(from_new, Err(Error::Invalid(_) | Error::TooManyNotes)) {
+    if !old_pay
+        || !matches!(
+            from_new,
+            Err(Error::InsufficientFunds | Error::TooManyNotes)
+        )
+    {
         return from_new;
     }
     let old = Request::KeySwitchPayment(payment);
     let from_old = propose(db, params, account, old.clone(), confirmations);
-    if !matches!(from_old, Err(Error::Invalid(_))) {
+    if !matches!(from_old, Err(Error::InsufficientFunds)) {
         return from_old;
     }
     let spendable = confirmations.into();
@@ -1420,11 +1427,10 @@ where
         most += most_in_turn(&taken_in(&request, &notes), sizes, largest);
     }
     match amount {
-        _ if most == 0 => from_new,
         Some(amount) if amount.is_positive() && u64::from(amount) <= most => {
             Err(Error::TooManyNotes)
         }
-        _ => Err(Error::Invalid(INSUFFICIENT)),
+        _ => Err(Error::InsufficientFunds),
     }
 }
 
@@ -1466,7 +1472,7 @@ where
             confirmations,
         )?);
     }
-    let most = most.ok_or(Error::Invalid(INSUFFICIENT))?;
+    let most = most.ok_or(Error::InsufficientFunds)?;
     let payment = Payment::new(to, Some(most), memo, None, None, vec![])
         .map_err(|_| Error::Invalid("The address can't receive a memo"))?;
     propose_payment(db, params, account, payment, key_switch, confirmations)
@@ -1522,15 +1528,14 @@ fn transparent_payment<D: WalletRead>(
     let address = payment.recipient_address().encode();
     let to = Destination::from_payment_address(params, target, &address);
     let to = to.ok().flatten().ok_or(Error::Invalid(NO_RECEIVER))?;
-    let amount = payment.amount().ok_or(Error::Invalid(INSUFFICIENT))?;
+    let amount = payment.amount().ok_or(Error::InsufficientFunds)?;
     to.check_dust(amount)
         .map_err(|_| Error::Invalid("Nodes don't relay such a small payment"))?;
-    let key = switched_key(db, account)?.ok_or(Error::Invalid(NO_SWITCHED_KEY))?;
+    // Without the key, the account has no notes at it either.
+    let key = switched_key(db, account)?.ok_or(Error::InsufficientFunds)?;
     let coins = shield::pay_from_notes(params.network_type(), &to, amount, change_address(&key));
     coins.map(Some).ok_or(Error::Invalid(NO_RECEIVER))
 }
-
-const NO_SWITCHED_KEY: &str = "Store the account's switched key first";
 
 fn propose_inner<D, A, E>(
     db: &D,
@@ -1575,7 +1580,7 @@ where
                 "Hybrid delivery requires an Ironwood payment to nobody else",
             ));
         }
-        let key = switched_key(db, account)?.ok_or(Error::Invalid(NO_SWITCHED_KEY))?;
+        let key = switched_key(db, account)?.ok_or(Error::InsufficientFunds)?;
         if key.scope_for_address(to.ironwood()) == Some(zip32::Scope::Internal) {
             return Err(Error::Invalid("Internal addresses are reserved for change"));
         }
@@ -1604,8 +1609,8 @@ fn review<R, E>(
     let (ironwood, older) = notes.split_at(ironwood);
     let (values, released) = (taken_in(&request, ironwood), taken_in(&request, older));
     let value = values.iter().chain(&released).sum();
-    let (fee, outputs) = terms(&request, coins.as_deref(), &values, &released)
-        .ok_or(Error::Invalid(INSUFFICIENT))?;
+    let (fee, outputs) =
+        terms(&request, coins.as_deref(), &values, &released).ok_or(Error::InsufficientFunds)?;
     let pool = match request {
         Request::SaplingWithdrawal(_) => Pool::Sapling,
         _ => Pool::Orchard,

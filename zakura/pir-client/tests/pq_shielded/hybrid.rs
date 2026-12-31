@@ -1305,7 +1305,7 @@ fn hybrid_payments_never_come_from_old_notes() {
     assert!(most(paid(&st, 1).recipient_address().clone()).is_ok());
     assert!(matches!(
         most(hybrid.parse().unwrap()),
-        Err(TransactionError::Invalid(_))
+        Err(TransactionError::InsufficientFunds)
     ));
 }
 

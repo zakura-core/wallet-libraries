@@ -128,7 +128,8 @@ impl Shielding {
         if self.network != params.network_type() {
             return Err(Error::Invalid("Wrong payment network"));
         }
-        let key = switched_key(db, account)?.ok_or(Error::Invalid(NO_SWITCHED_KEY))?;
+        let key = switched_key(db, account)?
+            .ok_or(Error::Invalid("Store the account's switched key first"))?;
         let coins = self.payment(change_address(&key));
         let coins = coins.ok_or(Error::Invalid("Bad transparent coins"))?;
         let funding: Vec<_> = self.coins.iter().map(|(_, tx)| tx.clone()).collect();

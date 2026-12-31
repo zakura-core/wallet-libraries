@@ -107,13 +107,15 @@ and this library adheres to Rust's notion of
   `pq_shielded::PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
   `Proposal::with_change_memo` leaves the account a memo with its change.
   `pq_shielded::largest_payment` is the
-  most that one can send, and `TooManyNotes` means that the account can send an
-  amount only in several payments. `Request::KeySwitchPayment` sends the amount
+  most that one can send. `TooManyNotes` means that the account can send an
+  amount only in several payments, and `InsufficientFunds` that its notes don't
+  cover it. `Request::KeySwitchPayment` sends the amount
   from up to 20 old Ironwood notes instead, and
   `pq_shielded::largest_key_switch_payment` is the most that it can send. The
   paths of Ironwood notes can come from downloaded blocks or a private update.
 - `pq_shielded::create` in steps, for a wallet that approves a transaction apart
-  from its other keys: `prepare` builds one from the account's `ViewingKeys`,
+  from its other keys: `prepare` or `draft` and `Draft::build` build one from
+  the account's `ViewingKeys`,
   `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and
   `Proven::store` saves it. `Proposal::locked_by` keeps the inputs for whoever
   locked them. A proposal now outlives new blocks.
