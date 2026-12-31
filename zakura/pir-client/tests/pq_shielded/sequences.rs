@@ -1504,13 +1504,10 @@ fn a_payment_far_past_the_paid_addresses_needs_the_saved_address_count() {
         let db = restored.st.wallet_mut().db_mut();
         db.retain_hybrid_addresses(account, count).unwrap();
         db.update_chain_tip(world.chain.height().into()).unwrap();
-        restored.scan(
-            &world.chain,
-            Order::OldestFirst,
-            true,
-            1_000,
-            &mut world.scan_rng,
-        );
+        // One block at a time, since a later payment helps to find those read along with it.
+        for height in ACTIVATION..world.chain.height() + 1 {
+            restored.scan_blocks(&world.chain, height..height + 1, true);
+        }
         assert!(restored.up_to_date(&world.chain));
         let notes: BTreeSet<_> = restored.notes().into_keys().collect();
         assert_eq!(notes, found.into_iter().collect());
@@ -1545,6 +1542,76 @@ fn a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo() {
     for id in paid {
         assert!(restored.notes().contains_key(&id), "{id:?}");
         assert!(restored.memo(&id).is_some(), "{id:?} has no memo");
+    }
+}
+
+#[test]
+fn a_restore_finds_descending_addresses_in_one_batch() {
+    let mut world = World::new(0, false);
+    // Each payment brings exactly one earlier payment within the next pass's reach.
+    world.issued[0] = 10 * WINDOW + 1;
+    let payments: BTreeSet<_> = (0..=10)
+        .rev()
+        .map(|step| pay_address(&mut world, step * WINDOW))
+        .collect();
+    let mut restored = App::new(TestDbFactory::default());
+    let chain = &world.chain;
+    restored
+        .st
+        .wallet_mut()
+        .db_mut()
+        .update_chain_tip(chain.height().into())
+        .unwrap();
+    restored.scan_blocks(chain, ACTIVATION..chain.height() + 1, true);
+    assert!(restored.up_to_date(chain));
+    assert_eq!(
+        restored.notes().into_keys().collect::<BTreeSet<_>>(),
+        payments
+    );
+}
+
+/// A wallet restored from its seed may read the newest blocks first. A payment to a late address is
+/// within its reach because of one to an early address before it, which it reads last. A third
+/// payment, to the early address again, must not make it skip the late one.
+#[test]
+fn a_restore_finds_a_payment_between_two_to_an_earlier_address() {
+    let mut world = World::new(0, false);
+    world.issued[0] = 11;
+    let [(first, _), (late, start), (again, end)] = [0, 10, 0].map(|index| {
+        let id = pay_address(&mut world, index);
+        (id, world.chain.height())
+    });
+    let chain = &world.chain;
+    let restore = || {
+        let mut restored = App::new(TestDbFactory::default());
+        let db = restored.st.wallet_mut();
+        db.update_chain_tip(chain.height().into()).unwrap();
+        restored
+    };
+
+    let mut together = restore();
+    together.scan_blocks(chain, start..end + 1, true);
+    let mut apart = restore();
+    apart.scan_blocks(chain, start..start + 1, true);
+    apart.scan_blocks(chain, end..end + 1, true);
+    for restored in [&mut together, &mut apart] {
+        let rng = &mut world.scan_rng;
+        restored.scan(chain, Order::NewestFirst, true, 1_000, rng);
+    }
+
+    // In chain order, a new address never makes it read a block again.
+    let mut in_order = restore();
+    for height in ACTIVATION..end + 1 {
+        in_order.scan_blocks(chain, height..height + 1, true);
+        assert!(in_order.wanted().iter().all(|wanted| *wanted > height));
+    }
+
+    for restored in [together, apart, in_order] {
+        assert!(restored.up_to_date(chain));
+        let notes = restored.notes();
+        for id in [first, late, again] {
+            assert!(notes.contains_key(&id), "{id:?} is missing");
+        }
     }
 }
 
