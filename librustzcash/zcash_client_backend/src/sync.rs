@@ -66,6 +66,8 @@ impl<T: WalletWrite> SyncWallet for T {}
 
 #[cfg(feature = "sync")]
 mod payloads;
+#[cfg(feature = "sync")]
+pub use payloads::validate as validate_ironwood_payloads;
 
 /// Options for one wallet's compact sync.
 #[cfg(feature = "sync")]

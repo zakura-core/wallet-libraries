@@ -26,6 +26,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `sync::validate_ironwood_payloads` and `pq_shielded::hybrid_ironwood::apply_public_transaction`
+  let a wallet with its own transport check a compact block and store one downloaded transaction as
+  the shared sync does.
+
 - `pq_shielded::plan_sapling_withdrawals` lists the withdrawals that move an account's Sapling notes,
   so that a wallet can review them before it knows their receiver. `SaplingWithdrawal::to` makes one
   of them a proposal that spends exactly the reviewed notes.
