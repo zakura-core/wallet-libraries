@@ -196,12 +196,15 @@ pub enum PaymentError {
     Envelope(pczt::v3::Error),
 }
 
+/// The smallest PQ transparent output that nodes relay, in zatoshis.
+pub(crate) const MIN_PQ_OUTPUT: u64 = 57;
+
 impl Destination {
     /// Returns [`PaymentError::Dust`] when a transparent amount is below its relay floor.
     /// Check fixed recipients before selecting inputs since more coins cannot raise the amount.
     pub fn check_dust(&self, value: Zatoshis) -> Result<(), PaymentError> {
         let floor = match self {
-            Self::PqTransparent(_) => 57,
+            Self::PqTransparent(_) => MIN_PQ_OUTPUT,
             Self::Legacy { .. } => 54,
             Self::Ironwood { .. } => 0,
         };

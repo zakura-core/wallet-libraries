@@ -32,7 +32,7 @@ use crate::{
             input_selection::{LockFilter, LockedInputPolicy, NonEmptyBTreeSet},
         },
     },
-    pq_transparent::PqTransparentReceiver,
+    pq_transparent::{PqTransparentReceiver, payment::MIN_PQ_OUTPUT},
     proposal::{ProposalError, validate_payment_recipient},
     recovery::{RecoveryHeadRead, RecoveryPath, RecoveryTreeRead},
     wallet::{LockOwner, Note, NoteId, ReceivedNote, Recipient},
@@ -609,6 +609,14 @@ fn pay(values: &[u64], amount: u64) -> Option<(u64, Vec<u64>)> {
     Some((total_fee, outputs))
 }
 
+/// The fee of a withdrawal of Sapling notes that hold `value`, and what the receiver gets, if nodes
+/// relay that.
+fn withdraw(value: u64) -> Option<(u64, u64)> {
+    let fee = u64::from(FeeInputs::SaplingWithdrawal.minimum_fee()?);
+    let net = value.checked_sub(fee).filter(|&net| net >= MIN_PQ_OUTPUT)?;
+    Some((fee, net))
+}
+
 /// The fee and the outputs of a transaction that spends Ironwood notes with these `values`, and
 /// notes of an older pool with those of `released`, if they cover it. Both are from
 /// [`taken_in`].
@@ -622,9 +630,7 @@ fn terms(
     Zatoshis::from_u64(notes).ok()?;
     let (to, coins) = match (request, coins) {
         (Request::SaplingWithdrawal(_), None) => {
-            let fee = u64::from(FeeInputs::SaplingWithdrawal.minimum_fee()?);
-            let net = notes.checked_sub(fee).filter(|&net| net > 0)?;
-            return Some((fee, vec![net]));
+            return withdraw(notes).map(|(fee, net)| (fee, vec![net]));
         }
         (Request::KeySwitch(_), None) => return key_switch(values, released),
         (Request::KeySwitchPayment(payment), None) => {
@@ -839,7 +845,9 @@ fn select<D: InputSource>(
     };
     Err(match request {
         Request::SaplingWithdrawal(_) | Request::KeySwitch(_) => {
-            why_nothing_moves(db, account, request, tip)
+            why_nothing_moves(db, account, old_pools(request), tip, |notes| {
+                choose(request, None, notes).is_some()
+            })
         }
         _ if held.is_empty() => {
             Error::Invalid("Transaction requires an unlocked note with enough confirmations")
@@ -849,22 +857,24 @@ fn select<D: InputSource>(
     })
 }
 
-/// Why `request` can move none of the old notes now.
+/// Why none of the old notes in `pools` can move now, given whether a transaction `can_move` any of
+/// some notes.
 fn why_nothing_moves<D: InputSource>(
     db: &D,
     account: D::AccountId,
-    request: &Request,
+    pools: &[ShieldedPool],
     tip: BlockHeight,
+    can_move: impl FnOnce(Vec<InputNote<D::NoteRef>>) -> bool,
 ) -> Error<D::Error> {
     // Would there be a transaction if no note had to wait?
-    let (pools, any) = (old_pools(request), LockFilter::Unfiltered);
+    let any = LockFilter::Unfiltered;
     let mut all = match db.select_unspent_notes(account, pools, (tip + 1).into(), &[], any) {
         Ok(notes) => old_notes(notes),
         Err(e) => return Error::Wallet(e),
     };
     // The wallet keeps a note whose block is gone, but it may never come back.
     all.retain(|n| n.mined_height().is_some());
-    if choose(request, None, in_proof_order(all)).is_some() {
+    if can_move(in_proof_order(all)) {
         Error::NotesWaiting
     } else {
         Error::NothingToMove
@@ -895,29 +905,40 @@ fn choose<R>(
         eligible.truncate(notes_in(&eligible, proofs));
         return Some(eligible);
     }
+    let mixed = matches!(request, Request::MixedPayment(_));
     let covers = |pair: &[u64]| match request {
         Request::SaplingWithdrawal(_) => terms(request, coins, &[], pair).is_some(),
         _ => terms(request, coins, pair, &[]).is_some(),
     };
-    if eligible.len() < 2 {
-        return (!eligible.is_empty() && covers(&values(&eligible))).then_some(eligible);
+    take_pair(&mut eligible, mixed, covers)
+}
+
+/// Takes the up to two `notes` that one transaction spends, if their values pass `covers`. The rest
+/// stay, in no order. `mixed` prefers notes of two transactions.
+fn take_pair<R>(
+    notes: &mut Vec<InputNote<R>>,
+    mixed: bool,
+    covers: impl Fn(&[u64]) -> bool,
+) -> Option<Vec<InputNote<R>>> {
+    if notes.len() < 2 {
+        let covered = !notes.is_empty() && covers(&values(notes));
+        return covered.then(|| std::mem::take(notes));
     }
-    eligible.sort_by_key(|n| n.note_commitment_tree_position());
+    notes.sort_by_key(|n| n.note_commitment_tree_position());
     let value = |n: &InputNote<_>| u64::from(n.note().value());
     // Keep the oldest pair when possible. If it falls short, the two largest
     // notes cover the fee whenever any pair can. Ties retain position order.
-    if !covers(&values(&eligible[..2])) {
-        eligible.sort_by_key(|n| Reverse(value(n)));
+    if !covers(&values(&notes[..2])) {
+        notes.sort_by_key(|n| Reverse(value(n)));
     }
-    let first = eligible.remove(0);
+    let first = notes.remove(0);
     // Prefer a different funding transaction only if it still funds both outputs.
-    let second = if matches!(request, Request::MixedPayment(_)) {
-        (eligible.iter())
-            .position(|n| n.txid() != first.txid() && covers(&[value(&first), value(n)]))
+    let second = if mixed {
+        (notes.iter()).position(|n| n.txid() != first.txid() && covers(&[value(&first), value(n)]))
     } else {
         None
     };
-    let second = eligible.swap_remove(second.unwrap_or(0));
+    let second = notes.swap_remove(second.unwrap_or(0));
     let pair = vec![first, second];
     covers(&values(&pair)).then_some(pair)
 }
@@ -1017,9 +1038,111 @@ where
         notes = rest;
     }
     if plan.is_empty() {
-        return Err(why_nothing_moves(db, account, &request, tip));
+        let pools = old_pools(&request);
+        return Err(why_nothing_moves(db, account, pools, tip, |notes| {
+            choose(&request, None, notes).is_some()
+        }));
     }
     Ok(plan)
+}
+
+/// A withdrawal of Sapling notes that has no receiver yet, from [`plan_sapling_withdrawals`].
+#[derive(Clone, Debug)]
+pub struct SaplingWithdrawal<A> {
+    network: NetworkType,
+    account: A,
+    confirmations: ConfirmationsPolicy,
+    inputs: Vec<(NoteId, u32)>,
+    value: u64,
+    fee: u64,
+}
+
+impl<A> SaplingWithdrawal<A> {
+    /// The notes that it spends and their commitment positions, excluding proof padding.
+    pub fn inputs(&self) -> &[(NoteId, u32)] {
+        &self.inputs
+    }
+    /// The total value of the notes in zatoshis, which the transaction makes public.
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+    /// The fee in zatoshis. The receiver gets the rest of [`Self::value`].
+    pub fn fee(&self) -> u64 {
+        self.fee
+    }
+
+    /// The proposal to withdraw these notes to `receiver`. Creating it fails if one of them is no
+    /// longer spendable, so it never takes others than the user reviewed.
+    pub fn to(self, receiver: PqTransparentReceiver) -> Result<Proposal<A>, Error> {
+        check_withdrawal_receiver(&receiver, self.network)?;
+        Ok(Proposal {
+            network: self.network,
+            recipient: None,
+            account: self.account,
+            confirmations: self.confirmations,
+            locks: LockedInputPolicy::Exclude,
+            terms: ReviewedTerms {
+                request: Request::SaplingWithdrawal(receiver),
+                coins: None,
+                inputs: self.inputs,
+                value: self.value,
+                released: Some((Pool::Sapling, self.value)),
+                fee: self.fee,
+                outputs: vec![self.value - self.fee],
+            },
+        })
+    }
+}
+
+/// The withdrawals that repeated calls of [`propose`] make of the Sapling notes that `account` can
+/// spend now, in order. A wallet can review them before it knows their receiver, see
+/// [`SaplingWithdrawal::to`]. Notes that need more confirmations or are locked are left out, and so
+/// are those that aren't worth their fee. This fails where [`propose`] does.
+pub fn plan_sapling_withdrawals<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Vec<SaplingWithdrawal<A>>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    let tip = nu9_tip(db, params)?;
+    let (pools, unlocked) = (&[ShieldedPool::Sapling], LockedInputPolicy::Exclude);
+    let mut notes = spendable_old_notes(db, account, pools, tip, confirmations, &unlocked)?;
+    let total = |values: &[u64]| values.iter().sum::<u64>();
+    let covers = |values: &[u64]| withdraw(total(values)).is_some();
+    let mut plan = vec![];
+    while let Some(spent) = take_pair(&mut notes, false, covers) {
+        let value = total(&values(&spent));
+        let (fee, _) = withdraw(value).ok_or(Error::Invalid(INSUFFICIENT))?;
+        plan.push(SaplingWithdrawal {
+            network: params.network_type(),
+            account,
+            confirmations,
+            inputs: identities(&spent).ok_or(Error::Invalid("Invalid transaction inputs"))?,
+            value,
+            fee,
+        });
+    }
+    if plan.is_empty() {
+        return Err(why_nothing_moves(db, account, pools, tip, |mut notes| {
+            take_pair(&mut notes, false, covers).is_some()
+        }));
+    }
+    Ok(plan)
+}
+
+/// Refuses a `receiver` that a withdrawal on `network` can't pay.
+fn check_withdrawal_receiver(
+    receiver: &PqTransparentReceiver,
+    network: NetworkType,
+) -> Result<(), Error> {
+    let output = receiver.withdrawal_output(network, Zatoshis::ZERO);
+    output.map(|_| ()).ok_or(Error::Invalid(
+        "Invalid PQ transparent receiver for this network",
+    ))
 }
 
 /// The largest amount that an [`Request::IronwoodPayment`] can pay now, or `None` if the
@@ -1103,14 +1226,8 @@ where
     A: Copy,
 {
     let tip = nu9_tip(db, params)?;
-    if let Request::SaplingWithdrawal(receiver) = &request
-        && receiver
-            .withdrawal_output(params.network_type(), Zatoshis::ZERO)
-            .is_none()
-    {
-        return Err(Error::Invalid(
-            "Invalid PQ transparent receiver for this network",
-        ));
+    if let Request::SaplingWithdrawal(receiver) = &request {
+        check_withdrawal_receiver(receiver, params.network_type()).map_err(Error::widen)?;
     }
     let recipient = match &request {
         Request::IronwoodPayment(payment) | Request::KeySwitchPayment(payment) => {

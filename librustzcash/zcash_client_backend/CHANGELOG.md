@@ -12,6 +12,9 @@ and this library adheres to Rust's notion of
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 
+- `pq_shielded::propose` no longer makes a Sapling withdrawal of less than 57 zatoshis after the fee,
+  which nodes don't relay.
+
 - A rescan that reaches a block replaced by a reorg reports `ScanError::PrevHashMismatch`, so the
   caller rewinds. Before, storing the block failed.
 
@@ -22,6 +25,10 @@ and this library adheres to Rust's notion of
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
+
+- `pq_shielded::plan_sapling_withdrawals` lists the withdrawals that move an account's Sapling notes,
+  so that a wallet can review them before it knows their receiver. `SaplingWithdrawal::to` makes one
+  of them a proposal that spends exactly the reviewed notes.
 
 - Wallet stores can report previously linked Ironwood spends through `WalletRead::known_ironwood_spends` so repeat scans retain outgoing payments without change.
 
