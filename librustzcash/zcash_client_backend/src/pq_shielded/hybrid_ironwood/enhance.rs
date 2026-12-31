@@ -2,7 +2,7 @@
 use super::*;
 use crate::data_api::{
     DecryptedTransaction, WalletRead,
-    enhance_pir::{EnhancementStore, TransactionEnhancementWork},
+    enhance_pir::{EnhancementContext, EnhancementStore, TransactionEnhancementWork},
 };
 
 /// A failed lookup or consistency check leaves the work pending.
@@ -45,28 +45,41 @@ pub async fn enhance_public<D: EnhancementStore, T>(
             Some(local) => local,
             None => fetch(id, height).await.map_err(Transport)?,
         };
-        if tx.txid() != id
-            || context
-                .compact
-                .as_ref()
-                .is_some_and(|c| !is_compact_form(c, &tx))
-        {
-            return Err(Mismatch(id));
-        }
-        let hybrid = context.compact.is_some()
-            && height.is_some_and(|h| {
-                params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
-            });
-        let (decrypted, recovered_sends) =
-            decrypt(params, network, db, height, &tx, hybrid).map_err(Wallet)?;
-        if db
-            .apply_public(&context, decrypted, &recovered_sends)
-            .map_err(Wallet)?
-        {
-            applied += 1;
+        match apply_public_transaction(params, network, db, id, &context, &tx) {
+            Ok(stored) => applied += usize::from(stored),
+            Err(Wallet(e)) => return Err(Wallet(e)),
+            Err(Mismatch(id)) => return Err(Mismatch(id)),
+            Err(Transport(never)) => match never {},
         }
     }
     Ok(applied)
+}
+
+/// Stores the transaction `id` that the caller downloaded, or had, after it read `context`.
+/// Returns false and stores nothing if the block or the way to look it up changed since.
+/// The caller checks a height that the server reported against `context`.
+pub fn apply_public_transaction<D: EnhancementStore>(
+    params: &impl Parameters,
+    network: Network,
+    db: &mut D,
+    id: TxId,
+    context: &EnhancementContext,
+    tx: &Transaction,
+) -> Result<bool, EnhancementError<D::Error, std::convert::Infallible>> {
+    use EnhancementError::{Mismatch, Wallet};
+    let compact = context.compact.as_ref();
+    if tx.txid() != id || compact.is_some_and(|c| !is_compact_form(c, tx)) {
+        return Err(Mismatch(id));
+    }
+    let height = context.mined.map(|(height, _)| height);
+    let hybrid = compact.is_some()
+        && height.is_some_and(|h| {
+            params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
+        });
+    let (decrypted, recovered_sends) =
+        decrypt(params, network, db, height, tx, hybrid).map_err(Wallet)?;
+    db.apply_public(context, decrypted, &recovered_sends)
+        .map_err(Wallet)
 }
 
 /// Decrypts a whole transaction, trying the hybrid keys too if `hybrid`. Also returns the hybrid

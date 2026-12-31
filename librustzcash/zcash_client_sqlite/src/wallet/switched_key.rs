@@ -14,7 +14,9 @@ use orchard::{
 use rusqlite::{Connection, OptionalExtension, named_params};
 #[cfg(feature = "pq-shielded-transactions")]
 use secrecy::{ExposeSecret, SecretVec};
-use zcash_client_backend::data_api::{Account as _, ll::ReceivedOrchardOutput};
+use zcash_client_backend::data_api::{
+    Account as _, ll::ReceivedOrchardOutput, scanning::ScanPriority::Historic,
+};
 #[cfg(feature = "pq-shielded-transactions")]
 use zcash_client_backend::pq_shielded::{SpendingKeys, ViewingKeys};
 use zcash_protocol::{
@@ -115,7 +117,7 @@ pub(crate) fn set_key<P: Parameters>(
     let scanned = super::get_max_height_hash(conn)?.map(|(height, _)| height);
     if let (Some(nu9), Some(scanned)) = (params.activation_height(NetworkUpgrade::Nu9), scanned) {
         let start = nu9.max(super::account_birthday(conn, account_uuid)?);
-        super::scanning::queue_hybrid_rescan(conn, start..scanned + 1)?;
+        super::scanning::queue_hybrid_rescan(conn, start..scanned + 1, Historic)?;
     }
     Ok(())
 }
