@@ -9,3 +9,9 @@ inside its string, including the served native-width overrides.
 dependency-graph verification. Its explicit `--emit-fixtures` mode captures the
 pinned provider's outputs. Ordinary unit tests compare the current private
 parameter builder and served metadata to these independently checked strings.
+
+# Discovery map
+
+`discovery-map.json` is the public map of a small discovery server. wallet-pir's test
+`discovery_tables_are_the_ones_that_wallets_test_against` builds the same map, so the two
+repositories agree on the format, the placement of outputs and the table names.
