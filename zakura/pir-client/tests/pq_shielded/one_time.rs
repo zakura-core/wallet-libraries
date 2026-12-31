@@ -1,12 +1,18 @@
 //! Key switches of notes at one-time addresses.
-use super::*;
-use orchard::keys::Scope;
+use super::{
+    hybrid::{Delivery, Output, joinsplit},
+    *,
+};
+use orchard::keys::{FullViewingKey, Scope};
 use zakura_pir_publisher::receiver::witness::payloads;
 use zcash_client_backend::data_api::one_time_ivk::restore::{
     DirectoryPayment, DirectoryRecord, LookupPage, LookupRecord, PublicationEnd,
     RecoveryPublication, SegmentRef, StepShard,
 };
-use zcash_client_backend::proto::compact_formats::CompactBlock;
+use zcash_client_backend::{
+    data_api::wallet::decrypt_and_store_transaction, pq_shielded::hybrid_ironwood::ViewingKey,
+    proto::compact_formats::CompactBlock,
+};
 use zcash_client_sqlite::{
     AccountUuid,
     wallet::one_time_ivk::{KeyId, Purpose},
@@ -28,12 +34,18 @@ fn pay_one_time(st: &mut Wallet, payments: &[(u64, u64)]) -> Vec<Paid> {
     let (height, _, _) = st.generate_next_block_multi(&outputs.collect::<Vec<_>>());
     st.scan_cached_blocks(height, 1);
     st.generate_and_scan_empty_blocks(1);
+    directory_payments(st, height, &keys)
+}
+
+/// What the directory says of the notes that the one transaction of the block at `height` makes,
+/// each for the default address of its key.
+fn directory_payments(st: &Wallet, height: BlockHeight, keys: &[FullViewingKey]) -> Vec<Paid> {
     let mut paid = vec![];
     let mine = |block: &CompactBlock| {
         let tree = block.chain_metadata.as_ref().unwrap();
-        let first = tree.ironwood_commitment_tree_size as usize - payments.len();
+        let first = tree.ironwood_commitment_tree_size as usize - keys.len();
         let tx = &block.vtx[0];
-        for (index, (action, key)) in tx.ironwood_actions.iter().zip(&keys).enumerate() {
+        for (index, (action, key)) in tx.ironwood_actions.iter().zip(keys).enumerate() {
             let payment = DirectoryPayment {
                 height: height.into(),
                 block_hash: block.hash().0,
@@ -142,23 +154,66 @@ fn create_and_verify(st: &mut Wallet, request: Request, outputs: &[u64]) -> Tran
     tx
 }
 
-/// The account's own notes and those of a one-time address move together.
+/// The account's own notes and those of a one-time address take a key switch each.
 #[test]
-fn a_key_switch_spends_own_and_one_time_notes() {
+fn own_and_one_time_notes_move_apart() {
     let mut st = funded(Pool::Ironwood, 200_000, 0, 1, false);
     let account = st.test_account().unwrap().id();
     let one_time = pay_one_time(&mut st, &[(0, 700_000)]);
     find_one_time_notes(&mut st, account, &one_time);
-    let request = Request::KeySwitch(OldPool::Ironwood);
-    create_and_verify(&mut st, request, &[508_000, 0, 200_000, 0]);
+    for outputs in [[580_000, 0], [80_000, 0]] {
+        let request = Request::KeySwitch(OldPool::Ironwood);
+        create_and_verify(&mut st, request, &outputs);
+    }
 }
 
-/// Each JoinSplit spends the notes of another one-time address. A payment that leaves no change
-/// still makes a note for the account, or a wallet restored from the seed wouldn't learn that
-/// those notes are spent. One address has more notes than a JoinSplit has outputs, since compact
-/// blocks list the other spends apart.
+/// After NU9, a swap pays a one-time address with a JoinSplit output that anyone can recover. The
+/// wallet still accepts the note once it has the whole transaction, and a key switch can spend it.
 #[test]
-fn a_key_switch_spends_notes_at_one_time_addresses() {
+fn a_key_switch_spends_a_joinsplit_payout_to_a_one_time_address() {
+    let mut st = funded(Pool::Ironwood, 200_000, 0, 1, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let parent = st.test_account_orchard().unwrap();
+    let key = KeyId::new(Purpose::Receive, 0).derive(parent).unwrap();
+    let to = ViewingKey::new(key.clone()).receiver_at(0u32, Scope::External);
+    // The second output is padding. It comes last since `store_head` allows no other notes
+    // between the wallet's own.
+    let outputs = [700_000, 0].map(|value| Output {
+        to: &to,
+        value,
+        seed: [9; 32],
+        memo: "",
+        delivery: Delivery::Regular,
+        damage: false,
+    });
+    let nullifiers = [51, 52].map(|b| orchard::note::Nullifier::from_bytes(&[b; 32]).unwrap());
+    let (zero_ovk, expiry) = ([0; 32].into(), ACTIVATION + 100);
+    let (tx, _) = joinsplit(nullifiers, outputs, &zero_ovk, expiry, &mut rand_10::rng());
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.scan_cached_blocks(height, 1);
+    st.generate_and_scan_empty_blocks(1);
+    let made = directory_payments(&st, height, &[key.clone(), key]);
+    find_one_time_notes(&mut st, account, &made[..1]);
+
+    let db = st.wallet_mut().db_mut();
+    decrypt_and_store_transaction(&network, db, &tx, Some(height)).unwrap();
+    assert!(db.get_transaction(tx.txid()).unwrap().is_some());
+    let notes = "SELECT COUNT(*), (SELECT COUNT(*) FROM ironwood_one_time_disputed_receipts)
+         FROM ironwood_received_notes WHERE one_time_key_id IS NOT NULL";
+    let counts = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    let found: (u32, u32) = st.wallet().conn().query_row(notes, [], counts).unwrap();
+    assert_eq!(found, (1, 0), "one note, not disputed");
+
+    let request = Request::KeySwitch(OldPool::Ironwood);
+    create_and_verify(&mut st, request, &[580_000, 0]);
+}
+
+/// A payment spends the notes of one one-time address. If it leaves no change, it still makes a
+/// note for the account, or a wallet restored from the seed wouldn't learn that those notes are
+/// spent. The address has more notes than a JoinSplit has outputs, since compact blocks list the
+/// other spends apart.
+#[test]
+fn a_key_switch_spends_notes_at_a_one_time_address() {
     let mut st = funded(Pool::Ironwood, 200_000, 0, 1, false);
     let (network, account) = (*st.network(), st.test_account().unwrap().id());
     let payments = [(0, 400_000), (0, 200_000), (0, 100_000), (1, 500_000)];
@@ -166,18 +221,20 @@ fn a_key_switch_spends_notes_at_one_time_addresses() {
     find_one_time_notes(&mut st, account, &one_time);
 
     let largest = largest_key_switch_payment(st.wallet().db(), &network, account, MIN).unwrap();
-    assert_eq!(largest, Some(Zatoshis::const_from_u64(1_008_000)));
-    let request = Request::KeySwitchPayment(paid(&st, 1_008_000));
-    let tx = create_and_verify(&mut st, request, &[508_000, 0, 500_000, 0]);
+    assert_eq!(largest, Some(Zatoshis::const_from_u64(580_000)));
+    let request = Request::KeySwitchPayment(paid(&st, 580_000));
+    let tx = create_and_verify(&mut st, request, &[580_000, 0]);
 
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     st.scan_cached_blocks(height, 1);
-    // What is left is the note at the account's own address.
+    // What is left is the note at the other one-time address and that at the account's own.
     let check_what_is_left = |st: &Wallet, account| {
-        let request = Request::KeySwitch(OldPool::Ironwood);
-        let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
-        assert_eq!(proposal.terms().outputs(), [80_000, 0]);
-        assert_eq!(proposal.terms().inputs().len(), 1);
+        let pool = OldPool::Ironwood;
+        let plan = plan_key_switches(st.wallet().db(), &network, account, pool, MIN).unwrap();
+        let left = plan
+            .iter()
+            .map(|terms| (terms.value(), terms.inputs().len()));
+        assert_eq!(left.collect::<Vec<_>>(), [(500_000, 1), (200_000, 1)]);
     };
     check_what_is_left(&st, account);
 

@@ -1538,7 +1538,10 @@ async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() 
 use zakura_recovery_tree::{RecoveryFrontier, TailBlock};
 use zcash_client_backend::{
     data_api::PendingIronwoodSpends,
-    pq_shielded::{self, hybrid_ironwood::create},
+    pq_shielded::{
+        self,
+        hybrid_ironwood::{self, create},
+    },
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
 };
 fn store_tree(st: &mut Wallet) -> TreeState {
@@ -1607,7 +1610,7 @@ fn internal_receivers_are_reserved_at_every_index() {
                 st.wallet().db(),
                 st.network(),
                 account,
-                Request::IronwoodPayment(payment),
+                Request::IronwoodPayment(vec![payment]),
                 MIN
             ),
             Err(TransactionError::Invalid(
@@ -1631,7 +1634,7 @@ fn hybrid_payments_never_come_from_old_notes() {
     assert!(most(paid(&st, 1).recipient_address().clone()).is_ok());
     assert!(matches!(
         most(hybrid.parse().unwrap()),
-        Err(TransactionError::Invalid(_))
+        Err(TransactionError::InsufficientFunds)
     ));
 }
 
@@ -1650,10 +1653,10 @@ fn hybrid_payments_require_a_nu9_target_height() {
     let to = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
         .receiver_at(0u32, zip32::Scope::External)
         .encode(st.network().network_type());
-    let request = Request::IronwoodPayment(pq_shielded::Payment::without_memo(
+    let request = Request::IronwoodPayment(vec![pq_shielded::Payment::without_memo(
         to.parse().unwrap(),
         Zatoshis::const_from_u64(36_000),
-    ));
+    )]);
     // Keep the wallet and target block fixed. Only the activation height changes.
     let at_activation = LocalNetwork {
         nu9: Some(tip + 1),
@@ -1716,7 +1719,7 @@ fn hybrid_creation_requires_known_sender_history_only_for_hybrid_outputs() {
         st.wallet().db(),
         &network,
         account,
-        Request::IronwoodPayment(pay),
+        Request::IronwoodPayment(vec![pay]),
         MIN,
     )
     .unwrap();
@@ -1897,7 +1900,7 @@ fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
             db,
             &network,
             account,
-            Request::IronwoodPayment(payment),
+            Request::IronwoodPayment(vec![payment]),
             MIN,
         )
         .unwrap();
@@ -1958,6 +1961,98 @@ fn concurrent_sync_cannot_settle_a_send_under_stale_history() {
     concurrent_payment(true);
 }
 
+/// Scans the block that `generate` makes, with its payloads.
+fn scan_next(st: &mut Wallet, generate: impl FnOnce(&mut Wallet)) {
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    generate(st);
+    let height = prior.block_height() + 1;
+    let mut block = blocks(st, height, 1);
+    block.0[0].ironwood_opaque_payloads_included = true;
+    let network = *st.network();
+    let db = st.wallet_mut().db_mut();
+    db.update_chain_tip(height).unwrap();
+    chain::scan_cached_blocks(&network, &block, db, height, &prior, 1).unwrap();
+}
+
+/// Receives a new note of this value, and proposes to pay 0.001 ZEC to `to` from the account's
+/// largest notes.
+fn fund_and_propose(
+    st: &mut Wallet,
+    to: &Address,
+    amount: u64,
+) -> Proposal<zcash_client_sqlite::AccountUuid> {
+    let network = *st.network();
+    let account = st.test_account().unwrap().id();
+    let fvk = IronwoodFvk(keys(st).payment_viewing_key().unwrap());
+    let value = Zatoshis::const_from_u64(amount);
+    scan_next(st, |st| {
+        st.generate_next_block(&fvk, AddressType::DefaultExternal, value);
+    });
+    let db = st.wallet().db();
+    let to = to.encode(network.network_type()).parse().unwrap();
+    let payment = pq_shielded::Payment::without_memo(to, Zatoshis::const_from_u64(100_000));
+    let request = Request::IronwoodPayment(vec![payment]);
+    propose(db, &network, account, request, MIN).unwrap()
+}
+
+/// A Keystone approves payments to a hybrid address. The wallet can store one after the chain
+/// grew, but not once another took its place in the channel to that address.
+#[test]
+fn a_keystone_approves_hybrid_payments() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let network = *st.network();
+    let spending = keys(&st);
+    let viewing = spending.viewing_keys().unwrap();
+    let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true);
+    let proposals = [500_000, 600_000].map(|value| fund_and_propose(&mut st, &recipient, value));
+    let tree = store_tree(&mut st);
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let history = |st: &Wallet| WalletHistory::restore(st.wallet().db(), NETWORK, birthday);
+    let before = history(&st).unwrap();
+    let [first, second] = proposals.map(|proposal| {
+        let db = st.wallet().db();
+        let ordinary = pq_shielded::draft(db, &network, Some(&viewing), &proposal, &tree, None);
+        assert!(ordinary.unwrap().keystone_request().is_err());
+        let draft =
+            hybrid_ironwood::draft(db, &network, &viewing, &proposal, &tree, &before).unwrap();
+        // The wallet can ask again, for the same transaction.
+        let request = draft.keystone_request().unwrap();
+        assert_eq!(request, draft.keystone_request().unwrap());
+        let reply = spending.keystone_approval_reply(&draft, |_, _| unreachable!());
+        let read = draft.read_keystone_approval(&reply.unwrap());
+        let (unsigned, approval, scripts) = read.unwrap();
+        unsigned.prove(&approval, scripts).unwrap()
+    });
+
+    scan_next(&mut st, |st| {
+        st.generate_empty_block();
+    });
+    let now = history(&st).unwrap();
+    let db = st.wallet_mut().db_mut();
+    assert!(first.store(db).is_err());
+    let mut store = |proven, history| hybrid_ironwood::store(db, proven, history);
+    let pending = |stored| matches!(stored, Err(TransactionError::SenderHistoryPending));
+    assert!(pending(store(&first, &before)));
+    let id = store(&first, &now).unwrap();
+    assert!(pending(store(&second, &now)));
+
+    let tx = st.wallet().db().get_transaction(id).unwrap().unwrap();
+    let mut tracker = now.tracker(account).unwrap().clone();
+    let found = tracker.read(&tx);
+    assert_eq!((found.received.len(), found.sent.len()), (1, 1));
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let now = history(&st).unwrap();
+    let db = st.wallet_mut().db_mut();
+    assert!(pending(hybrid_ironwood::store(db, &second, &now)));
+}
+
 // Pause one sender after proving. Another connection saves a payment, and
 // optionally scans it, before the first sender tries to commit.
 fn concurrent_payment(mine: bool) {
@@ -1970,39 +2065,12 @@ fn concurrent_payment(mine: bool) {
     let account = st.test_account().unwrap().id();
     let network = *st.network();
     let spending = keys(&st);
-    let fvk = IronwoodFvk(spending.payment_viewing_key().unwrap());
     let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
-        .receiver_at(0u32, zip32::Scope::External)
-        .encode(network.network_type());
-    let fund_and_propose = |st: &mut Wallet, amount| {
-        let prior = st.latest_cached_block().unwrap().chain_state().clone();
-        let (height, _, _) = st.generate_next_block(
-            &fvk,
-            AddressType::DefaultExternal,
-            Zatoshis::from_u64(amount).unwrap(),
-        );
-        let mut block = blocks(st, height, 1);
-        block.0[0].ironwood_opaque_payloads_included = true;
-        let db = st.wallet_mut().db_mut();
-        db.update_chain_tip(height).unwrap();
-        chain::scan_cached_blocks(&network, &block, db, height, &prior, 1).unwrap();
-        let payment = pq_shielded::Payment::without_memo(
-            recipient.parse().unwrap(),
-            Zatoshis::const_from_u64(100_000),
-        );
-        propose(
-            db,
-            &network,
-            account,
-            Request::IronwoodPayment(payment),
-            MIN,
-        )
-        .unwrap()
-    };
+        .receiver_at(0u32, zip32::Scope::External);
     // The second proposal picks the larger note. Both inputs remain eligible
     // independently, so ordinary input revalidation cannot catch counter reuse.
-    let first = fund_and_propose(&mut st, 500_000);
-    let second = fund_and_propose(&mut st, 600_000);
+    let first = fund_and_propose(&mut st, &recipient, 500_000);
+    let second = fund_and_propose(&mut st, &recipient, 600_000);
     assert_ne!(first.terms().inputs()[0], second.terms().inputs()[0]);
     let tree = store_tree(&mut st);
     let birthday = st.wallet().get_account_birthday(account).unwrap();
@@ -2149,7 +2217,7 @@ async fn a_sender_restored_from_its_seed_continues_with_the_same_recipient() {
         let (value, text) = (Zatoshis::const_from_u64(PAID), memo(text));
         let payment =
             pq_shielded::Payment::new(address, Some(value), Some(text), None, None, vec![]);
-        let request = Request::IronwoodPayment(payment.unwrap());
+        let request = Request::IronwoodPayment(vec![payment.unwrap()]);
         let proposal = propose(db, &network, account, request, MIN).unwrap();
         let id = if to.is_some() {
             let birthday = db.get_account_birthday(account).unwrap();

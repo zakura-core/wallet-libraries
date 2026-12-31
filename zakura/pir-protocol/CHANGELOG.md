@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Added
 
 - `discovery`, behind the `discovery` feature: the map, tables and outputs of version 2 of the

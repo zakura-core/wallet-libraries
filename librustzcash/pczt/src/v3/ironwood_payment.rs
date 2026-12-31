@@ -1,4 +1,4 @@
-//! Pre-proof requests for a single two-input Ironwood payment. Only the transparent
+//! Pre-proof requests for the transparent part of an Ironwood payment. Only this
 //! section uses ZIP 374 v3. Keep this envelope distinct from complete v3 transactions
 //! so an ordinary signer cannot drop the JoinSplit and sign the coins alone.
 use super::*;
@@ -11,12 +11,12 @@ use zcash_primitives::transaction::v7::{
 pub enum Funding {
     /// Shield coins without selecting any notes.
     CoinsOnly,
-    /// Select one or two Ironwood notes in addition to any supplied coins.
+    /// Select Ironwood notes in addition to any supplied coins.
     WithNotes,
 }
 
 /// A request for review, before the wallet selects notes and encrypts the outputs.
-/// The recipient receives the entire balance remaining after transparent payments
+/// The recipient receives the entire balance remaining after the payments
 /// and the combined fee. Treat all received terms, including spent coins, as untrusted.
 pub struct IronwoodPayment {
     network: NetworkType,
@@ -144,7 +144,8 @@ impl IronwoodPayment {
     pub fn balance(&self) -> ZatBalance {
         self.balance
     }
-    /// Combined proof and transparent quote, recomputed on receipt.
+    /// Combined proof and transparent quote for one two-input JoinSplit, recomputed on
+    /// receipt. Other JoinSplits leave the transparent actions the same.
     pub fn fee_inputs(&self) -> FeeInputs {
         self.fee
     }
@@ -227,15 +228,16 @@ impl IronwoodPayment {
         Pczt::check_funding(self.network, &self.legacy, &self.pq, funding)
     }
 
-    /// Check the fee with actual script lengths and verify the legacy signatures
-    /// over the wallet's mixed effects before constructing its proof.
+    /// Check the fee with actual script lengths and verify every signature over the
+    /// wallet's mixed effects before constructing its proof.
     #[cfg(feature = "v3")]
     pub fn check_scripts(
         &self,
         effects: &zcash_primitives::transaction::v7::ironwood_joinsplit::Effects,
         scripts: &[transparent::address::Script],
     ) -> Result<(), Error> {
-        use zcash_primitives::transaction::sighash::SignableInput;
+        use zcash_primitives::transaction::{sighash::SignableInput, v7::PqSighashVariant};
+        use zcash_script::interpreter::CallbackTransactionSignatureChecker;
         let sizes: Vec<_> = scripts.iter().map(|s| s.0.0.len()).collect();
         let (legacy, pq) = sizes
             .split_at_checked(self.legacy.inputs().len())
@@ -258,31 +260,35 @@ impl IronwoodPayment {
                 *digest.as_ref(),
             )?;
         }
-        Ok(())
-    }
-
-    /// Verify the vault scripts after Common assembles the signed payment.
-    #[cfg(feature = "v3")]
-    pub fn verify_vault_signatures(
-        &self,
-        tx: &zcash_primitives::transaction::Transaction,
-    ) -> Result<(), Error> {
-        if self.pq.inputs().is_empty() {
-            return Ok(());
+        let shared = self.pq.sighash_variant().map_err(Error::InvalidPq)?;
+        let shared = shared == PqSighashVariant::Shared;
+        let scripts = &scripts[self.legacy.inputs().len()..];
+        for (index, (input, script)) in self.pq.inputs().iter().zip(scripts).enumerate() {
+            // The first script of a shared signature is for all of them.
+            if shared && index > 0 {
+                if !script.0.0.is_empty() {
+                    return Err(Error::InvalidSignature);
+                }
+                continue;
+            }
+            let digest = hashes
+                .pq_signature_hash(index)
+                .map_err(|_| Error::EffectsMismatch)?;
+            let checker = CallbackTransactionSignatureChecker {
+                sighash: &|_, _| Some(*digest.as_ref()),
+                lock_time: 0,
+                is_final: input.sequence().is_none_or(|sequence| sequence == u32::MAX),
+            };
+            let output = input.coin().pq_output();
+            let valid = if shared {
+                output.verify_shared_spend(&script.0.0, &checker)
+            } else {
+                output.verify_spend(&script.0.0, &checker)
+            };
+            if valid != Ok(true) {
+                return Err(Error::InvalidSignature);
+            }
         }
-        let legacy: Vec<_> = self
-            .legacy
-            .inputs()
-            .iter()
-            .map(|i| {
-                transparent::bundle::TxOut::new(
-                    *i.value(),
-                    transparent::address::Script::from(i.script_pubkey()),
-                )
-            })
-            .collect();
-        tx.prepare_pq_inputs(&legacy, &self.pq.coins())
-            .and_then(|prepared| prepared.verify_all().map_err(|(_, e)| e))
-            .map_err(|_| Error::InvalidSignature)
+        Ok(())
     }
 }
