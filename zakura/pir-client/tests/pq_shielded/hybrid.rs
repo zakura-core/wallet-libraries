@@ -1,10 +1,11 @@
 //! Hybrid receipts in the ordinary block scanner.
 use super::{single_note::fund_wallet, *};
+use transparent::bundle::OutPoint;
 use zcash_client_backend::pq_shielded::hybrid_ironwood::{Address, ViewingKey};
 use zcash_primitives::transaction::Transaction;
 
 #[derive(Clone, Copy)]
-enum Delivery {
+pub(super) enum Delivery {
     Regular,
     Hybrid,
 }
@@ -41,18 +42,7 @@ fn ironwood_pair(
     payment: Payment<'_>,
     damage: bool,
 ) -> (Transaction, [orchard::Note; 2]) {
-    use orchard::{
-        Note, Proof,
-        note::{NoteVersion, Nullifier, RandomSeed, Rho},
-        note_encryption::JoinSplitOutput,
-        value::NoteValue,
-    };
-    use zcash_primitives::transaction::v7::{
-        Header,
-        ironwood_joinsplit::{
-            Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
-        },
-    };
+    use orchard::note::Nullifier;
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let change = matches!(payment, Payment::SentWithChange(_));
     let scope = if change {
@@ -91,81 +81,112 @@ fn ironwood_pair(
     } else {
         &to
     };
-    let note = |i: usize, receiver: &Address| {
-        let byte = 2 * index + 1 + i as u8;
-        let rho = Rho::from_bytes(&nullifiers[i].to_bytes()).unwrap();
-        let seed = RandomSeed::from_bytes([byte; 32], &rho).unwrap();
-        Note::from_parts(
-            *receiver.ironwood(),
-            NoteValue::from_raw(if change && i == 1 { 49_200 } else { 50_000 }),
+    let second = match payment {
+        Payment::TwoAccounts(address) => (address, "second account", delivery),
+        _ => (ordinary_to, "ordinary", Delivery::Regular),
+    };
+    let values = [50_000, if change { 49_200 } else { 50_000 }];
+    let output = |i: usize, (to, memo, delivery), damage| Output {
+        to,
+        value: values[i],
+        // Keep the note and its memo fixed so only delivery changes between two runs.
+        seed: [2 * index + 1 + i as u8; 32],
+        memo,
+        delivery,
+        damage,
+    };
+    let outputs = [
+        output(0, (&hybrid_to, "hybrid", delivery), damage),
+        output(1, second, false),
+    ];
+    let expiry = ACTIVATION + 100;
+    joinsplit(nullifiers, outputs, &ovk, expiry, &mut rand_10::rng())
+}
+
+/// One note of a synthetic payment.
+pub(super) struct Output<'a> {
+    pub(super) to: &'a Address,
+    pub(super) value: u64,
+    pub(super) seed: [u8; 32],
+    pub(super) memo: &'a str,
+    pub(super) delivery: Delivery,
+    /// Whether to spoil the part of the ciphertext that compact blocks leave out.
+    pub(super) damage: bool,
+}
+
+/// A payment with real note encryption. Only the scan is under test, so its proof is a placeholder.
+pub(super) fn joinsplit(
+    nullifiers: [orchard::note::Nullifier; 2],
+    outputs: [Output<'_>; 2],
+    ovk: &orchard::keys::OutgoingViewingKey,
+    expiry_height: u32,
+    rng: &mut impl rand_10::CryptoRng,
+) -> (Transaction, [orchard::Note; 2]) {
+    use orchard::{
+        Note, Proof,
+        note::{NoteVersion, RandomSeed, Rho},
+        note_encryption::JoinSplitOutput,
+        value::NoteValue,
+    };
+    use zcash_primitives::transaction::v7::{
+        Header,
+        ironwood_joinsplit::{
+            Authorization, Effects, EncryptedJoinSplit, JoinSplit, JoinSplitKind,
+        },
+    };
+    let (mut notes, mut encrypted, mut payloads) = (vec![], vec![], vec![]);
+    for (nullifier, to) in nullifiers.iter().zip(outputs) {
+        let rho = Rho::from_bytes(&nullifier.to_bytes()).unwrap();
+        let note = Note::from_parts(
+            *to.to.ironwood(),
+            NoteValue::from_raw(to.value),
             rho,
-            seed,
+            RandomSeed::from_bytes(to.seed, &rho).unwrap(),
             NoteVersion::V3,
         )
-        .unwrap()
-    };
-    // Only the scan is under test. The synthetic transaction needs no real proof.
-    let rng = &mut rand_10::rng();
-    let mut encrypt = |note: &Note, text, address| {
-        // Keep the memo fixed so only delivery changes between the two runs.
-        if matches!(delivery, Delivery::Regular) {
-            return JoinSplitOutput::encrypt(Some(&ovk), *note, *memo(text).as_array(), rng)
-                .unwrap();
-        }
-        let tag = zcash_keys::hybrid::delivery::tags::first_tag(&[5; 32], address);
-        let (output, payload, _) = zcash_keys::hybrid::delivery::encrypt(
-            note,
-            memo(text).as_array(),
-            address,
-            &ovk,
-            tag,
-            rng,
-        )
         .unwrap();
-        (output, payload)
-    };
-    let first = note(0, &hybrid_to);
-    let (hybrid, payload) = encrypt(&first, "hybrid", &hybrid_to);
-    let hybrid = if damage {
-        let mut bytes = *hybrid.enc_ciphertext();
-        bytes[100] ^= 1;
-        JoinSplitOutput::from_parts(
-            *hybrid.cmx(),
-            hybrid.ephemeral_key(),
-            bytes,
-            *hybrid.out_ciphertext(),
-        )
-    } else {
-        hybrid
-    };
-    let second = note(
-        1,
-        match payment {
-            Payment::TwoAccounts(address) => address,
-            _ => ordinary_to,
-        },
-    );
-    let (other, other_payload) = match payment {
-        Payment::TwoAccounts(address) => encrypt(&second, "second account", address),
-        _ => {
-            JoinSplitOutput::encrypt(Some(&ovk), second, *memo("ordinary").as_array(), rng).unwrap()
+        let text = memo(to.memo);
+        let (mut output, payload) = match to.delivery {
+            Delivery::Regular => {
+                JoinSplitOutput::encrypt(Some(ovk), note, *text.as_array(), rng).unwrap()
+            }
+            Delivery::Hybrid => {
+                use zcash_keys::hybrid::delivery;
+                let tag = delivery::tags::first_tag(&[5; 32], to.to);
+                let (output, payload, _) =
+                    delivery::encrypt(&note, text.as_array(), to.to, ovk, tag, rng).unwrap();
+                (output, payload)
+            }
+        };
+        if to.damage {
+            let mut bytes = *output.enc_ciphertext();
+            bytes[100] ^= 1;
+            output = JoinSplitOutput::from_parts(
+                *output.cmx(),
+                output.ephemeral_key(),
+                bytes,
+                *output.out_ciphertext(),
+            );
         }
-    };
+        notes.push(note);
+        encrypted.push(output);
+        payloads.push(payload);
+    }
     let fee = Zatoshis::const_from_u64(800);
     let record = JoinSplit {
         nullifiers: nullifiers.to_vec(),
         value_balance: fee.into(),
-        outputs: vec![hybrid, other],
+        outputs: encrypted,
     };
     let header = Header {
         consensus_branch_id: BranchId::Nu9.into(),
-        expiry_height: ACTIVATION + 100,
+        expiry_height,
     };
     let effects = Effects::new(
         header,
         fee,
         JoinSplitKind::Payment,
-        vec![EncryptedJoinSplit::new(record, vec![payload, other_payload]).unwrap()],
+        vec![EncryptedJoinSplit::new(record, payloads).unwrap()],
     )
     .unwrap();
     let tx = effects
@@ -175,7 +196,7 @@ fn ironwood_pair(
             key_switch: None,
         })
         .unwrap();
-    (tx, [first, second])
+    (tx, notes.try_into().unwrap())
 }
 
 use zcash_client_backend::{
@@ -183,7 +204,7 @@ use zcash_client_backend::{
     proto::compact_formats::{CompactBlock, CompactTx},
 };
 
-struct Blocks<F = fn()>(Vec<CompactBlock>, F);
+pub(super) struct Blocks<F = fn()>(pub(super) Vec<CompactBlock>, pub(super) F);
 impl<C: Fn()> BlockSource for Blocks<C> {
     type Error = std::convert::Infallible;
     fn with_blocks<F, E>(
@@ -200,7 +221,7 @@ impl<C: Fn()> BlockSource for Blocks<C> {
     }
 }
 
-fn blocks(st: &Wallet, height: BlockHeight, limit: usize) -> Blocks {
+pub(super) fn blocks(st: &Wallet, height: BlockHeight, limit: usize) -> Blocks {
     let mut blocks = vec![];
     st.cache()
         .with_blocks::<_, ()>(Some(height), Some(limit), |block| {
@@ -404,7 +425,7 @@ use zcash_client_backend::{
 };
 use zcash_protocol::ShieldedPool;
 
-const NETWORK: Network = Network::regtest([5; 32]);
+pub(super) const NETWORK: Network = Network::regtest([5; 32]);
 
 fn ready_wallet() -> Wallet {
     let mut st = wallet();
@@ -576,9 +597,10 @@ async fn a_recovered_send_does_not_invent_a_payment_address() {
     assert_eq!(sent, (50_000, None, None));
 }
 
-fn ordinary_mixed_payment(
+pub(super) fn ordinary_mixed_payment(
     st: &Wallet,
     input: transparent::bundle::OutPoint,
+    rng: &mut impl rand_10::CryptoRng,
 ) -> (Transaction, u16, u16) {
     use orchard::{
         Anchor, Proof,
@@ -597,7 +619,7 @@ fn ordinary_mixed_payment(
     let key = st.test_account_orchard().unwrap();
     // The transaction contains both ordinary pools. Only the note
     // encryption is under test, so the proof and signatures are placeholders.
-    let bundle = |version: BundleVersion, text| {
+    let mut bundle = |version: BundleVersion, text| {
         let mut builder = Builder::new(
             BundleType::DEFAULT,
             version,
@@ -617,10 +639,7 @@ fn ordinary_mixed_payment(
             let to = key.address_at(0u32, zip32::Scope::External);
             builder.add_output(None, to, amount, message).unwrap();
         }
-        let (bundle, positions) = builder
-            .build::<ZatBalance>(rand_10::rng())
-            .unwrap()
-            .unwrap();
+        let (bundle, positions) = builder.build::<ZatBalance>(&mut *rng).unwrap().unwrap();
         let index = u16::try_from(positions.output_action_index(0).unwrap()).unwrap();
         (
             bundle.map_authorization(
@@ -662,7 +681,7 @@ async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
         let params = *st.network();
         let account = st.test_account().unwrap().id();
         let (tx, oi, ii) =
-            ordinary_mixed_payment(&st, transparent::bundle::OutPoint::new([1; 32], 0));
+            ordinary_mixed_payment(&st, OutPoint::new([1; 32], 0), &mut rand_10::rng());
         let id = tx.txid();
         let (height, _) = st.generate_next_block_from_tx(1, &tx);
         assert_eq!(BranchId::for_height(&params, height), BranchId::Nu8);
@@ -1005,14 +1024,13 @@ fn a_reorg_during_a_rescan_for_payloads_is_reported_for_a_rewind() {
     ));
 }
 
-#[tokio::test]
-async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() {
+/// A transparent transaction that funds this many mixed payments made before NU9.
+pub(super) fn mixed_payment_funding(payments: usize) -> Transaction {
     use transparent::{
         address::Script,
         bundle::{self, OutPoint, TxIn, TxOut},
     };
-    // A single transparent transaction funds the two pre-NU9 mixed receipts.
-    let funding = zcash_primitives::transaction::TransactionData::from_parts_v6(
+    zcash_primitives::transaction::TransactionData::from_parts_v6(
         BranchId::Nu8,
         0,
         ACTIVATION.into(),
@@ -1027,7 +1045,7 @@ async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() 
                     Zatoshis::const_from_u64(110_000),
                     TransparentAddress::PublicKeyHash([5; 20]).script().into()
                 );
-                2
+                payments
             ],
             authorization: bundle::Authorized,
         }),
@@ -1037,7 +1055,12 @@ async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() 
     )
     .unwrap()
     .freeze()
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() {
+    let funding = mixed_payment_funding(2);
     let mut reference = None;
     for delivery in [Delivery::Regular, Delivery::Hybrid] {
         let mut live = wallet();
@@ -1047,7 +1070,10 @@ async fn mixed_history_and_balance_survive_regular_and_hybrid_ironwood_replay() 
         live.generate_and_scan_empty_blocks(1);
         // Two mixed receipts before NU9, then two Ironwood receipts, each spent in the next block.
         let mut payments = (0..2)
-            .map(|i| ordinary_mixed_payment(&live, OutPoint::new(*funding.txid().as_ref(), i)).0)
+            .map(|i| {
+                let input = OutPoint::new(*funding.txid().as_ref(), i);
+                ordinary_mixed_payment(&live, input, &mut rand_10::rng()).0
+            })
             .collect::<Vec<_>>();
         for index in [1, 3] {
             let (receipt, notes) = ironwood_pair(&live, index, delivery, Payment::Incoming, false);

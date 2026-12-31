@@ -8,8 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       cases:
-        description: Random cases for each property
+        description: Random cases for each in-memory property
         default: "3000"
+      sqlite_cases:
+        description: Random cases for the SQLite wallet, in each of four jobs
+        default: "125"
 
 permissions:
   contents: read
@@ -50,4 +53,41 @@ jobs:
         with:
           name: hybrid-payment-sequences-${{ github.run_attempt }}
           path: ${{ github.workspace }}/target/hybrid-payment-sequences-report
+          if-no-files-found: warn
+
+  # A case takes seconds here, so four jobs each try their own random cases.
+  sqlite-sequences:
+    name: test-sqlite-payment-sequences (${{ matrix.part }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      WALLET_LIB_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CASES: ${{ inputs.sqlite_cases || '125' }}
+      PROPTEST_MAX_SHRINK_TIME: "1200000"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: tests-sqlite-payment-sequences
+          cache-workspace-crates: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      - run: |
+          mkdir -p target/sqlite-payment-sequences-report
+          set -o pipefail
+          python3 scripts/dev.py test --config pq-shielded-regtest \
+            pq_shielded::sequences::a_wallet_shows_what_the_chain_pays_it --cases "$CASES" 2>&1 \
+            | tee target/sqlite-payment-sequences-report/results.log
+      - name: Retain the log, which has the smallest failing case
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sqlite-payment-sequences-${{ matrix.part }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/target/sqlite-payment-sequences-report
           if-no-files-found: warn
