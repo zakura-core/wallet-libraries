@@ -1147,7 +1147,11 @@ fn an_answer_that_its_block_does_not_confirm_is_refused() {
     let mut sender = AccountTracker::new(NETWORK, account(1));
     let to = account(2).receiver_at(0u32, Scope::External);
     let other = Pay::Today(*to.ironwood(), 1);
-    let tx = pay(&mut sender, vec![vec![Pay::Hybrid(to, 7), other]], &mut rng);
+    let tx = pay(
+        &mut sender,
+        vec![vec![Pay::discoverable(to, 7), other]],
+        &mut rng,
+    );
     let full = compact_block(5, &tx);
     let output = indexed(&full).remove(0);
     let mut bare = full.clone();
@@ -1204,7 +1208,11 @@ fn an_answer_covers_only_the_keys_and_addresses_that_it_was_asked_for() {
     let mut sender = AccountTracker::new(NETWORK, account(1));
     let to = account(2).receiver_at(7u32, Scope::External);
     let other = Pay::Today(*to.ironwood(), 1);
-    let tx = pay(&mut sender, vec![vec![Pay::Hybrid(to, 7), other]], &mut rng);
+    let tx = pay(
+        &mut sender,
+        vec![vec![Pay::discoverable(to, 7), other]],
+        &mut rng,
+    );
     let mut scan = tag_scan(2, account(2));
     assert!(scan.read(indexed(&compact_block(5, &tx)).remove(0)));
     let answered = scan.answered((9.into(), BlockHash([9; 32])));

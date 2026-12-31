@@ -160,16 +160,18 @@ pub(super) fn joinsplit(
             }
             Delivery::Hybrid | Delivery::Repeat { .. } => {
                 use zcash_keys::hybrid::delivery::{self, tags};
+                // These fixtures supply a specific first or repeat tag.
+                let recipient = to.to.clone().with_pir_discovery(true);
                 let tag = match to.delivery {
                     Delivery::Repeat { secret, counter } => {
                         let cmx = note.commitment().into();
                         let cmx = orchard::note::ExtractedNoteCommitment::to_bytes(cmx);
                         tags::Sequence::Channel.tag(&[5; 32], &secret, counter, &cmx)
                     }
-                    _ => tags::first_tag(&[5; 32], to.to),
+                    _ => tags::first_tag(&[5; 32], &recipient),
                 };
                 let (output, payload, _) =
-                    delivery::encrypt(&note, text.as_array(), to.to, ovk, tag, rng).unwrap();
+                    delivery::encrypt(&note, text.as_array(), &recipient, ovk, tag, rng).unwrap();
                 (output, payload)
             }
         };
@@ -1693,6 +1695,7 @@ fn a_mining_report_before_scan_preserves_the_next_no_change_payment_tag() {
     let recipient = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap());
     let to = recipient
         .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true)
         .encode(network.network_type());
     let mut receiver = AccountTracker::new(NETWORK, recipient);
     // Each pair covers exactly one payment of 36,000 and the fee of 64,000.
