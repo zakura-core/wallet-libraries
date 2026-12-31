@@ -51,7 +51,9 @@ and this library adheres to Rust's notion of
   unreleased version of it must be created again. A payment or spend that shows up late reopens the
   searched blocks of the same 1,000 heights, so that the block server does not learn which one it is.
 
-- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved.
+- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
+  payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
+  so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
 
 - The `pq-shielded-transactions` feature stores the keys that an account needs for NU9.
   `WalletDb::set_switched_viewing_keys` keeps those of a hardware account, with which the wallet

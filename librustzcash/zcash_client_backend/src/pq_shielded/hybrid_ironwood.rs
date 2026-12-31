@@ -163,9 +163,31 @@ use crate::{
 pub use enhance::{EnhancementError, apply_public_transaction, decrypt_saved, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 use zcash_primitives::transaction::v7::ironwood_joinsplit::OutputRef;
+
+/// Replaces the payloads in `compact` by those of the transaction that it summarizes. Does nothing
+/// if `transaction` is another one, or if `compact` has no payloads.
+pub fn take_payloads(compact: &mut CompactTx, transaction: &Transaction) {
+    if compact.ironwood_opaque_payloads.is_empty() || !is_compact_form(compact, transaction) {
+        return;
+    }
+    let slots = compact.ironwood_opaque_payloads.iter_mut();
+    for (slot, (_, output)) in slots.zip(tracker::outputs(transaction)) {
+        *slot = output.payload.as_bytes().to_vec();
+    }
+}
+
+/// Whether every payload that `compact` has is the one of `transaction`.
+fn has_payloads_of(compact: &CompactTx, transaction: &Transaction) -> bool {
+    let known = compact.ironwood_opaque_payloads.iter();
+    known
+        .zip(tracker::outputs(transaction))
+        .all(|(known, (_, output))| known.is_empty() || known[..] == output.payload.as_bytes()[..])
+}
+
 /// Whether `transaction` is the one that `compact` summarizes, with the same Ironwood outputs and
-/// spends. The ID of a transaction covers all that this scheme reads, also the payloads, so one
-/// that `compact` leaves empty because it is unknown needs no check of its own.
+/// spends. The ID of a transaction covers all that this scheme reads, also the payloads. So one
+/// that `compact` lacks or has with other contents, which a server can have supplied, is no reason
+/// to doubt the transaction.
 fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     let outputs = || {
         let bundle = transaction.ironwood_joinsplits().into_iter();
@@ -187,14 +209,10 @@ fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
     };
     let listed = compact.ironwood_spend_nullifiers.iter();
     let mut actions = compact.ironwood_actions.iter();
-    let payloads = || outputs().map(|item| item.payload.as_bytes());
     compact.txid == transaction.txid().as_ref()
         && compact.ironwood_bundle_variant == 1
         && transaction.ironwood_joinsplits().is_some()
-        && payloads().count() == compact.ironwood_opaque_payloads.len()
-        && payloads()
-            .zip(&compact.ironwood_opaque_payloads)
-            .all(|(payload, known)| known.is_empty() || payload == known)
+        && outputs().count() == compact.ironwood_opaque_payloads.len()
         && transaction
             .ironwood_bundle()
             .into_iter()
