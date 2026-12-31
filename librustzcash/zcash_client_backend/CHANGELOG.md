@@ -23,6 +23,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
+  outputs that a tag server returns for them, so that a wallet can find payments that request a tag
+  without every payload. `Network::genesis` returns the genesis hash.
+
 - Wallet stores can report previously linked Ironwood spends through `WalletRead::known_ironwood_spends` so repeat scans retain outgoing payments without change.
 
 - Public enhancement uses the mined height or transaction evidence to read older payments. Legacy payments with neither a height nor an expiry stay pending.
