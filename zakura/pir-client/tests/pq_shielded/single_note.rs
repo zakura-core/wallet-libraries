@@ -342,16 +342,33 @@ fn a_key_switch_needs_no_switched_key() {
     assert!(matches!(result, Err(TransactionError::NotesWaiting)));
 }
 
-/// The keys of this wallet are no secret, and it only looks for spends of its note.
 #[test]
-fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
-    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
-    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+fn a_wallet_that_skips_blocks_can_pay_from_an_old_note_without_telling_who_has_its_keys() {
+    let st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
     let request = Request::KeySwitchPayment(paid(&st, 380_000));
+    pay_after_skipping_blocks(st, request, 380_000);
+}
+
+#[test]
+fn a_wallet_that_skips_blocks_can_pay_from_a_new_note_without_telling_who_has_its_keys() {
+    let st = funded(Pool::Ironwood, 500_000, 0, 1, true);
+    let request = payment(&st, 536_000);
+    pay_after_skipping_blocks(st, request, 536_000);
+}
+
+/// The keys of this wallet are no secret, and it only looks for spends of its note, which can pay
+/// `amount` in all.
+fn pay_after_skipping_blocks(mut st: Wallet, request: Request, amount: u64) {
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
     let review = |st: &Wallet, spendable: Spendable| {
         let db = st.wallet().db();
-        let largest = largest_key_switch_payment(db, &network, account, spendable.clone())?;
-        assert_eq!(largest.map(u64::from), Some(380_000));
+        let largest = match &request {
+            Request::KeySwitchPayment(_) => {
+                largest_key_switch_payment(db, &network, account, spendable.clone())?
+            }
+            _ => largest_payment(db, &network, account, spendable.clone())?,
+        };
+        assert_eq!(largest.map(u64::from), Some(amount));
         propose(db, &network, account, request.clone(), spendable)
     };
     let (note, _) = review(&st, MIN.into()).unwrap().terms().inputs()[0];
@@ -374,7 +391,7 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
     let (tree, keys) = (store_head(&mut st), keys(&st));
     let viewing = keys.viewing_keys().unwrap();
     let db = st.wallet_mut().db_mut();
-    let draft = draft(db, &network, None, &proposal, &tree, None).unwrap();
+    let draft = draft(db, &network, Some(&viewing), &proposal, &tree, None).unwrap();
     let why = "A Keystone needs to read what it pays";
     assert!(matches!(draft.keystone_request(), Err(TransactionError::Invalid(e)) if e == why));
     let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
@@ -402,10 +419,70 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
     let read =
         decrypt_transaction_with_switched_keys(&network, None, None, &tx, &accounts, &recipient);
     let values = read.ironwood_outputs().iter().map(|o| o.note().0.value());
-    assert_eq!(values.map(|v| v.inner()).collect::<Vec<_>>(), [380_000]);
+    assert_eq!(values.map(|v| v.inner()).collect::<Vec<_>>(), [amount]);
     // The note is spent now.
     let result = propose(st.wallet().db(), &network, account, request, checked(new));
     assert!(matches!(result, Err(TransactionError::InsufficientFunds)));
+}
+
+/// A payment from checked notes leaves nothing behind, not even a note that costs more than it adds.
+#[test]
+fn a_payment_spends_all_checked_notes_or_none() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let key = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    st.generate_and_scan_empty_blocks(3);
+    let notes = [270_000, 270_000, 6_000].map(|value| {
+        let value = Zatoshis::const_from_u64(value);
+        FakeCompactOutput::new(key.clone(), AddressType::DefaultExternal, value)
+    });
+    let (through, _, _) = st.generate_next_block_multi(&notes);
+    st.wallet_mut().update_chain_tip(through).unwrap();
+    st.scan_cached_blocks(through, 1);
+    let txid = {
+        let most = payment(&st, 1);
+        let one = propose(st.wallet().db(), &network, account, most, MIN).unwrap();
+        *one.terms().inputs()[0].0.txid()
+    };
+    let note = |index| NoteId::new(txid, zcash_protocol::ShieldedPool::Ironwood, index);
+    let checked = |notes: &[u16]| Spendable::Checked {
+        notes: notes.iter().map(|&index| note(index)).collect(),
+        through,
+    };
+    let largest = |st: &Wallet, spendable: Spendable| {
+        let largest = largest_payment(st.wallet().db(), &network, account, spendable).unwrap();
+        largest.map(u64::from)
+    };
+    let review = |st: &Wallet, request, spendable| {
+        let proposal = propose(st.wallet().db(), &network, account, request, spendable);
+        proposal.map(|p| (p.terms().inputs().len(), p.terms().fee()))
+    };
+    // An ordinary payment leaves the smallest one.
+    assert_eq!(largest(&st, MIN.into()), Some(476_000));
+    let all = checked(&[0, 1, 2]);
+    assert_eq!(largest(&st, all.clone()), Some(466_000));
+    let terms = review(&st, payment(&st, 100_000), all.clone()).unwrap();
+    assert_eq!(terms, (3, 80_000));
+    let missing = checked(&[0, 1, 3]);
+    assert_eq!(largest(&st, missing.clone()), None);
+    let result = review(&st, payment(&st, 100_000), missing);
+    assert!(matches!(result, Err(TransactionError::InsufficientFunds)));
+
+    // Everyone could see the payment to a transparent address.
+    let to = zcash_keys::address::Address::Transparent(TransparentAddress::PublicKeyHash([7; 20]));
+    let to = to.to_zcash_address(&network);
+    let public = Payment::without_memo(to, Zatoshis::const_from_u64(100_000));
+    let result = review(&st, Request::IronwoodPayment(vec![public]), all.clone());
+    let why = "Checked notes pay one ordinary shielded address";
+    assert!(matches!(result, Err(TransactionError::Invalid(e)) if e == why));
+
+    // Another transaction holds one of them.
+    let reviewed = propose(st.wallet().db(), &network, account, payment(&st, 1), MIN).unwrap();
+    let (db, until) = (st.wallet_mut().db_mut(), through + 100);
+    db.lock_outputs(&inputs(&reviewed), LockOwner::new([1; 32]), until)
+        .unwrap();
+    assert_eq!(largest(&st, all), None);
 }
 
 #[test]

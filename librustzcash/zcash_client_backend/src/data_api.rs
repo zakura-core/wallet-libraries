@@ -1922,6 +1922,23 @@ pub trait InputSource {
         Ok(vec![])
     }
 
+    /// Returns the notes that the switched key of `account` received and that the wallet does not
+    /// know to be spent, whatever their confirmations, except those in `exclude` and those that
+    /// `lock_filter` rules out.
+    ///
+    /// Unlike [`InputSource::select_switched_ironwood_notes`], it includes a note that an unscanned
+    /// block may spend. The caller has to look for such a spend.
+    #[cfg(feature = "orchard")]
+    fn select_unspent_switched_ironwood_notes(
+        &self,
+        _account: Self::AccountId,
+        _target_height: TargetHeight,
+        _exclude: &[Self::NoteRef],
+        _lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        Ok(vec![])
+    }
+
     /// Returns metadata describing the structure of the wallet for the specified account.
     ///
     /// The returned metadata value must exclude:

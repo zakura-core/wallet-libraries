@@ -22,6 +22,10 @@ and this library adheres to Rust's notion of
 - `pq_shielded::Request::IronwoodPayment` takes a list of payments: one address of any kind, or up
   to `PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
 
+- `pq_shielded::Request::IronwoodPayment` also takes `Spendable::Checked` notes, so a wallet that
+  skips blocks can pay one shielded address from its switched key. `largest_payment` now takes the
+  network parameters and a `Spendable`, as `largest_key_switch_payment` does.
+
 - `pq_shielded::Error::InsufficientFunds` replaces the `Invalid` errors for an amount that the notes
   which can be spent now don't cover.
 
@@ -38,6 +42,8 @@ and this library adheres to Rust's notion of
   elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
   in them and does not mark the block as fully scanned. A store replaces such payloads with
   `take_payloads` once it has the transaction.
+
+- `InputSource::select_unspent_switched_ironwood_notes`.
 
 - `pq_shielded` pays a transparent or PQ transparent address from switched notes, with
   `propose_payment` or `Request::IronwoodPayment`. That makes the amount public.

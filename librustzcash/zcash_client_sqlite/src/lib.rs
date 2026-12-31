@@ -1680,6 +1680,30 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
         Ok(notes)
     }
 
+    #[cfg(feature = "orchard")]
+    fn select_unspent_switched_ironwood_notes(
+        &self,
+        account: Self::AccountId,
+        target_height: TargetHeight,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        let conn = self.conn.borrow();
+        wallet::common::select_unspent_notes(
+            conn,
+            &self.params,
+            account,
+            target_height,
+            ConfirmationsPolicy::MIN,
+            exclude,
+            ShieldedPool::Ironwood,
+            wallet::common::NoteKeys::Switched,
+            |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
+            wallet::common::NoteRequest::Unspent,
+            lock_filter,
+        )
+    }
+
     /// Returns metadata for the spendable notes in the wallet.
     fn get_account_metadata(
         &self,
