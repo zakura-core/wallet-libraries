@@ -3972,7 +3972,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         }
         #[cfg(feature = "orchard")]
         for (txid, height, ..) in &compact {
-            self.read_saved_memos(*txid, *height)?;
+            self.read_saved_transaction(*txid, *height)?;
         }
         #[cfg(feature = "orchard")]
         for (txid, height, hash, bytes) in compact {
@@ -4005,38 +4005,59 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         Ok(())
     }
 
-    /// Fills in the memos of notes that a scan found in a transaction that was already saved, as
-    /// a rescan with hybrid payloads does. The wallet never asks for a saved transaction again.
+    /// Adds what only the hybrid keys show in a transaction that was already saved when a scan
+    /// first read its payloads: the memos of its notes, which of them are change, and the payments
+    /// it made. The wallet never asks for a saved transaction again.
     #[cfg(feature = "orchard")]
-    fn read_saved_memos(&self, txid: TxId, height: BlockHeight) -> Result<(), SqliteClientError> {
-        let missing: bool = self.conn.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ironwood_received_notes n
-             JOIN transactions t ON t.id_tx = n.transaction_id
-             WHERE t.txid = ?1 AND t.raw IS NOT NULL
-             AND n.memo IS NULL AND n.one_time_key_id IS NULL)",
-            [txid.as_ref()],
-            |row| row.get(0),
-        )?;
-        if !missing {
+    fn read_saved_transaction(
+        &self,
+        txid: TxId,
+        height: BlockHeight,
+    ) -> Result<(), SqliteClientError> {
+        use rusqlite::OptionalExtension;
+        // Without its compact form, the transaction was saved before the hybrid keys were tried. A
+        // note without a memo may be at an address that the wallet didn't know then.
+        let tx_ref = self
+            .conn
+            .0
+            .query_row(
+                "SELECT id_tx FROM transactions t
+                 WHERE txid = ?1 AND raw IS NOT NULL AND (
+                     NOT EXISTS (SELECT 1 FROM hybrid_compact_transactions h WHERE h.txid = t.txid)
+                     OR EXISTS (SELECT 1 FROM ironwood_received_notes n
+                         WHERE n.transaction_id = t.id_tx
+                         AND n.memo IS NULL AND n.one_time_key_id IS NULL))",
+                [txid.as_ref()],
+                |row| row.get(0).map(TxRef),
+            )
+            .optional()?;
+        let Some(tx_ref) = tx_ref else {
             return Ok(());
-        }
+        };
         let Some(tx) = self.get_transaction(txid)? else {
             return Ok(());
         };
-        use zcash_client_backend::pq_shielded::hybrid_ironwood::saved_memos;
-        for (account, index, memo) in saved_memos(&self.params, self, height, &tx)? {
+        use zcash_client_backend::{TransferType, pq_shielded::hybrid_ironwood::decrypt_saved};
+        let (decrypted, sent) = decrypt_saved(&self.params, self, height, &tx)?;
+        for output in decrypted.ironwood_outputs() {
+            let is_change = output.transfer_type() == TransferType::AccountInternal;
             self.conn.0.execute(
-                "UPDATE ironwood_received_notes SET memo = ?1
-                 WHERE memo IS NULL AND one_time_key_id IS NULL AND action_index = ?2
-                 AND account_id = (SELECT id FROM accounts WHERE uuid = ?3)
-                 AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?4)",
+                "UPDATE ironwood_received_notes
+                 SET memo = IFNULL(memo, ?1), is_change = MAX(is_change, ?2)
+                 WHERE one_time_key_id IS NULL AND action_index = ?3
+                 AND account_id = (SELECT id FROM accounts WHERE uuid = ?4)
+                 AND transaction_id = ?5",
                 rusqlite::params![
-                    wallet::encoding::memo_repr(Some(&memo)),
-                    i64::try_from(index).expect("an output index fits i64"),
-                    account.0,
-                    txid.as_ref()
+                    wallet::encoding::memo_repr(Some(output.memo())),
+                    is_change,
+                    i64::try_from(output.index()).expect("an output index fits i64"),
+                    output.account().0,
+                    tx_ref.0
                 ],
             )?;
+        }
+        for sent in &sent {
+            wallet::put_recovered_ironwood_send(self.conn.0, tx_ref, sent)?;
         }
         Ok(())
     }

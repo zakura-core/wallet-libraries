@@ -1517,6 +1517,43 @@ fn a_payment_far_past_the_paid_addresses_needs_the_saved_address_count() {
     }
 }
 
+/// A wallet can download a transaction before it reads the payloads of the block. Once it has both,
+/// it must show the same as a wallet that read the payloads first: a key switch as change rather
+/// than as a payment received, and what each payment sent.
+#[test]
+fn a_hybrid_payment_downloaded_before_its_payloads_has_its_history() {
+    let scan = || Step::Scan {
+        order: Order::OldestFirst,
+        payloads: false,
+        batches: 1_000,
+    };
+    let pay = Step::PayIronwood {
+        to: [To::new(0, 0, false), To::new(2, 0, false)],
+        together: false,
+        pq_transparent: None,
+    };
+    let switch = Step::SwitchKey { hybrid: true };
+    let send_all = Step::Spend {
+        account: 0,
+        to_own: false,
+        hybrid: true,
+        change: None,
+        together: false,
+    };
+    // Reads the notes before they are spent, then the spends, then downloads both.
+    let download = Step::Deliver { bodies: 100 };
+    let steps = vec![
+        Step::PayMixed,
+        pay,
+        scan(),
+        switch,
+        send_all,
+        scan(),
+        download,
+    ];
+    futures::executor::block_on(check_case(&Case { seed: 0, steps }));
+}
+
 /// A restore that reads the newest blocks first can download a transaction for its ordinary note
 /// before it knows the hybrid address that the other output pays. It must still show both memos.
 #[test]
