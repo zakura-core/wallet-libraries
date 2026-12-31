@@ -760,8 +760,9 @@ impl<A: Copy> Proven<A> {
     ///
     /// It refuses a transaction that can't be mined any more, because the account has spent one
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
-    /// The wallet must have scanned every block through its current tip, since a new one could
-    /// spend the notes too. If it hasn't, store the same transaction again once it has. The coins
+    /// The wallet must have scanned every block through its current tip, or every one after those
+    /// that the caller of [`Spendable::Checked`] has checked, since a new one could spend the notes
+    /// too. If it hasn't, store the same transaction again once it has. The coins
     /// of [`propose_mixed`](super::propose_mixed) are the caller's to check again.
     ///
     /// Serialize wallet writes during this call, as for [`create`]. Two connections that store

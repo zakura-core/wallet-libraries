@@ -454,11 +454,16 @@ pub enum Spendable {
     /// Those with the confirmations that this requires. The wallet must have scanned every block
     /// through its current tip.
     Confirmed(ConfirmationsPolicy),
-    /// Only these notes at old addresses, which a [`Request::KeySwitch`] or a
-    /// [`Request::KeySwitchPayment`] can spend. This is for a wallet that skips blocks. The caller
-    /// has checked that no block through the wallet's current tip spends them, and that they have
-    /// enough confirmations.
-    Checked(Vec<NoteId>),
+    /// Some notes at old addresses, which a [`Request::KeySwitch`] or a
+    /// [`Request::KeySwitchPayment`] can spend. This is for a wallet that skips blocks.
+    Checked {
+        /// The only notes to spend. The caller has checked that they have enough confirmations.
+        notes: Vec<NoteId>,
+        /// The last block in which the caller has looked for a spend of `notes`. The wallet must
+        /// have scanned every later one through its current tip. If the chain replaces this block
+        /// or an earlier one, the caller has to look again and review a new proposal.
+        through: BlockHeight,
+    },
 }
 
 impl From<ConfirmationsPolicy> for Spendable {
@@ -837,7 +842,9 @@ fn eligible<D: InputSource>(
         | (Request::SaplingWithdrawal(_), Spendable::Confirmed(_)) => {
             spendable_old_notes(db, account, old_pools(request), tip, spendable, locks)
         }
-        (_, Spendable::Checked(_)) => Err(Error::Invalid("Only a key switch takes checked notes")),
+        (_, Spendable::Checked { .. }) => {
+            Err(Error::Invalid("Only a key switch takes checked notes"))
+        }
     }
 }
 
@@ -863,7 +870,7 @@ fn spendable_old_notes<D: InputSource>(
                 locks,
             )
             .map(old_notes),
-        Spendable::Checked(notes) => {
+        Spendable::Checked { notes, .. } => {
             let notes = notes.iter().filter(|id| pools.contains(&id.protocol()));
             let find = |id: &NoteId| {
                 let index = id.output_index().into();
@@ -1063,9 +1070,14 @@ fn checked_tip<D: WalletRead>(
 ) -> Result<BlockHeight, Error<D::Error>> {
     match spendable {
         Spendable::Confirmed(_) => scanned_tip(db),
-        Spendable::Checked(_) => {
+        Spendable::Checked { through, .. } => {
             let tip = db.chain_height().map_err(Error::Wallet)?;
-            tip.ok_or(Error::NotScanned)
+            let tip = tip.filter(|tip| tip >= through).ok_or(Error::NotScanned)?;
+            for height in u32::from(*through) + 1..=tip.into() {
+                let scanned = db.get_block_hash(height.into()).map_err(Error::Wallet)?;
+                scanned.ok_or(Error::NotScanned)?;
+            }
+            Ok(tip)
         }
     }
 }

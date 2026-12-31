@@ -353,21 +353,38 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
         propose(db, &network, account, request.clone(), spendable)
     };
     let (note, _) = review(&st, MIN.into()).unwrap().terms().inputs()[0];
+    let checked = |through| Spendable::Checked {
+        notes: vec![note],
+        through,
+    };
     // It doesn't scan the first of these blocks.
-    st.generate_empty_block();
+    let (skipped, _) = st.generate_empty_block();
     let (tip, _) = st.generate_empty_block();
     st.wallet_mut().update_chain_tip(tip).unwrap();
     st.scan_cached_blocks(tip, 1);
     let result = review(&st, MIN.into());
     assert!(matches!(result, Err(TransactionError::NotScanned)));
-    let proposal = review(&st, Spendable::Checked(vec![note])).unwrap();
+    let result = review(&st, checked(skipped - 1));
+    assert!(matches!(result, Err(TransactionError::NotScanned)));
+    let proposal = review(&st, checked(skipped)).unwrap();
     let proposal = proposal.unreadable_by_sender();
 
     let (tree, keys) = (store_head(&mut st), keys(&st));
+    let viewing = keys.viewing_keys().unwrap();
     let db = st.wallet_mut().db_mut();
     let refused = draft(db, &network, None, &proposal, &tree, None);
     assert!(matches!(refused, Err(TransactionError::Invalid(_))));
-    let id = create(db, &network, &keys, &proposal, Some(&tree), None).unwrap();
+    let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+    let approval = keys.approve(&unsigned).unwrap();
+    let proven = unsigned.prove(&approval, vec![]).unwrap();
+    // Someone else could have spent the note in a block that came during the proof.
+    let (new, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(new).unwrap();
+    let result = proven.store(st.wallet_mut().db_mut());
+    assert!(matches!(result, Err(TransactionError::NotScanned)));
+    st.scan_cached_blocks(new, 1);
+    let db = st.wallet_mut().db_mut();
+    let id = proven.store(db).unwrap();
     let tx = db.get_transaction(id).unwrap().unwrap();
     let old = st.test_account_orchard().unwrap().clone();
     let own = [old, keys.payment_viewing_key().unwrap()];
@@ -384,8 +401,7 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
     let values = read.ironwood_outputs().iter().map(|o| o.note().0.value());
     assert_eq!(values.map(|v| v.inner()).collect::<Vec<_>>(), [380_000]);
     // The note is spent now.
-    let spent = Spendable::Checked(vec![note]);
-    let result = propose(st.wallet().db(), &network, account, request, spent);
+    let result = propose(st.wallet().db(), &network, account, request, checked(new));
     assert!(matches!(result, Err(TransactionError::Invalid(_))));
 }
 
