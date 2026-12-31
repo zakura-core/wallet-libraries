@@ -71,6 +71,10 @@ and this library adheres to Rust's notion of
 - `decrypt_transaction` and `read_history_transaction` read the Sapling
   withdrawals, key switches and Ironwood payments of NU9, and storing one marks
   every note it spends as spent.
+- `pq_shielded::propose_payment` pays from an account's switched notes or, if these don't cover it
+  and the signer can approve a key switch, from its old Ironwood notes.
+  `pq_shielded::propose_max_payment` proposes the largest such payment, and
+  `ReviewedTerms::key_switch_change` tells what one moves to the switched key.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, key switches
   and Ironwood payments. A key switch pays the account's switched key, which is
