@@ -250,6 +250,33 @@ fn a_new_answer_takes_over_what_an_earlier_one_did_not_finish() {
 }
 
 #[test]
+fn a_payment_that_a_server_hid_before_is_read_with_the_blocks_around_it() {
+    let (mut st, tx, height, prior) = paid_wallet();
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 1).unwrap();
+    empty_block(&mut st);
+    let (last, _) = empty_block(&mut st);
+    assert_eq!(u32::from(height) / 1_000, u32::from(last) / 1_000);
+
+    // The wallet closes before it reads the last block of an answer without the payment.
+    let hidden = resume(&st).answered((last, blocks(&st, last, 1).0[0].hash()), []);
+    assert!(queue(&mut st, &hidden));
+    let ordinary = ordinary_blocks(&st, height, 2);
+    assert!(search(&mut st, &hidden, &ordinary, &prior));
+
+    let honest = answer(resume(&st), &blocks(&st, height, 3).0);
+    assert_eq!(found(&honest), [height]);
+    assert!(queue(&mut st, &honest));
+    // Without the block between, the ranges would show where the payment is.
+    assert_eq!(queued(&st), [height..last + 1]);
+    let ordinary = ordinary_blocks(&st, height, 3);
+    assert!(search(&mut st, &honest, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_undiscovered(&st), last + 1);
+}
+
+#[test]
 fn a_server_that_is_always_ahead_does_not_hold_progress_back() {
     let (mut st, _, height, mut prior) = paid_wallet();
     for n in 0..4 {
@@ -296,9 +323,10 @@ fn an_answer_counts_only_for_the_blocks_that_lead_to_its_last_one() {
     let right = answer(resume(&st), &blocks(&st, height, 3).0);
     assert_eq!(found(&right), [height]);
     assert!(queue(&mut st, &right));
-    // The block between was read before, and the first one closes the gap to it.
-    assert_eq!(queued(&st), [last..last + 1, height..height + 1]);
-    for n in [2, 0] {
+    // The block between was read before, but without it the ranges would show where the payment is.
+    assert_eq!(queued(&st), [height..last + 1]);
+    // From the last block down, so the first one closes the gap.
+    for n in [2, 1, 0] {
         assert_eq!(first_undiscovered(&st), height);
         assert!(search(&mut st, &right, &ours[n], &priors[n]));
     }
@@ -418,6 +446,72 @@ fn a_spend_that_shows_up_late_reopens_a_searched_block() {
         saved.iter().map(|tx| tx.0).collect::<Vec<_>>(),
         [first, tip]
     );
+}
+
+#[test]
+fn a_late_spend_does_not_tell_the_block_server_which_block_has_it() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    db.retain_hybrid_addresses(account, 1).unwrap();
+    let base = st.latest_cached_block().unwrap().chain_state().clone();
+    let (receipt, note) = payment_pair(&st, 0);
+    let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
+    let (spend, _) = mixed_payment(&st, 1, Payment::SentWithoutChange(nf), false);
+    let (first, _) = st.generate_next_block_from_tx(1, &receipt);
+    let between = st.latest_cached_block().unwrap().chain_state().clone();
+    st.generate_empty_block();
+    st.generate_next_block_from_tx(1, &spend);
+    let (tip, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    // This test is about one range of blocks. Its limits don't matter here.
+    assert_eq!(u32::from(first) / 1_000, u32::from(tip) / 1_000);
+
+    let by_tag = answer(resume(&st), &blocks(&st, first, 4).0);
+    assert!(queue(&mut st, &by_tag));
+    let newer = ordinary_blocks(&st, first + 1, 3);
+    let older = ordinary_blocks(&st, first, 1);
+    assert!(search(&mut st, &by_tag, &newer, &between));
+    assert!(search(&mut st, &by_tag, &older, &base));
+    // Only one of these three has the spend.
+    assert_eq!(queued(&st), [first + 1..tip + 1]);
+    assert!(search(&mut st, &by_tag, &newer, &between));
+    assert_eq!(first_undiscovered(&st), tip + 1);
+    assert!(queued(&st).is_empty());
+}
+
+#[test]
+fn addresses_from_a_backup_are_searched_for_from_the_start() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 30);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let ordinary = ordinary_blocks(&st, height, 1);
+    let nothing = answer(resume(&st), &blocks(&st, height, 1).0);
+    assert!(found(&nothing).is_empty());
+    assert!(search(&mut st, &nothing, &ordinary, &prior));
+    assert_eq!(first_undiscovered(&st), height + 1);
+
+    // It was already looking for the first ten.
+    let raise = |st: &mut Wallet, count| {
+        let db = st.wallet_mut().db_mut();
+        db.retain_hybrid_addresses(account, count).unwrap();
+    };
+    raise(&mut st, 10);
+    assert_eq!(first_undiscovered(&st), height + 1);
+    raise(&mut st, 31);
+    assert_eq!(first_undiscovered(&st), height);
+    let by_tag = answer(resume(&st), &blocks(&st, height, 1).0);
+    assert_eq!(found(&by_tag), [height]);
+    assert!(queue(&mut st, &by_tag));
+    assert!(search(&mut st, &by_tag, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &tx), 2);
 }
 
 #[test]

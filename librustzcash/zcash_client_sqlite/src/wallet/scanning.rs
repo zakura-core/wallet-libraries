@@ -212,6 +212,56 @@ pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
     Ok(())
 }
 
+/// Reopens the scanned blocks from `end` on whose nullifiers the wallet dropped, if one of `notes`
+/// is not known to be spent. These are the nullifiers of notes that it found only now, in blocks
+/// below `end`.
+///
+/// The wallet keeps the nullifiers of a block until it has scanned everything far enough above it.
+/// A note that it finds later can have been spent in such a block. All blocks up to the last of
+/// them are read again, so this does not show where the spend is.
+#[cfg(feature = "orchard")]
+pub(crate) fn rescan_for_spends_of_late_notes(
+    conn: &rusqlite::Transaction<'_>,
+    notes: &[[u8; 32]],
+    end: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let mut unspent = conn.prepare_cached(
+        "SELECT EXISTS (
+             SELECT 1 FROM ironwood_received_notes n
+             WHERE n.nf = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM ironwood_received_note_spends s
+                 WHERE s.ironwood_received_note_id = n.id))",
+    )?;
+    let mut any = false;
+    for nf in notes {
+        any |= unspent.query_row([nf], |row| row.get::<_, bool>(0))?;
+    }
+    if !any {
+        return Ok(());
+    }
+    // Every transaction of a block has a locator for as long as its nullifiers are kept.
+    let dropped: Option<u32> = conn
+        .prepare_cached(
+            "SELECT MAX(b.height) FROM blocks b
+             WHERE b.height >= ?1 AND b.ironwood_action_count IS NOT 0
+             AND NOT EXISTS (SELECT 1 FROM tx_locator_map l WHERE l.block_height = b.height)",
+        )?
+        .query_row([u32::from(end)], |row| row.get(0))?;
+    let Some(dropped) = dropped else {
+        return Ok(());
+    };
+    let dropped = BlockHeight::from(dropped);
+    for range in suggest_scan_ranges(conn, Scanned)? {
+        if range.priority() == Scanned
+            && let Some(range) = range.truncate_start(end)
+            && let Some(range) = range.truncate_end(dropped + 1)
+        {
+            super::one_time_ivk::queue_rescan(conn, range.block_range().clone())?;
+        }
+    }
+    Ok(())
+}
+
 /// Reopens the blocks read with payloads, below `end` if given, that lie above a block that the
 /// wallet has yet to read. Call this when it starts to watch more addresses.
 ///

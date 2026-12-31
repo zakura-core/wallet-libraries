@@ -221,20 +221,22 @@ pub(crate) fn put_received_note_spend(
             // The same for a block that was searched by tag.
             let undiscovered = conn
                 .query_row(
-                    "DELETE FROM hybrid_discovered_blocks
+                    "SELECT height FROM hybrid_discovered_blocks
                      WHERE height = (SELECT block FROM transactions WHERE id_tx = ?1)
                        AND NOT EXISTS (
                            SELECT 1 FROM hybrid_compact_transactions h
                            WHERE h.txid = (SELECT txid FROM transactions WHERE id_tx = ?1)
                              AND h.height = hybrid_discovered_blocks.height
                              AND h.block_hash = hybrid_discovered_blocks.block_hash
-                       )
-                     RETURNING height",
+                       )",
                     [spent_in.0],
                     |row| row.get::<_, u32>(0),
                 )
                 .optional()?;
-            if let Some(height) = missing.or(undiscovered) {
+            if let Some(height) = undiscovered {
+                super::hybrid_discovery::reopen(conn, height.into())?;
+            }
+            if let Some(height) = missing {
                 let height = BlockHeight::from_u32(height);
                 super::one_time_ivk::queue_rescan(conn, height..height + 1)?;
             }

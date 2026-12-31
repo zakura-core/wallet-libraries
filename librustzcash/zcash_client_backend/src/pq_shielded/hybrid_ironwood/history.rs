@@ -209,7 +209,7 @@ pub fn replay_block<'a>(
                 .ironwood_opaque_payloads
                 .resize(tracker::outputs(tx).count(), vec![]);
         }
-        if !is_compact_form(compact, tx) {
+        if !is_compact_form(compact, tx) || !has_payloads_of(compact, tx) {
             return Err(Error::Invalid("Replay does not match the compact block"));
         }
         let slots = compact.ironwood_opaque_payloads.iter_mut();
