@@ -121,7 +121,8 @@ fn vectors() -> Value {
     let [alice, bob] = [1, 2].map(derived);
     let (at, to) = (
         (Scope::External, DiversifierIndex::from(0u32)),
-        bob.receiver_at(0u32, Scope::External),
+        bob.receiver_at(0u32, Scope::External)
+            .with_pir_discovery(true),
     );
     let note = random_note(*to.ironwood(), 123_456, rng);
     let tag = first_tag(&NETWORK.genesis, &to);

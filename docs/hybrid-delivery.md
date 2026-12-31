@@ -24,11 +24,11 @@ the notes. Each Ironwood output has 1,690 bytes that consensus stores but does n
 sender puts an ML-KEM ciphertext there. The key of the note's ciphertext then comes from both the
 ECDH secret and the ML-KEM secret, so an attacker must break both.
 
-The last 32 bytes of the payload are a tag. A recipient knows which tags to expect, so it can
+For recipients who opt into PIR discovery, the last 32 bytes of the payload are a tag. A recipient knows which tags to expect, so it can
 compare tags instead of trying to decrypt every output.
 
 A wallet can always ignore tags and try every output. That is the **full scan**, and it is the
-reference: a **tag scan** must find the same payments, except in the cases under
+reference: a **tag scan** must find the same opted-in payments, except in the cases under
 [Known limits](#known-limits).
 
 ## Notation
@@ -132,8 +132,7 @@ to BLAKE2b-256. The UFVK and UIVK encodings stay the same.
 
 To recover an index, use the scoped Ironwood incoming viewing key to recover the ZIP 32
 index from the Ironwood receiver. The diversifier bytes are distinct from the index.
-Derive the whole hybrid receiver at that index and accept only an exact match, including
-the encapsulation key. A full viewing key checks both scopes and reports the matching
+Derive the whole hybrid receiver at that index and match both public keys exactly. Ignore the discovery preference when checking ownership. A full viewing key checks both scopes and reports the matching
 scope and index. The delegated incoming key checks only the external scope.
 
 Recovery from an address works across the full index range. Seed restoration watches a
@@ -157,10 +156,10 @@ The address at `(s, j)` is the Ironwood address of the payment viewing key at di
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:
 
 ```text
-raw = diversifier (11) || pk_d (32) || scheme (1) || scheme_data
+raw = diversifier (11) || pk_d (32) || scheme (1) || flags (1) || scheme_data
 scheme = 0x00
 scheme_data = ek (1,568)
-len(raw) = 1,612
+len(raw) = 1,613
 ```
 
 Payers get addresses of the external scope. Change goes to the internal address at index 0.
@@ -169,29 +168,34 @@ Use a shielded-only Revision 2 [Unified Address](https://zips.z.cash/zip-0316) w
 one receiver and no metadata. Wallets that issue or pay it must enable the `hybrid-kem` feature
 (`PQHybridIronwood`, provisional receiver typecode `0x05`). This assignment is temporary. The receiver data is exactly the raw bytes
 above. The typecode and length use CompactSize, so the inline item starts with
-`05 FD 4C 06`. Use ZIP 316 padding, F4Jumble and Bech32m with the network's
+`05 FD 4D 06`. Use ZIP 316 padding, F4Jumble and Bech32m with the network's
 shielded-only prefix (`zu`, `zutest` or `zuregtest`).
 
 The byte at offset 43 selects how the sender obtains the encapsulation key.
 Only `0x00` is defined. It carries the complete ML-KEM-1024 public key starting
-at offset 44. The outer length determines the scheme data length. There is no
+at offset 45. The outer length determines the scheme data length. There is no
 inner length field.
 
-A reader must require at least the 43-byte Ironwood component and one scheme
-byte. For any unknown scheme, preserve the entire receiver verbatim, including
+Byte 44 holds discovery flags. The default `0x00` requires fresh random bytes
+in the 32-byte tag field and full scanning. Set bit zero (`0x01`) with
+`receiver.with_pir_discovery(true)` to request the tags below. Reject payment
+if any reserved bit is set. Both forms share keys and are publicly linkable.
+Reissue old addresses without the flags byte. The viewing key format is unchanged.
+
+A reader must require the 43-byte Ironwood component, scheme and flags. For any unknown scheme, preserve the entire receiver verbatim, including
 the identifier and all remaining bytes, even when there are none. Re-encoding
 must reproduce the canonical address. A sender must refuse that receiver,
 even when the remaining bytes form a valid ML-KEM key. Never infer a scheme
 from the length or use the Ironwood component as a fallback.
 
-For scheme `0x00` require exactly 1,612 bytes. Check the Ironwood address and
+For scheme `0x00` require exactly 1,613 bytes. Check the Ironwood address and
 validate the ML-KEM key under FIPS 203 section 7.2 (all 1,024 coefficients are
 below 3,329). A malformed known scheme must fail validation. No earlier
 untagged encoding is payable. Its first key byte may now look like an unknown
 identifier, so it may survive as opaque data. Reissue those addresses.
 
 Reject a different network, prefix family, revision or typecode. Reject metadata
-and companion receivers, including an ordinary Orchard receiver. The scheme identifier selects the derivation,
+and companion receivers, including an ordinary Orchard receiver. The scheme and flags select the derivation,
 discovery and note encryption rules described here.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
@@ -263,7 +267,7 @@ it builds a failed payment again.
 ### Sending
 
 1. Parse the address and check it as above.
-2. Choose the tag, see [Tags](#tags).
+2. Use 32 fresh random bytes unless bit zero is set. For opted-in receivers, follow [Tags](#tags).
 3. `(ss, kem_ciphertext) = ML-KEM.Encaps(ek)` with 32 fresh random bytes.
 4. `payload = Kemeleon(kem_ciphertext) || tag`.
 5. Derive the keys and encrypt.
@@ -306,6 +310,8 @@ wallet keeps a locally saved destination or leaves the address unknown. The
 recovered Ironwood receiver alone cannot reproduce the hybrid address.
 
 ## Tags
+
+These rules apply only to opted-in receivers. Random padding never opens a channel or advances a counter. Wallet-generated change defaults to full scanning.
 
 For all discovery formulas, `H(x) = BLAKE2b-256("ZakuraIwDiscTag1", x)`.
 SHA-256 is used only for test-vector checksums.

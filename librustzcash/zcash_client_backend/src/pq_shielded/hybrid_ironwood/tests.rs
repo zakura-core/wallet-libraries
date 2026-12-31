@@ -64,6 +64,38 @@ enum Pay {
     Today(orchard::Address, u64),
 }
 
+impl Pay {
+    fn discoverable(to: Address, value: u64) -> Self {
+        Self::Hybrid(to.with_pir_discovery(true), value)
+    }
+}
+
+#[test]
+fn only_opted_in_payments_open_and_advance_channels() {
+    let [alice, bob] = [1, 2].map(account);
+    let mut sender = AccountTracker::new(NETWORK, alice);
+    let to = bob.receiver_at(0u32, Scope::External);
+    let mut rng = StdRng::seed_from_u64(123);
+    let chain = [false, true, false, true].map(|enabled| {
+        let zero = Pay::Today(*stranger(&mut rng).ironwood(), 0);
+        let payment = Pay::Hybrid(to.clone().with_pir_discovery(enabled), 7);
+        pay(&mut sender, vec![vec![payment, zero]], &mut rng)
+    });
+    let first = first_tag(&NETWORK.genesis, &to);
+    let tags = chain
+        .each_ref()
+        .map(|tx| tag(outputs(tx).next().unwrap().1.payload));
+    assert_ne!(tags[0], first);
+    assert_ne!(tags[0], tags[2]);
+    assert_eq!(tags[1], first);
+    assert_ne!(tags[3], first);
+    assert_eq!(scan(&bob, &chain).0.len(), 4);
+    assert_eq!(
+        scan_tags(&bob, &chain).0,
+        scan(&bob, &[chain[1].clone(), chain[3].clone()]).0
+    );
+}
+
 fn random_note(to: orchard::Address, value: u64, rng: &mut StdRng) -> Note {
     let mut nullifier: [u8; 32] = rng.random();
     nullifier[31] &= 0x3f;
@@ -81,7 +113,9 @@ fn rejected_notes_do_not_open_a_discovery_channel() {
     let mut rng = StdRng::seed_from_u64(71);
     let sender = AccountTracker::new(NETWORK, account(1));
     let key = sender.viewing_key();
-    let to = account(2).receiver_at(0u32, Scope::External);
+    let to = account(2)
+        .receiver_at(0u32, Scope::External)
+        .with_pir_discovery(true);
     let mut pending = sender.sending.tags_for(key, &to);
     let note = random_note(*to.ironwood(), 7, &mut rng);
     let old = Note::from_parts(
@@ -239,7 +273,7 @@ fn a_spend_without_change_recovers_sent_history_even_without_a_tag_match() {
     let [alice, bob] = [1, 2].map(account);
     let mut full = AccountTracker::new(NETWORK, alice);
     let mut tagged = full.clone();
-    let payment = Pay::Hybrid(bob.receiver_at(0u32, Scope::External), 7);
+    let payment = Pay::discoverable(bob.receiver_at(0u32, Scope::External), 7);
     let padding = Pay::Today(*stranger(rng).ironwood(), 0);
     let tx = pay_unmined(&full, vec![vec![payment, padding]], rng);
     assert!(fetch_tagged(&mut tagged, &tx, &[]).is_none());
@@ -310,8 +344,14 @@ fn ordinary_receipts_and_sends_skip_hybrid_trials_for_that_account() {
     let tx = pay_unmined(
         &sender,
         vec![
-            vec![Pay::Today(*to.ironwood(), 7), Pay::Hybrid(to.clone(), 8)],
-            vec![Pay::Hybrid(to.clone(), 9), Pay::Today(*to.ironwood(), 10)],
+            vec![
+                Pay::Today(*to.ironwood(), 7),
+                Pay::discoverable(to.clone(), 8),
+            ],
+            vec![
+                Pay::discoverable(to.clone(), 9),
+                Pay::Today(*to.ironwood(), 10),
+            ],
         ],
         &mut StdRng::seed_from_u64(81),
     );
@@ -357,8 +397,9 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
     let rng = &mut rng;
     let [alice, bob, carol] = [1, 2, 3].map(account);
     let mut sender = AccountTracker::new(NETWORK, alice.clone());
-    let to_bob = |index: u32, value| Pay::Hybrid(bob.receiver_at(index, Scope::External), value);
-    let change = |value| Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), value);
+    let to_bob =
+        |index: u32, value| Pay::discoverable(bob.receiver_at(index, Scope::External), value);
+    let change = |value| Pay::discoverable(alice.receiver_at(0u32, Scope::Internal), value);
     let today = |rng: &mut StdRng, value| Pay::Today(*stranger(rng).ironwood(), value);
 
     // A payment with change and outputs without value, then one with two JoinSplits that pays the
@@ -374,7 +415,7 @@ fn both_scans_find_every_payment_and_restore_the_sender() {
     let one = pay(&mut sender, vec![record], rng);
     let mut other = AccountTracker::new(NETWORK, carol.clone());
     let unrelated = [(); 2].map(|()| {
-        let record = vec![today(rng, 5), Pay::Hybrid(stranger(rng), 6)];
+        let record = vec![today(rng, 5), Pay::discoverable(stranger(rng), 6)];
         pay(&mut other, vec![record], rng)
     });
     let classical = Pay::Today(*bob.receiver_at(0u32, Scope::External).ironwood(), 11);
@@ -467,7 +508,7 @@ fn a_channel_survives_reordering_and_copied_tags() {
         .map(|value| {
             let zero = Pay::Today(*stranger(rng).ironwood(), 0);
             let record = vec![
-                Pay::Hybrid(bob.receiver_at(0u32, Scope::External), value),
+                Pay::discoverable(bob.receiver_at(0u32, Scope::External), value),
                 zero,
             ];
             pay(&mut sender, vec![record], rng)
@@ -479,7 +520,8 @@ fn a_channel_survives_reordering_and_copied_tags() {
 
     let record = vec![
         Pay::Tagged(
-            bob.receiver_at(0u32, Scope::External),
+            bob.receiver_at(0u32, Scope::External)
+                .with_pir_discovery(true),
             99,
             copied(&payments[3])
         );
@@ -548,8 +590,8 @@ fn a_restored_sender_continues() {
     let [alice, bob] = [1, 2].map(account);
     let record = |value| {
         vec![vec![
-            Pay::Hybrid(bob.receiver_at(0u32, Scope::External), value),
-            Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), value),
+            Pay::discoverable(bob.receiver_at(0u32, Scope::External), value),
+            Pay::discoverable(alice.receiver_at(0u32, Scope::Internal), value),
         ]]
     };
     let mut chain: Vec<Transaction> = vec![];
@@ -577,9 +619,9 @@ fn a_restored_sender_continues() {
 
 /// Pays `value` to the first address of `to`, with change.
 fn payment(from: &ViewingKey, to: &ViewingKey, value: u64) -> Vec<Vec<Pay>> {
-    let change = Pay::Hybrid(from.receiver_at(0u32, Scope::Internal), 10 * value);
+    let change = Pay::discoverable(from.receiver_at(0u32, Scope::Internal), 10 * value);
     vec![vec![
-        Pay::Hybrid(to.receiver_at(0u32, Scope::External), value),
+        Pay::discoverable(to.receiver_at(0u32, Scope::External), value),
         change,
     ]]
 }
@@ -655,9 +697,9 @@ fn a_payment_to_itself_moves_the_address_window() {
     let rng = &mut StdRng::seed_from_u64(41);
     let [alice, carol] = [1, 3].map(account);
     let own = |value| {
-        let change = Pay::Hybrid(alice.receiver_at(0u32, Scope::Internal), 10 * value);
+        let change = Pay::discoverable(alice.receiver_at(0u32, Scope::Internal), 10 * value);
         vec![vec![
-            Pay::Hybrid(alice.receiver_at(9u32, Scope::External), value),
+            Pay::discoverable(alice.receiver_at(9u32, Scope::External), value),
             change,
         ]]
     };
@@ -665,9 +707,9 @@ fn a_payment_to_itself_moves_the_address_window() {
     pay(&mut sender, own(1), rng);
     let mut chain = vec![pay(&mut sender, own(2), rng)];
     assert!(sender.address(19u32).is_some());
-    let change = Pay::Hybrid(carol.receiver_at(0u32, Scope::Internal), 1);
+    let change = Pay::discoverable(carol.receiver_at(0u32, Scope::Internal), 1);
     let to_19 = vec![vec![
-        Pay::Hybrid(alice.receiver_at(19u32, Scope::External), 7),
+        Pay::discoverable(alice.receiver_at(19u32, Scope::External), 7),
         change,
     ]];
     chain.push(pay(&mut AccountTracker::new(NETWORK, carol), to_19, rng));
@@ -732,7 +774,7 @@ fn the_address_window_moves_with_payments() {
     let mut to = |index: u32| {
         let zero = Pay::Today(*stranger(rng).ironwood(), 0);
         let record = vec![
-            Pay::Hybrid(bob.receiver_at(index, Scope::External), 1),
+            Pay::discoverable(bob.receiver_at(index, Scope::External), 1),
             zero,
         ];
         pay(&mut sender, vec![record], rng)
@@ -777,8 +819,17 @@ fn dust_opens_channels_without_hiding_payments() {
     let rng = &mut rng;
     let [alice, bob, mallory] = [1, 2, 3].map(account);
     let first = first_tag(&NETWORK.genesis, &bob.receiver_at(0u32, Scope::External));
-    let dust =
-        (0..4).map(|_| vec![Pay::Tagged(bob.receiver_at(0u32, Scope::External), 1, first); 5]);
+    let dust = (0..4).map(|_| {
+        vec![
+            Pay::Tagged(
+                bob.receiver_at(0u32, Scope::External)
+                    .with_pir_discovery(true),
+                1,
+                first
+            );
+            5
+        ]
+    });
     let mut chain = vec![pay(
         &mut AccountTracker::new(NETWORK, mallory),
         dust.collect(),
@@ -788,7 +839,7 @@ fn dust_opens_channels_without_hiding_payments() {
     for value in [7, 8, 9] {
         let zero = Pay::Today(*stranger(rng).ironwood(), 0);
         let record = vec![
-            Pay::Hybrid(bob.receiver_at(0u32, Scope::External), value),
+            Pay::discoverable(bob.receiver_at(0u32, Scope::External), value),
             zero,
         ];
         chain.push(pay(&mut sender, vec![record], rng));
@@ -806,7 +857,10 @@ fn a_note_needs_both_secrets_and_all_of_the_payload() {
     let rng = &mut rng;
     let [alice, bob] = [1, 2].map(account);
     let zero = Pay::Today(*stranger(rng).ironwood(), 0);
-    let record = vec![Pay::Hybrid(bob.receiver_at(0u32, Scope::External), 7), zero];
+    let record = vec![
+        Pay::discoverable(bob.receiver_at(0u32, Scope::External), 7),
+        zero,
+    ];
     let tx = pay(
         &mut AccountTracker::new(NETWORK, alice.clone()),
         vec![record],
@@ -862,7 +916,7 @@ fn an_address_mixed_from_two_receives_nothing() {
     };
     let record = [0u32, 1].map(|index| {
         let tag = first_tag(&NETWORK.genesis, &bob.receiver_at(index, Scope::External));
-        Pay::Tagged(mixed.clone(), 5, tag)
+        Pay::Tagged(mixed.clone().with_pir_discovery(true), 5, tag)
     });
     let chain = [pay(
         &mut AccountTracker::new(NETWORK, alice),
@@ -897,7 +951,7 @@ fn a_forged_address_does_not_take_over_a_channel() {
     ]
     .map(|to| {
         let zero = Pay::Today(*stranger(rng).ironwood(), 0);
-        pay(&mut sender, vec![vec![Pay::Hybrid(to, 5), zero]], rng)
+        pay(&mut sender, vec![vec![Pay::discoverable(to, 5), zero]], rng)
     });
     let found = scan_tags(&bob, &chain).0;
     assert_eq!(found, scan(&bob, &chain).0);
@@ -984,10 +1038,15 @@ fn hybrid_payloads_look_like_filler() {
     const COUNT: usize = 64;
     let mut rng = StdRng::seed_from_u64(8);
     let sender = AccountTracker::new(NETWORK, account(1));
-    let to = account(2).receiver_at(0u32, Scope::External);
+    let to = account(2)
+        .receiver_at(0u32, Scope::External)
+        .with_pir_discovery(true);
     let (mut popular, mut leading) = ([0; 2], [0; 2]);
     for _ in 0..COUNT {
-        let record = vec![Pay::Hybrid(to.clone(), 1), Pay::Today(*to.ironwood(), 1)];
+        let record = vec![
+            Pay::discoverable(to.clone(), 1),
+            Pay::Today(*to.ironwood(), 1),
+        ];
         let tx = pay_unmined(&sender, vec![record], &mut rng);
         for (kind, item) in outputs(&tx) {
             let encoded = split(item.payload).0;

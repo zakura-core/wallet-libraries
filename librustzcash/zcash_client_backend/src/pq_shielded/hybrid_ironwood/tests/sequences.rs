@@ -215,7 +215,7 @@ impl World {
                     let address = self.keys[to].receiver_at(at.1, at.0);
                     if hybrid {
                         (entry.counter, entry.secret) = self.next(&entry, &entries);
-                        Pay::Hybrid(address, entry.value)
+                        Pay::discoverable(address, entry.value)
                     } else {
                         Pay::Today(*address.ironwood(), entry.value)
                     }

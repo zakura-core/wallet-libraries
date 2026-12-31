@@ -119,6 +119,9 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- Experimental typecode 5 addresses now default to full scanning. Reissue older addresses
+  and use `with_pir_discovery(true)` to request discovery tags without changing keys.
+
 - Public enhancement now tries hybrid recovery only when an account cannot read an Ironwood JoinSplit output with its ordinary keys.
 
 - `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
