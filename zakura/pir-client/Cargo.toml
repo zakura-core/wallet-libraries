@@ -127,6 +127,7 @@ recovery-witness-wallet = [
 ]
 # Regtest proofs for withdrawals, key switches and Ironwood payments.
 pq-shielded-regtest = [
+    "discovery",
     "recovery-witness-wallet",
     "sqlite",
     "testing",

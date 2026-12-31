@@ -4,6 +4,9 @@
 
 ### Added
 
+- `discovery`, behind the `discovery` feature: finds a wallet's hybrid payments by their tags
+  through a caller-supplied transport, without everyone's payloads.
+
 - Update compact and private recovery paths through a configured Ztreamer channel after scanning.
 
 - Choose a minimum batch size with `Client::with_min_queries`. The default is one query.

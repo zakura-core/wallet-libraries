@@ -78,6 +78,18 @@ The server can observe retries or give each wallet its own table ID. It cannot g
 accepted. Recovery witness tables are not certified one by one; their chance of a wrong
 decryption was measured instead. See [Recovery witness PIR](recovery-witness-pir.md).
 
+## Discovery
+
+The outputs that a server returns are its assertions. The wallet opens them with its own keys and
+compares each with the ordinary compact block at that place. A wrong output is refused, but a
+server can hide a payment, by leaving it out or by answering wrongly. Only downloading every
+payload finds it then.
+
+Queries hide which tags a wallet asks for. Every table of a span gets a query for each of them, and
+their number is rounded up to a multiple of 32. The server still sees when a wallet asks, for which
+spans and in how many rounds. A further round for a span suggests that the wallet found a payment
+there. This assumes an honest server, which could also give each wallet its own table.
+
 ## Application transports
 
 Applications retain route policy, cancellation and timeouts. Transports should

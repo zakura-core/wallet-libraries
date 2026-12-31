@@ -292,7 +292,7 @@ impl Span {
     /// The outputs of a row.
     pub fn read_row(&self, row: &[u8]) -> Result<Vec<Entry>, Invalid> {
         check(row.len() == ROW_BYTES, "row length")?;
-        let slots = row.chunks_exact(ENTRY_BYTES).take(ROW_ENTRIES);
+        let slots = row.as_chunks().0.iter().take(ROW_ENTRIES);
         // Used slots come first.
         slots
             .take_while(|slot| slot.iter().any(|byte| *byte != 0))
@@ -307,7 +307,7 @@ impl Span {
                 && self.spill_sha256 == <[u8; 32]>::from(Sha256::digest(bytes)),
             "spill file",
         )?;
-        let slots = bytes.chunks_exact(ENTRY_BYTES);
+        let slots = bytes.as_chunks().0.iter();
         slots.map(|slot| self.read_entry(slot)).collect()
     }
 
@@ -316,7 +316,7 @@ impl Span {
         self.spill_entries_count as usize * ENTRY_BYTES
     }
 
-    fn read_entry(&self, slot: &[u8]) -> Result<Entry, Invalid> {
+    fn read_entry(&self, slot: &[u8; ENTRY_BYTES]) -> Result<Entry, Invalid> {
         let entry = Entry::read(slot);
         check(
             (self.start_height..=self.end_height).contains(&entry.height),
@@ -374,14 +374,13 @@ impl std::fmt::Debug for Entry {
 }
 
 impl Entry {
-    /// `slot` has [`ENTRY_BYTES`].
-    fn read(mut slot: &[u8]) -> Self {
+    fn read(slot: &[u8; ENTRY_BYTES]) -> Self {
         fn take<const N: usize>(slot: &mut &[u8]) -> [u8; N] {
             let (field, rest) = slot.split_first_chunk().expect("the slot has all fields");
             *slot = rest;
             *field
         }
-        let slot = &mut slot;
+        let slot = &mut &slot[..];
         let payload = Box::new(take(slot));
         let [height, tx_index, output_index] = [(); 3].map(|()| u32::from_le_bytes(take(slot)));
         // Its position in the note commitment tree, which the scanner counts itself.

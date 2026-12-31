@@ -298,8 +298,15 @@ Keep the compact record with its block. Before accepting a message, match the
 full transaction ID, paired and unpaired nullifiers, commitments, ephemeral keys,
 ciphertext prefixes and opaque payloads against that record. A mismatch needs
 a chain consistency check. When the record matches, authenticate the complete
-ciphertext before using the memo or changing channel state. Failure leaves the
-validated note and any later spend intact.
+ciphertext before using the memo. Failure leaves the validated note and any
+later spend intact.
+
+A wallet that scans every payload also waits for the complete ciphertext before
+it changes channel state. A wallet that [finds payments by tag](#finding-payments-by-tag)
+does not, because it must know the next tags before it can ask for them. The note checks above
+are enough for that. `note_key` depends on the payload, `cmx` and `epk`, so if any of them was
+changed, the prefix decrypts to a note whose commitment is not `cmx`. Only the memo is still
+unchecked, and no tag depends on it. **This argument has not been reviewed by a cryptographer.**
 
 ### Recovering what the wallet sent
 
@@ -453,6 +460,27 @@ the wallet's own external addresses is both sent and received.
 
 Reading a transaction again must change nothing.
 
+### Finding payments by tag
+
+A wallet can find its payments without downloading everyone's payloads. It asks a server that
+indexes the first half of every tag, by private information retrieval (PIR): the server answers
+without learning which tag it was asked for. An answer has the output's place in the chain, its
+compact record and its payload.
+
+1. List the tags in the table above, and the server's spans of blocks from the first block that the
+   wallet has not checked.
+2. For each span in chain order, ask for every listed tag. Read the outputs that come back as
+   above. If that adds tags to the list, ask for those too, until nothing is added.
+3. Put the payloads found into ordinary compact blocks, and scan these as usual. An output that is
+   not in its block at the given place, or differs from it, is a server error.
+
+A block is checked only if the server answered for every listed tag. If the server cannot be
+reached, the wallet learns nothing about the block and must not download payloads instead. A wallet
+records which blocks it checked by tag, and reads those again if it changes to downloading payloads.
+
+A server is a few blocks behind the chain. A wallet that works by tag may still send while up to 10
+of the newest blocks are unchecked, if none of them has a transaction of the account.
+
 ### When the chain rolls back
 
 A payment that is gone may have opened a channel or used a counter. If a sender goes on with that
@@ -493,6 +521,8 @@ Rust code.
 - A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
 - A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
   payments.
+- A PIR server learns how many queries a wallet makes and for which spans. A second round for a span
+  suggests that the wallet found a payment there.
 - The first payments to one published address all have the same tag. Anyone with the address can
   count them.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not

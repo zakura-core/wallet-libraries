@@ -23,6 +23,11 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `pq_shielded::hybrid_ironwood::{TagScan, TaggedBlocks}` find hybrid payments by the tags of
+  their payloads, for a wallet that does not download every payload. Queue the blocks with
+  `WalletWrite::queue_tagged_blocks` and scan them once `TaggedBlocks::fill` has put the payloads
+  in. `WalletHistory::restore_by_tag` lets such a wallet send while its server is behind.
+
 - Wallet stores can report previously linked Ironwood spends through `WalletRead::known_ironwood_spends` so repeat scans retain outgoing payments without change.
 
 - Public enhancement uses the mined height or transaction evidence to read older payments. Legacy payments with neither a height nor an expiry stay pending.
