@@ -137,11 +137,11 @@ mod history;
 pub use history::{WalletHistory, replay_block};
 #[cfg(feature = "hybrid-kem")]
 mod build;
-#[cfg(feature = "hybrid-kem")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
-pub use build::create;
 #[cfg(all(feature = "hybrid-kem", feature = "test-dependencies"))]
 pub use build::create_with_before_store;
+#[cfg(feature = "hybrid-kem")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
+pub use build::{create, draft, store};
 mod enhance;
 use crate::{
     DecryptedOutput, TransferType,

@@ -136,7 +136,7 @@ fn rejected_notes_do_not_open_a_discovery_channel() {
         pending.encrypt(key, &note, &memo, &other, &mut rng),
         Err(delivery::EncryptionError::RecipientMismatch)
     ));
-    let (_, payload) = pending.encrypt(key, &note, &memo, &to, &mut rng).unwrap();
+    let (_, payload, _) = pending.encrypt(key, &note, &memo, &to, &mut rng).unwrap();
     assert_eq!(split(&payload).1, first_tag(&NETWORK.genesis, &to));
 }
 
@@ -167,11 +167,14 @@ fn pay_unmined(sender: &AccountTracker, records: Vec<Vec<Pay>>, rng: &mut StdRng
                 let memo = [position; 512];
                 position += 1;
                 match &pay {
-                    Pay::Hybrid(to, _) => tags
-                        .entry(to.to_bytes())
-                        .or_insert_with(|| sender.sending.tags_for(key, to))
-                        .encrypt(key, &note, &memo, to, rng)
-                        .unwrap(),
+                    Pay::Hybrid(to, _) => {
+                        let made = tags
+                            .entry(to.to_bytes())
+                            .or_insert_with(|| sender.sending.tags_for(key, to))
+                            .encrypt(key, &note, &memo, to, rng)
+                            .unwrap();
+                        (made.0, made.1)
+                    }
                     Pay::Tagged(to, _, tag) => {
                         let made = encrypt(
                             &note,

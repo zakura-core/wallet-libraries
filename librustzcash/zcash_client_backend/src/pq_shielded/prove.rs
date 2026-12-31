@@ -1,5 +1,5 @@
 //! Build, approve and prove exactly the inputs and output amounts that were reviewed.
-use super::{keystone::CoinKey, *};
+use super::{hybrid_ironwood::AccountTracker, keystone::CoinKey, *};
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
@@ -85,6 +85,9 @@ pub enum OutputRole {
     Padding,
 }
 
+/// The key that encrypts a note with its memo.
+pub type NoteKey = [u8; 32];
+
 /// A single output as reviewed, before custom encryption.
 #[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
 pub struct NoteDeliveryContext<'a> {
@@ -112,6 +115,8 @@ pub(super) struct OpenJoinSplit {
     pub(super) outputs: Vec<orchard::Note>,
     /// The hash of each output's opaque payload.
     pub(super) payloads: Vec<OpaquePayloadHash>,
+    /// The key that encrypts each output, if a [`NoteDelivery`] did.
+    pub(super) note_keys: Vec<Option<NoteKey>>,
 }
 
 /// What proves the spends of these old Orchard `notes` of `fvk` from the tree with this `root`.
@@ -132,33 +137,43 @@ fn orchard_witness(
 }
 
 /// How a transaction encrypts its Ironwood notes.
-pub trait NoteDelivery {
+pub trait NoteDelivery: Send + Sync {
     /// Encrypts `note` and `memo`, and makes the payload that goes with them. Only padding
     /// may return `None` to keep ordinary encryption and a random payload.
     ///
     /// The wallet encrypts every note to its recipient with ECDH alone first, but publishes that
     /// only if this returns `None`. Each note has its own randomness and is delivered once, in
-    /// the order of the outputs.
+    /// the order of the outputs. All other randomness comes from `rng`.
     fn deliver(
         &mut self,
         output: NoteDeliveryContext<'_>,
-    ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error>;
+        rng: &mut StdRng,
+    ) -> Result<Option<(JoinSplitOutput, OpaquePayload, NoteKey)>, Error>;
+
+    /// The same delivery, to use for one build of the transaction.
+    fn again(&self) -> Box<dyn NoteDelivery>;
+
+    /// Whether it would still deliver the same way after all that `sender` has sent by now.
+    fn follows(&self, sender: &AccountTracker) -> bool;
 }
 
-/// Puts what `delivery` makes of the notes of `witness` in the place of their ciphertexts.
+/// Puts what `delivery` makes of the notes of `witness` in the place of their ciphertexts. Also
+/// returns the key of each note that it encrypts.
 fn redeliver<const N: usize, const M: usize>(
     js: EncryptedJoinSplit,
     witness: &EncryptedWitness<N, M>,
     outputs: &[Output; M],
     delivery: &mut dyn NoteDelivery,
-) -> Result<EncryptedJoinSplit, Error> {
+    rng: &mut StdRng,
+) -> Result<(EncryptedJoinSplit, Vec<Option<NoteKey>>), Error> {
     let mut joinsplit = js.joinsplit().clone();
     let mut payloads = js.payloads().to_vec();
+    let mut keys = vec![];
     let made = joinsplit.outputs.iter_mut().zip(&mut payloads);
     for ((note, output), (ciphertexts, payload)) in
         witness.output_notes().iter().zip(outputs).zip(made)
     {
-        if let Some(delivered) = delivery.deliver(NoteDeliveryContext {
+        let context = NoteDeliveryContext {
             role: match output.to {
                 To::Change => OutputRole::Change,
                 To::Address(..) => OutputRole::Payment,
@@ -166,18 +181,22 @@ fn redeliver<const N: usize, const M: usize>(
             },
             note,
             memo: output.memo.as_array(),
-        })? {
-            if delivered.0.cmx() != ciphertexts.cmx() {
+        };
+        let delivered = delivery.deliver(context, rng)?;
+        keys.push(delivered.as_ref().map(|(.., key)| *key));
+        if let Some((made, carried, _)) = delivered {
+            if made.cmx() != ciphertexts.cmx() {
                 return Err(Error::Invalid("The delivery is of another note"));
             }
-            (*ciphertexts, *payload) = delivered;
+            (*ciphertexts, *payload) = (made, carried);
         } else if cfg!(feature = "hybrid-kem") && !matches!(output.to, To::Padding(_)) {
             return Err(Error::Invalid(
                 "Hybrid delivery omitted a payment or change output",
             ));
         }
     }
-    EncryptedJoinSplit::new(joinsplit, payloads).map_err(failed)
+    let js = EncryptedJoinSplit::new(joinsplit, payloads).map_err(failed)?;
+    Ok((js, keys))
 }
 
 /// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or with its `one_time`
@@ -188,7 +207,7 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
-    delivery: &mut Option<&mut dyn NoteDelivery>,
+    delivery: &mut Option<Box<dyn NoteDelivery>>,
     rng: &mut StdRng,
 ) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
     let outputs: &[Output; M] = outputs
@@ -214,9 +233,9 @@ fn joinsplit<const N: usize, const M: usize>(
         .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
     let (js, witness) = JoinSplit::encrypt(witness, sealed, rng).map_err(failed)?;
-    let js = match delivery {
-        Some(custom) => redeliver(js, &witness, outputs, *custom)?,
-        None => js,
+    let (js, note_keys) = match delivery {
+        Some(custom) => redeliver(js, &witness, outputs, &mut **custom, rng)?,
+        None => (js, vec![None; M]),
     };
     let open = OpenJoinSplit {
         inputs: spent,
@@ -224,6 +243,7 @@ fn joinsplit<const N: usize, const M: usize>(
         payloads: (js.payloads().iter())
             .map(hash_ironwood_opaque_payload)
             .collect(),
+        note_keys,
     };
     Ok((js, open, witness))
 }
@@ -296,6 +316,8 @@ pub struct Draft<A> {
     pub(super) keys: Option<ViewingKeys>,
     /// Where the keys of the coins that it spends come from, for a Keystone.
     pub(super) coin_keys: Vec<CoinKey>,
+    /// How it encrypts its notes, for a hybrid address.
+    pub(super) delivery: Option<Box<dyn NoteDelivery>>,
     seed: [u8; 32],
 }
 
@@ -315,17 +337,21 @@ impl<A: Copy> Draft<A> {
             outputs,
             keys,
             coin_keys: vec![],
+            delivery: None,
             seed: rand::random(),
         }
     }
 
     /// The transaction with these `keys`. Its randomness, and so all of its notes but the change
     /// and all of its payloads, are the same with any other keys.
-    pub(super) fn built(
-        &self,
-        keys: &ViewingKeys,
-        delivery: Option<&mut dyn NoteDelivery>,
-    ) -> Result<Built, Error> {
+    pub(super) fn built(&self, keys: &ViewingKeys) -> Result<Built, Error> {
+        #[cfg(feature = "hybrid-kem")]
+        if matches!(self.proposal.payees[..], [Payee::Hybrid(_)]) != self.delivery.is_some() {
+            return Err(Error::Invalid(
+                "Delivery must match the reviewed Ironwood receiver",
+            ));
+        }
+        let delivery = self.delivery.as_ref().map(|delivery| delivery.again());
         let (inputs, terms) = (&self.inputs, &self.proposal.terms);
         let mut rng = StdRng::from_seed(self.seed);
         Built::new(
@@ -340,15 +366,11 @@ impl<A: Copy> Draft<A> {
     }
 
     /// Builds the transaction with the `keys` of its account.
-    pub(super) fn build(
-        &self,
-        keys: &ViewingKeys,
-        delivery: Option<&mut dyn NoteDelivery>,
-    ) -> Result<Unsigned<A>, Error> {
+    pub(super) fn build(&self, keys: &ViewingKeys) -> Result<Unsigned<A>, Error> {
         if !self.inputs.belong_to(keys) {
             return Err(Error::Invalid(WRONG_KEYS));
         }
-        let built = self.built(keys, delivery)?;
+        let built = self.built(keys)?;
         let notes = self.outputs.iter().zip(built.notes()).enumerate();
         let mut outputs: Vec<_> = notes
             .filter(|(_, (output, _))| output.value != 0 || output.memo != MemoBytes::empty())
@@ -381,6 +403,7 @@ impl<A: Copy> Draft<A> {
         Ok(Unsigned {
             record: Record {
                 switched: Some(keys.switched.clone()),
+                delivery: self.delivery.as_ref().map(|delivery| delivery.again()),
                 ..Record::new(&self.proposal, &self.inputs, outputs)
             },
             coins: self.proposal.terms.coins.clone(),
@@ -428,7 +451,7 @@ impl Built {
         terms: &ReviewedTerms,
         inputs: &Inputs,
         outputs: &[Output],
-        mut delivery: Option<&mut dyn NoteDelivery>,
+        mut delivery: Option<Box<dyn NoteDelivery>>,
         rng: &mut StdRng,
     ) -> Result<Self, Error> {
         let fee = Zatoshis::const_from_u64(terms.fee);
@@ -727,6 +750,9 @@ pub(super) struct Record<A> {
     anchor: TreeState,
     /// The key that the account gets its change with, for all but a withdrawal.
     switched: Option<FullViewingKey>,
+    /// See [`Draft`].
+    #[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
+    pub(super) delivery: Option<Box<dyn NoteDelivery>>,
     pub(super) outputs: Vec<SentTransactionOutput<A>>,
 }
 
@@ -742,6 +768,7 @@ impl<A: Copy> Record<A> {
             target: inputs.target,
             anchor: inputs.anchor,
             switched: None,
+            delivery: None,
             outputs,
         }
     }
@@ -766,7 +793,22 @@ impl<A: Copy> Proven<A> {
     ///
     /// Serialize wallet writes during this call, as for [`create`]. Two connections that store
     /// different transactions at the same moment could otherwise both find the same note unspent.
+    ///
+    /// A payment to a hybrid address has a `store` function of its own in [`hybrid_ironwood`].
     pub fn store<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
+    where
+        D: WalletWrite
+            + WalletRead<AccountId = A, Error = E>
+            + InputSource<AccountId = A, Error = E>,
+    {
+        if self.record.delivery.is_some() {
+            return Err(Error::Invalid("Storing this takes the sender's history"));
+        }
+        self.save(db)
+    }
+
+    /// [`Self::store`] for any payment.
+    pub(super) fn save<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
     where
         D: WalletWrite
             + WalletRead<AccountId = A, Error = E>
@@ -960,7 +1002,7 @@ mod tests {
             ironwood: Some([0; 32]),
         };
         let draft = Draft::new(&MAIN_NETWORK, &proposal, inputs, made, None);
-        (terms, draft.build(&viewing, None).unwrap())
+        (terms, draft.build(&viewing).unwrap())
     }
 
     #[test]

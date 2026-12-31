@@ -56,7 +56,7 @@ use orchard::{
 };
 pub use pczt::v3::{Funding, IronwoodPayment};
 pub use prove::{Approval, Draft, Proven, Unsigned};
-use prove::{NoteDelivery, Output, Record, To};
+use prove::{Output, Record, To};
 use sapling::zip32::ExtendedSpendingKey;
 pub use shield::{CoinSigner, Shielding, plan_shielding, sign_coins};
 use std::{
@@ -1735,33 +1735,8 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    prepare_inner(db, params, keys, proposal, ironwood, frozen, None)
-}
-
-fn prepare_inner<D, A, E>(
-    db: &D,
-    params: &impl Parameters,
-    keys: &ViewingKeys,
-    proposal: &Proposal<A>,
-    ironwood: &TreeState,
-    frozen: Option<&TreeState>,
-    delivery: Option<&mut dyn NoteDelivery>,
-) -> Result<Unsigned<A>, Error<E>>
-where
-    D: RecoveryTreeRead
-        + RecoveryHeadRead
-        + WalletRead<AccountId = A, Error = E>
-        + InputSource<AccountId = A, Error = E>,
-    A: Copy,
-{
-    #[cfg(feature = "hybrid-kem")]
-    if matches!(proposal.payees[..], [Payee::Hybrid(_)]) != delivery.is_some() {
-        return Err(Error::Invalid(
-            "Delivery must match the reviewed Ironwood receiver",
-        ));
-    }
     let draft = draft_inner(db, params, Some(keys), proposal, ironwood, frozen)?;
-    draft.build(keys, delivery).map_err(Error::widen)
+    draft.build(keys).map_err(Error::widen)
 }
 
 /// Like [`prepare`], for an account whose keys are on a Keystone. A key switch needs no `keys`, but
@@ -1782,13 +1757,6 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy,
 {
-    #[cfg(feature = "hybrid-kem")]
-    if matches!(proposal.payees[..], [Payee::Hybrid(_)]) {
-        return Err(Error::Invalid("A Keystone cannot approve hybrid delivery"));
-    }
-    if !proposal.readable {
-        return Err(Error::Invalid("A Keystone needs to read what it pays"));
-    }
     if matches!(proposal.terms().request, Request::IronwoodPayment(_)) && keys.is_none() {
         return Err(Error::Invalid("A payment needs the keys of its account"));
     }

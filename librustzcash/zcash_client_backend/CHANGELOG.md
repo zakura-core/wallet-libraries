@@ -130,6 +130,9 @@ and this library adheres to Rust's notion of
   wallet connects. The device shows each recipient's address as the `Payment` has
   it. It also signs for the transparent and PQ transparent coins that a
   transaction shields. Sapling withdrawals still need the software keys.
+- `pq_shielded::hybrid_ironwood::{draft, store}`, so that a Keystone can approve
+  a payment to a hybrid address. The device has no ML-KEM, so the request has the
+  key of each note. It can't tell whether the recipient can read the note.
 
 - Client bindings for Ztreamer recovery queries under `recovery-trees`.
   `RecoveryRoots::freeze_at` stops block downloads at a closed pool’s final tree.

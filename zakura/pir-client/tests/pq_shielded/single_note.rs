@@ -375,8 +375,9 @@ fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
     let (tree, keys) = (store_head(&mut st), keys(&st));
     let viewing = keys.viewing_keys().unwrap();
     let db = st.wallet_mut().db_mut();
-    let refused = draft(db, &network, None, &proposal, &tree, None);
-    assert!(matches!(refused, Err(TransactionError::Invalid(_))));
+    let draft = draft(db, &network, None, &proposal, &tree, None).unwrap();
+    let why = "A Keystone needs to read what it pays";
+    assert!(matches!(draft.keystone_request(), Err(TransactionError::Invalid(e)) if e == why));
     let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
     let approval = keys.approve(&unsigned).unwrap();
     let proven = unsigned.prove(&approval, vec![]).unwrap();

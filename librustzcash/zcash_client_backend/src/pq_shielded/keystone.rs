@@ -32,6 +32,11 @@ const TO_CHANGE: u8 = 0;
 const TO_ADDRESS: u8 = 1;
 /// The receiver of a zero-value note follows.
 const TO_PADDING: u8 = 2;
+/// The text of a hybrid address follows, and then the key that encrypts the note. The device
+/// can't derive that key, since it has no ML-KEM.
+const TO_HYBRID_ADDRESS: u8 = 3;
+/// The device makes the note at the change address too, and its key follows.
+const TO_HYBRID_CHANGE: u8 = 4;
 
 const BAD_REPLY: Error = Error::Invalid("The Keystone's answer isn't for this transaction");
 
@@ -155,12 +160,15 @@ impl<A: Copy> Draft<A> {
     ///
     /// The device needs almost two minutes to approve a key switch.
     pub fn keystone_request(&self) -> Result<Vec<u8>, Error> {
+        if !self.proposal.readable {
+            return Err(Error::Invalid("A Keystone needs to read what it pays"));
+        }
         if !self.outputs.iter().all(|output| shows(&output.memo)) {
             return Err(Error::Invalid("A Keystone can't show this memo"));
         }
         let (built, sighash) = match &self.keys {
             Some(keys) => {
-                let built = self.built(keys, None)?;
+                let built = self.built(keys)?;
                 let sighash = built.effects.sighash();
                 (built, Some(sighash))
             }
@@ -169,10 +177,7 @@ impl<A: Copy> Draft<A> {
                 let secret = TrapdoorSecret::from_bytes([0; 32]);
                 let legacy = self.inputs.legacy.clone();
                 let keys = ViewingKeys::new(legacy, secret, [0; PUBLIC_KEY_BYTES]);
-                (
-                    self.built(&keys.ok_or(Error::Invalid(WRONG_KEYS))?, None)?,
-                    None,
-                )
+                (self.built(&keys.ok_or(Error::Invalid(WRONG_KEYS))?)?, None)
             }
         };
         let orchard = match &built.witnesses {
@@ -227,7 +232,7 @@ impl<A: Copy> Draft<A> {
         let reply = KeySwitchReply::read(body(reply, KEY_SWITCH_REPLY)?).ok_or(BAD_REPLY)?;
         let secret = TrapdoorSecret::from_bytes(reply.secret);
         let keys = ViewingKeys::new(self.inputs.legacy.clone(), secret, reply.public_key);
-        let unsigned = self.build(&keys.ok_or(BAD_REPLY)?, None)?;
+        let unsigned = self.build(&keys.ok_or(BAD_REPLY)?)?;
         let sighash = unsigned.built.effects.sighash();
         if reply.sighash != sighash {
             return Err(Error::Invalid("The Keystone built another transaction"));
@@ -249,7 +254,7 @@ impl<A: Copy> Draft<A> {
     /// The payment, and its approval and scripts in the `body` of the device's reply.
     fn read_signature(&self, body: &[u8]) -> Result<(Unsigned<A>, Approval, Vec<Script>), Error> {
         let keys = self.keys.as_ref().ok_or(Error::Invalid(WRONG_KEYS))?;
-        let unsigned = self.build(keys, None)?;
+        let unsigned = self.build(keys)?;
         let sighash = unsigned.built.effects.sighash();
         let Witnesses::Payment { fives, two } = &unsigned.built.witnesses else {
             return Err(BAD_REPLY);
@@ -329,7 +334,7 @@ impl SpendingKeys {
         sign: impl FnOnce(&IronwoodPayment, &Effects) -> Result<Vec<Script>, Error>,
     ) -> Result<Vec<u8>, Error> {
         let keys = self.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
-        let unsigned = draft.build(&keys, None)?;
+        let unsigned = draft.build(&keys)?;
         let approval = self.approve(&unsigned)?;
         Ok(match approval.kind {
             ApprovalKind::Payment(payment) => {
@@ -460,16 +465,16 @@ fn request(
             note(&mut out, input);
         }
         // The device takes the `rho` of each output from the inputs.
-        let made = js.outputs.iter().zip(&js.payloads).zip(&mut outputs);
-        for ((made, payload), output) in made {
+        let made = js.outputs.iter().zip(&js.payloads).zip(&js.note_keys);
+        for (((made, payload), key), output) in made.zip(&mut outputs) {
             out.extend(output.value.to_le_bytes());
             out.extend(made.rseed().as_bytes());
             out.extend(payload.as_bytes());
             prefixed(&mut out, output.memo.as_slice());
             match &output.to {
-                To::Change => out.push(TO_CHANGE),
+                To::Change => out.push(key.map_or(TO_CHANGE, |_| TO_HYBRID_CHANGE)),
                 To::Address(_, address) => {
-                    out.push(TO_ADDRESS);
+                    out.push(key.map_or(TO_ADDRESS, |_| TO_HYBRID_ADDRESS));
                     prefixed(&mut out, address.encode().as_bytes());
                 }
                 To::Padding(receiver) => {
@@ -477,6 +482,7 @@ fn request(
                     out.extend(receiver.to_raw_address_bytes());
                 }
             }
+            out.extend(key.iter().flatten());
         }
     }
     match rest {
@@ -623,6 +629,7 @@ mod tests {
             inputs: inputs.to_vec(),
             outputs: split.outputs().to_vec(),
             payloads: payloads.iter().map(hash_ironwood_opaque_payload).collect(),
+            note_keys: vec![None; M],
         };
         (open, EncryptedJoinSplit::new(effects, payloads).unwrap())
     }
@@ -736,6 +743,86 @@ mod tests {
             [
                 "10e3fad58522defb7d16443f79a514b82ee1578100d8bab11b643257379f7add",
                 "1fb2f55bb2fe118ea3d990cd5f2f78f1d117786236db214f52469a9dfc6e3361"
+            ]
+        );
+    }
+
+    /// Like [`requests_match_the_firmware`], for a payment to a hybrid address. The device takes
+    /// the notes' keys from the request.
+    #[cfg(feature = "hybrid-kem")]
+    #[test]
+    fn hybrid_addresses_match_the_firmware() {
+        use rand::{SeedableRng, rngs::StdRng};
+        use zcash_address::unified::hybrid as ua;
+        use zcash_keys::hybrid::{HybridViewingKey, PQHybridIronwood, delivery::encrypt};
+
+        let ours = keys(7).viewing_keys().unwrap();
+        let theirs = keys(9).viewing_keys().unwrap();
+        let theirs = theirs.legacy.address_at(0u32, Scope::External);
+        // Its ML-KEM key only has zeros.
+        let mut raw = theirs.to_raw_address_bytes().to_vec();
+        raw.resize(ua::RECEIVER_LEN, 0);
+        let text = ua::encode(NetworkType::Main, &raw).unwrap();
+        let hybrid = PQHybridIronwood::parse(NetworkType::Main, &text).unwrap();
+        let change =
+            HybridViewingKey::new(ours.switched.clone()).receiver_at(0u32, Scope::Internal);
+        let output = |to, value, memo: &[u8]| Output {
+            to,
+            value,
+            memo: MemoBytes::from_bytes(memo).unwrap(),
+            sender: Some(Scope::External),
+        };
+        let outputs = [
+            output(To::Address(theirs, text.parse().unwrap()), 50_000, b"Lunch"),
+            output(To::Change, 50_000, b"\xf6"),
+        ];
+        let inputs = notes(&ours.switched, NoteVersion::V3, 1, [70_000, 40_000]);
+        let (mut open, sealed) = joinsplit(&ours, &ours.switched, inputs, &outputs);
+
+        let ovk = ours.switched.to_ovk(Scope::External);
+        let mut rng = StdRng::from_seed([7; 32]);
+        let mut effects = sealed.joinsplit().clone();
+        let mut payloads = vec![];
+        for (i, to) in [hybrid, change].iter().enumerate() {
+            let (note, memo) = (&open.outputs[i], outputs[i].memo.as_array());
+            let made = encrypt(note, memo, to, &ovk, [0; 32], &mut rng).unwrap();
+            effects.outputs[i] = made.0;
+            open.payloads[i] = hash_ironwood_opaque_payload(&made.1);
+            open.note_keys[i] = Some(made.2);
+            payloads.push(made.1);
+        }
+        let sealed = EncryptedJoinSplit::new(effects, payloads).unwrap();
+        let header = Header {
+            consensus_branch_id: BranchId::Nu9.into(),
+            expiry_height: 1_000,
+        };
+        let fee = Zatoshis::const_from_u64(10_000);
+        let effects = Effects::new(header, fee, JoinSplitKind::Payment, vec![sealed]);
+        let sighash = effects.unwrap().sighash();
+        // The device's sample has these as they are.
+        let hosts = (open.note_keys.iter().zip(&open.payloads))
+            .map(|(key, payload)| [key.unwrap(), *payload.as_bytes()].map(hex::encode));
+        let hosts: Vec<_> = hosts.collect();
+        assert_eq!(
+            hosts,
+            [
+                [
+                    "813e0cded3feffd82b5e7ad6927d8de2238f10c860618141fb7ae66982b16938",
+                    "473bb3f199ec2026070a4d58edf40d1c78c27479eee80ef8b97f73248632e468"
+                ],
+                [
+                    "7ff74090f78fab8e9e7fdbc014f6e3cb5e13ebde1d7e57c1621c805be8745753",
+                    "b93e0d29fe5bd8eb02cb8f1abdcd8d3022eebfb9a95a9f022fe295585333e634"
+                ]
+            ]
+        );
+        let none = Rest::Payment(None);
+        let request = super::request(header, fee, Some(sighash), &[open], &outputs, &none);
+        assert_eq!(
+            [digest(&request), hex::encode(sighash)],
+            [
+                "85c631769ccd572cdd1b597c6f60d68c6d43af3bfafeb13a8a261a01341f865e",
+                "f3c79f7adc2f887739aa78f574c75c10fe523ce5ec19e08513e4c02ba5d2f39e"
             ]
         );
     }
