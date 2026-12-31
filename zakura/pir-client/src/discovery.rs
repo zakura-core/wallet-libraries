@@ -33,6 +33,9 @@ pub const BATCH: usize = 32;
 /// How many requests are open at a time. A server answers no more than this for one client and
 /// refuses the others.
 const REQUESTS: usize = 4;
+/// Bound on all older parts of the map that one search reads. A server names as many as it likes,
+/// and each may have [`MAX_MAP_BYTES`].
+const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Hosts supply their route policy, cancellation and timeout for every request. Enforce `limit`
 /// while streaming and reject responses other than success. Do not follow redirects or retry in
@@ -78,6 +81,8 @@ pub struct Found {
 struct Answers {
     asked: BTreeSet<Lookup>,
     found: BTreeMap<Place, Entry>,
+    /// What is wrong with the rows that it gave.
+    wrong: Option<Invalid>,
 }
 
 /// The height, transaction and output of an entry.
@@ -96,9 +101,11 @@ pub struct Client<T> {
     network: Network,
     parameters: Parameters,
     answers: HashMap<[u8; 32], Answers>,
-    /// Why some of the answers can't be used. The next search must ask for all of them again, even
-    /// if this one stops early.
+    /// Why some of the answers can't be used, whichever rows they were for. The next search must
+    /// ask for all of them again, even if this one stops early.
     bad: Option<Invalid>,
+    /// What is wrong with the rows that this search read, see [`Self::find`].
+    wrong: Option<Invalid>,
 }
 
 type Failure<T> = Error<<T as Transport>::Error>;
@@ -113,6 +120,7 @@ impl<T: Transport> Client<T> {
             network,
             answers: HashMap::new(),
             bad: None,
+            wrong: None,
         })
     }
 
@@ -125,6 +133,10 @@ impl<T: Transport> Client<T> {
     /// The server decides how much there is to fetch, so limit the time of the whole search and
     /// not only that of each request.
     ///
+    /// A row with wrong contents fails the search. The wallet does not ask for it again, since the
+    /// server would see from that which row it read. So the next search fails too, until the server
+    /// replaces the table or [`Self::forget`] is called.
+    ///
     /// If a scan refuses an output, call [`Self::forget`] before the next search.
     pub async fn find<A>(
         &mut self,
@@ -134,6 +146,7 @@ impl<T: Transport> Client<T> {
         if self.bad.is_some() {
             self.forget();
         }
+        self.wrong = None;
         let map = self.get("/map", MAX_MAP_BYTES).await?;
         let map = Map::parse(&map, self.network.genesis(), first.into())?;
         let last = (map.anchor_height.into(), BlockHash(map.anchor_hash));
@@ -154,6 +167,9 @@ impl<T: Transport> Client<T> {
             self.forget();
             return Err(bad.into());
         }
+        if let Some(wrong) = self.wrong.take() {
+            return Err(wrong.into());
+        }
         outputs.sort_by_key(|output| (output.height, output.tx_index, output.output_index));
         Ok(Found {
             first,
@@ -166,11 +182,13 @@ impl<T: Transport> Client<T> {
     pub fn forget(&mut self) {
         self.answers.clear();
         self.bad = None;
+        self.wrong = None;
     }
 
     /// The spans with blocks from `first` on.
     async fn spans(&self, map: &Map, first: u32) -> Result<Vec<Span>, Failure<T>> {
         let mut spans = map.epochs.clone();
+        let mut left = MAX_HISTORY_BYTES;
         // The last chunk came with the map.
         for id in (0..map.chunk_sha256s.len().saturating_sub(1) as u32).rev() {
             let earliest = &spans[0];
@@ -179,6 +197,7 @@ impl<T: Transport> Client<T> {
             }
             let route = format!("/map/chunks/{id}");
             let chunk = self.get(&route, MAX_MAP_BYTES).await?;
+            left = (left.checked_sub(chunk.len())).ok_or(Invalid::Malformed("history size"))?;
             let mut chunk = map.parse_chunk(id, &chunk, earliest)?;
             chunk.append(&mut spans);
             spans = chunk;
@@ -210,6 +229,7 @@ impl<T: Transport> Client<T> {
             let lookups = tags.lookups();
             for table in &span.tables {
                 self.ask(span, table, &lookups).await?;
+                self.wrong = self.wrong.or(self.answers[&table.session_id].wrong);
             }
             let answers = span
                 .tables
@@ -228,7 +248,7 @@ impl<T: Transport> Client<T> {
                     // Anyone can copy the tag of a first payment.
                     Ok(_) => {}
                     Err(error) => {
-                        self.bad.get_or_insert(error);
+                        self.wrong.get_or_insert(error);
                     }
                 }
             }
@@ -289,15 +309,19 @@ impl<T: Transport> Client<T> {
                 let row = P8
                     .decode_cols(&secret, setup, &reply[HEADER_BYTES..], ROW_BYTES)
                     .map_err(|_| Invalid::Malformed("reply"))?;
-                Ok::<_, Failure<T>>(span.read_row(&row)?)
+                Ok::<_, Failure<T>>(span.read_row(&row))
             })
             .buffer_unordered(REQUESTS)
             .collect()
             .await;
         let mut entries = vec![];
+        let mut wrong = None;
         for reply in replies {
             match reply {
-                Ok(row) => entries.extend(row),
+                Ok(Ok(row)) => entries.extend(row),
+                Ok(Err(error)) => {
+                    wrong.get_or_insert(error);
+                }
                 Err(Error::Invalid(error)) => {
                     self.bad.get_or_insert(error);
                 }
@@ -315,13 +339,15 @@ impl<T: Transport> Client<T> {
             if answers.found.contains_key(&at) {
                 continue;
             }
-            if answers.found.len() == table.entries_count as usize {
-                self.bad.get_or_insert(Invalid::Malformed("table size"));
+            // A later map can give the same table a smaller size.
+            if answers.found.len() >= table.entries_count as usize {
+                wrong.get_or_insert(Invalid::Malformed("table size"));
                 break;
             }
             answers.found.insert(at, entry);
         }
         answers.asked.extend(new);
+        answers.wrong = answers.wrong.or(wrong);
         Ok(())
     }
 
