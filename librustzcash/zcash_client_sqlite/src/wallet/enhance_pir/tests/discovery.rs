@@ -3,7 +3,7 @@ use group::{Group, GroupEncoding};
 use orchard::{
     keys::{FullViewingKey, OutgoingViewingKey},
     note::{ExtractedNoteCommitment, NoteVersion},
-    note_encryption::{IronwoodDomain, IronwoodNoteEncryption},
+    note_encryption::{IronwoodDomain, IronwoodNoteEncryption, JoinSplitOutput},
     value::ValueCommitment,
 };
 use pasta_curves::pallas;
@@ -658,6 +658,133 @@ fn value_balanced_dummy_outputs_retire_in_either_record_order() {
             .unwrap();
         assert_eq!(value, 20_000);
     }
+}
+
+/// An output that a JoinSplit made for `recipient` from the input with the nullifier `nf`, and the
+/// record that a server has of it, with zeros in place of a value commitment.
+fn joinsplit_output(
+    nf: [u8; 32],
+    recipient: orchard::Address,
+    ovk: &OutgoingViewingKey,
+    value: u64,
+    memo: &MemoBytes,
+) -> (CompactOrchardAction, EnhanceRecord) {
+    let rho = Rho::from_bytes(&nf).unwrap();
+    let note = Note::from_parts(
+        recipient,
+        NoteValue::from_raw(value),
+        rho,
+        RandomSeed::from_bytes([7; 32], &rho).unwrap(),
+        NoteVersion::V3,
+    )
+    .unwrap();
+    let output = JoinSplitOutput::rebuild(ovk, note, *memo.as_array()).unwrap();
+    let (compact, suffix) = output.enc_ciphertext().split_at(52);
+    let action = CompactOrchardAction {
+        nullifier: nf.to_vec(),
+        cmx: output.cmx().to_bytes().to_vec(),
+        ephemeral_key: output.ephemeral_key().0.to_vec(),
+        ciphertext: compact.to_vec(),
+    };
+    let record = EnhanceRecord::from_parts(EnhanceRecordParts {
+        enc_ciphertext_suffix: suffix.try_into().unwrap(),
+        cv_net: [0; 32],
+        out_ciphertext: *output.out_ciphertext(),
+        has_transparent_inputs: false,
+        has_transparent_outputs: false,
+        metadata: zcash_client_backend::data_api::enhance_pir::EnhanceTransactionMetadata::new(
+            0,
+            Some(10_000),
+        )
+        .unwrap(),
+    });
+    (action, record)
+}
+
+/// A restored wallet learns whom its switched key paid in a JoinSplit, and with what memo. The
+/// empty output that fills the JoinSplit is not shown as a payment and leaves no work behind.
+#[test]
+fn a_joinsplit_payment_is_recovered_and_its_filler_retired() {
+    let mut st = unscanned_state(TestDbFactory::default(), Some(ACTIVATION));
+    let account = st.test_account().unwrap().id();
+    let mut switched = OrchardPoolTester::test_account_fvk(&st).to_bytes();
+    switched[64..].copy_from_slice(&[7; 32]);
+    let switched = FullViewingKey::from_bytes(&switched).unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    db.set_switched_ironwood_key(account, &switched).unwrap();
+    let (funding_height, _, nf) = st.generate_next_block(
+        &IronwoodFvk(switched.clone()),
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(50_000),
+    );
+
+    let recipient = OrchardPoolTester::sk_to_fvk(&OrchardPoolTester::sk(&[0xf5; 32]))
+        .address_at(0u32, Scope::External);
+    let ovk = switched.to_ovk(Scope::External);
+    let memo = MemoBytes::from_bytes(b"for the bike").unwrap();
+    let (payment, payment_record) = joinsplit_output(nf.to_bytes(), recipient, &ovk, 40_000, &memo);
+    let (filler, filler_record) =
+        joinsplit_output([9; 32], recipient, &ovk, 0, &MemoBytes::empty());
+    let (height, _) = st.generate_empty_block();
+    let mut block = cached(&st, height);
+    let metadata = block.chain_metadata.as_mut().unwrap();
+    metadata.ironwood_commitment_tree_size += 2;
+    block.vtx = vec![CompactTx {
+        txid: vec![42; 32],
+        index: 1,
+        ironwood_actions: vec![payment, filler],
+        ironwood_bundle_variant: 1,
+        ..Default::default()
+    }];
+    let replaced = st.cache().0.execute(
+        "UPDATE compactblocks SET data = ?1 WHERE height = ?2",
+        rusqlite::params![block.encode_to_vec(), u32::from(height)],
+    );
+    assert_eq!(replaced.unwrap(), 1);
+    st.scan_cached_blocks(funding_height, 2);
+
+    let request = |st: &State, index| {
+        let mut requests = st.wallet().db().query_requests().unwrap().into_iter();
+        requests.find(|r| {
+            r.request_id().txid() == TxId::from_bytes([42; 32])
+                && r.request_id().output_index() == index
+        })
+    };
+    let (sent, empty) = (request(&st, 0).unwrap(), request(&st, 1).unwrap());
+    let db = st.wallet_mut().db_mut();
+    assert_eq!(
+        apply_record(db, empty, &filler_record).unwrap(),
+        EnhancePirStoreResult::NotRecoverable
+    );
+    assert_eq!(
+        apply_record(db, sent, &payment_record).unwrap(),
+        EnhancePirStoreResult::Stored
+    );
+
+    let conn = st.wallet().conn();
+    let stored: Vec<(u32, u64, Vec<u8>, Uuid)> = conn
+        .prepare(
+            "SELECT s.output_index, s.value, s.memo, a.uuid
+             FROM sent_notes s JOIN accounts a ON a.id = s.from_account_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let expected = (0, 40_000, memo.as_slice().to_vec(), account.expose_uuid());
+    assert_eq!(stored, [expected]);
+    let open: u32 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ironwood_enhance_outgoing_queue",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0);
 }
 
 #[test]

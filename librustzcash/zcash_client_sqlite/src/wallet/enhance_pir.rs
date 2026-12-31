@@ -147,6 +147,7 @@ fn retire_enhancement_if_complete(
 /// data cannot tell a dummy from a payment, so each is queued as an outgoing candidate, and
 /// OVK decryption of its record then fails with `NotRecoverable`. That result alone does not
 /// prove a dummy: it could also be an OVK-discarded payment or corrupt service data.
+/// An empty output that fills a JoinSplit gets the same result, though its sender can decrypt it.
 ///
 /// Every other output of the transaction being recovered is what proves it. A privately
 /// routed transaction is Ironwood-only with no transparent data, so its fee equals the value
@@ -683,6 +684,13 @@ impl<P: Parameters> EnhancePirStorage for Storage<'_, '_, P> {
 
     fn get_account(&self, id: AccountUuid) -> Result<Option<Self::Account>, Self::Error> {
         super::get_account(self.tx, self.params, id)
+    }
+
+    fn get_switched_ironwood_key(
+        &self,
+        id: AccountUuid,
+    ) -> Result<Option<orchard::keys::FullViewingKey>, Self::Error> {
+        Ok(super::switched_key::get_keys(self.tx)?.remove(&id))
     }
 
     fn pending_ironwood_memo(
