@@ -13,6 +13,10 @@ and this library adheres to Rust's notion of
 
 - Show the memo of a hybrid payment that is found after its transaction was saved.
 
+- Rewinding now removes notes of dropped blocks from the note commitment trees even when the
+  wallet has no scanned block above the rewind height. Before, scanning the replacement blocks
+  could fail with a tree conflict.
+
 - Hybrid payments reserve the SQLite writer while checking for concurrent scans and sends and saving the transaction.
 
 - Scans recognize Ironwood payments without change even when a mining report or
