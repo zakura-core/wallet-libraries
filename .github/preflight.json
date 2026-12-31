@@ -197,6 +197,41 @@
         "zakura-client-backend",
         "software_signer_restores_and_can_spend_from_the_fixture_receivers"
       ]
+    },
+    {
+      "name": "ironwood-compact-sync",
+      "paths": [
+        "librustzcash/zcash_client_backend/src/sync.rs",
+        "librustzcash/zcash_client_backend/src/sync/payloads.rs",
+        "librustzcash/zcash_client_backend/src/proto/ironwood.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "hybrid-sync",
+        "-p",
+        "zakura-client-backend",
+        "sync::payloads"
+      ]
+    },
+    {
+      "name": "hybrid-payment-history",
+      "paths": [
+        "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood.rs",
+        "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood/history.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "hybrid-sync",
+        "-p",
+        "zakura-client-backend",
+        "both_scans_find_every_payment_and_restore_the_sender"
+      ]
     }
   ]
 }
