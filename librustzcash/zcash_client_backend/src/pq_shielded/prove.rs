@@ -154,6 +154,7 @@ pub trait NoteDelivery: Send + Sync {
     fn again(&self) -> Box<dyn NoteDelivery>;
 
     /// Whether it would still deliver the same way after all that `sender` has sent by now.
+    #[cfg(feature = "hybrid-kem")]
     fn follows(&self, sender: &AccountTracker) -> bool;
 }
 
@@ -781,6 +782,11 @@ pub struct Proven<A> {
 }
 
 impl<A: Copy> Proven<A> {
+    /// The transaction itself. The caller of [`Self::store`] checks the coins it spends with this.
+    pub fn transaction(&self) -> &Transaction {
+        &self.tx
+    }
+
     /// Stores the transaction, and marks the notes that it spends. Broadcast it after that. An
     /// account without a switched key gets that of the transaction at the same time.
     ///
@@ -788,8 +794,8 @@ impl<A: Copy> Proven<A> {
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
     /// The wallet must have scanned every block through its current tip, or every one after those
     /// that the caller of [`Spendable::Checked`] has checked, since a new one could spend the notes
-    /// too. If it hasn't, store the same transaction again once it has. The coins
-    /// of a [`Shielding`] are the caller's to check again.
+    /// too. If it hasn't, store the same transaction again once it has. The coins of a
+    /// [`Shielding`] are the caller's to check again, see [`Self::transaction`].
     ///
     /// Serialize wallet writes during this call, as for [`create`]. Two connections that store
     /// different transactions at the same moment could otherwise both find the same note unspent.
