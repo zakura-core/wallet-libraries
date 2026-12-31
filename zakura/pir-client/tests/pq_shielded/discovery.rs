@@ -14,8 +14,8 @@ use std::{
 use zakura_pir_client::discovery::{BATCH, Client, Error, Found, Transport};
 use zakura_pir_protocol::{
     discovery::{
-        ENTRY_BYTES, HEADER_BYTES, Invalid, Lookup, Map, PAYLOAD_BYTES, PROFILE, PROTOCOL,
-        Parameters, ROW_BYTES, ROW_ENTRIES, ROWS, Span,
+        ENTRY_BYTES, HEADER_BYTES, Invalid, Lookup, MAX_MAP_BYTES, Map, PAYLOAD_BYTES, PROFILE,
+        PROTOCOL, Parameters, ROW_BYTES, ROW_ENTRIES, ROWS, Span,
     },
     native::{P8, Q},
 };
@@ -630,6 +630,41 @@ async fn a_bad_entry_does_not_show_which_row_the_wallet_read() {
     let result = find(&mut client, &st, height).await;
     assert!(matches!(result, Err(Error::Invalid(_))));
     assert_eq!(host.requests()["query"], BATCH);
+
+    // A retry does not show it either. It fails without a question, like one after a good answer.
+    let again = find(&mut client, &st, height).await;
+    assert!(matches!(again, Err(Error::Invalid(_))));
+    assert_eq!(host.requests(), counts([("map", 1)]));
+
+    // A new table is a new chance.
+    let good = Server::new([5; 32], block.hash().0, &[(start..=start, slots(&block))]);
+    host.server.replace(good);
+    let found = find(&mut client, &st, height).await.unwrap();
+    assert_eq!(heights(&found), [height]);
+}
+
+#[tokio::test]
+async fn a_server_can_not_name_more_history_than_the_limit() {
+    let (st, _, height, _) = paid_wallet();
+    let start = u32::from(height);
+    let chunks = 18;
+    let ranges = (0..chunks * 256).map(|n| (start + n..=start + n, vec![]));
+    let mut server = Server::new([5; 32], [1; 32], &ranges.collect::<Vec<_>>());
+    let map = &server.files["/map"];
+    let mut map: serde_json::Value = serde_json::from_slice(map).unwrap();
+    // Each older chunk is valid and has the most bytes that one may have.
+    for id in 0..chunks - 1 {
+        let chunk = server.files.get_mut(&format!("/map/chunks/{id}")).unwrap();
+        chunk.resize(MAX_MAP_BYTES, b' ');
+        map["chunk_sha256s"][id as usize] = hex::encode(Sha256::digest(&chunk)).into();
+    }
+    let map = serde_json::to_vec(&map).unwrap();
+    server.files.insert("/map".into(), map);
+    let host = Host::new(server);
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    let refused = find(&mut client, &st, height).await;
+    let reason = Invalid::Malformed("history size");
+    assert!(matches!(refused, Err(Error::Invalid(invalid)) if invalid == reason));
 }
 
 #[tokio::test]
