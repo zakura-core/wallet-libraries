@@ -5,7 +5,7 @@ mod hybrid;
 mod sequences;
 #[path = "single_note.rs"]
 mod single_note;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretVec};
 use std::num::NonZeroU32;
 use transparent::address::TransparentAddress;
 use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
@@ -17,7 +17,7 @@ use zcash_client_backend::{
     },
     pq_shielded::{
         Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
-        Proposal, Request, ReviewedTerms, SpendingKeys, largest_key_switch_payment,
+        Proposal, Request, ReviewedTerms, SpendingKeys, ViewingKeys, largest_key_switch_payment,
         largest_payment, plan_sapling_withdrawals, propose, propose_mixed,
     },
     pq_transparent::PqTransparentReceiver,
@@ -258,6 +258,51 @@ fn sapling_withdrawals_are_reviewed_before_their_receiver_is_known() {
         (inputs, money, terms.outputs().to_vec())
     };
     assert_eq!(terms(&planned), terms(&made));
+}
+
+#[test]
+fn a_wallet_keeps_the_viewing_keys_of_a_hardware_account() {
+    let mut st = wallet();
+    let account = st.test_account().unwrap().id();
+    let (ours, theirs) = (keys(&st).viewing_keys(), stranger(&st).viewing_keys());
+    let (ours, theirs) = (ours.unwrap(), theirs.unwrap());
+    let db = st.wallet_mut().db_mut();
+    assert!(db.set_switched_viewing_keys(account, &theirs).is_err());
+    assert!(db.get_switched_ironwood_keys().unwrap().is_empty());
+
+    // The wallet can learn the rest of the keys after the one that it scans with.
+    db.set_switched_ironwood_key(account, ours.payment_viewing_key())
+        .unwrap();
+    assert!(db.get_switched_viewing_keys(account).unwrap().is_none());
+    for _ in 0..2 {
+        db.set_switched_viewing_keys(account, &ours).unwrap();
+    }
+
+    // Keys with another trapdoor secret have the same addresses.
+    let mut other = ours.to_bytes();
+    other[96] ^= 1;
+    let other = ViewingKeys::from_bytes(&other).unwrap();
+    assert!(other.payment_viewing_key() == ours.payment_viewing_key());
+    assert!(db.set_switched_viewing_keys(account, &other).is_err());
+    let stored = db.get_switched_viewing_keys(account).unwrap().unwrap();
+    assert_eq!(stored.to_bytes(), ours.to_bytes());
+}
+
+#[test]
+fn a_wallet_derives_the_switched_key_of_an_account_from_its_seed() {
+    let mut st = wallet();
+    let account = st.test_account().unwrap().id();
+    let seed = SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+    let (wrong, key) = (
+        SecretVec::new(vec![42; 32]),
+        keys(&st).payment_viewing_key(),
+    );
+    let db = st.wallet_mut().db_mut();
+    assert!(db.store_switched_key_of_seed(account, &wrong).is_err());
+    assert!(db.get_switched_ironwood_keys().unwrap().is_empty());
+    db.store_switched_key_of_seed(account, &seed).unwrap();
+    let stored = db.get_switched_ironwood_keys().unwrap();
+    assert!(stored.get(&account) == key.as_ref());
 }
 
 #[test]
