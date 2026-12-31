@@ -449,6 +449,17 @@ fn ready_wallet() -> Wallet {
     st
 }
 
+fn second_viewing_key(st: &Wallet) -> orchard::keys::FullViewingKey {
+    SpendingKeys::from_seed(
+        st.network(),
+        st.test_seed().unwrap().expose_secret(),
+        zip32::AccountId::try_from(1u32).unwrap(),
+    )
+    .unwrap()
+    .payment_viewing_key()
+    .unwrap()
+}
+
 #[tokio::test]
 async fn public_enhancement_uses_each_accounts_switched_key() {
     let mut st = wallet();
@@ -456,14 +467,7 @@ async fn public_enhancement_uses_each_accounts_switched_key() {
     let first = st.test_account().unwrap().id();
     let (second, _) = st.create_account_from_test_seed("second");
     store_switched_key(&mut st);
-    let key = SpendingKeys::from_seed(
-        &params,
-        st.test_seed().unwrap().expose_secret(),
-        zip32::AccountId::try_from(1u32).unwrap(),
-    )
-    .unwrap()
-    .payment_viewing_key()
-    .unwrap();
+    let key = second_viewing_key(&st);
     st.wallet_mut()
         .db_mut()
         .set_switched_ironwood_key(second, &key)
@@ -752,7 +756,7 @@ async fn pre_nu9_public_enhancement_matches_ordinary_wallet_history() {
 }
 
 use zcash_client_backend::{
-    data_api::{HybridAddressStore, enhance_pir::EnhancementStore},
+    data_api::{HybridAddressStore, HybridHistory, enhance_pir::EnhancementStore},
     pq_shielded::hybrid_ironwood::{WalletHistory, replay_block},
 };
 
@@ -837,7 +841,7 @@ fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
 
 #[test]
 fn tip_first_spend_without_change_needs_replay_before_sending() {
-    use zcash_client_backend::data_api::{HybridHistory, wallet::decrypt_and_store_transaction};
+    use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
 
     let mut st = wallet();
     store_switched_key(&mut st);
@@ -1034,6 +1038,66 @@ fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
             })
     });
     outputs.collect()
+}
+
+#[test]
+fn tag_discovery_before_key_registration_leaves_the_payment_unchecked() {
+    let mut st = wallet();
+    let params = *st.network();
+    let (second, _) = st.create_account_from_test_seed("second");
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let key = second_viewing_key(&st);
+    let address = ViewingKey::new(key.clone()).receiver_at(0u32, zip32::Scope::External);
+    let (tx, _) = mixed_payment(&st, 0, Payment::TwoAccounts(&address), false);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    scan_without_payloads(&mut st, height, 1, &prior);
+    let block = blocks(&st, height, 1).0.remove(0);
+    let ordinary = ordinary_blocks(&st, height, 1);
+    let discover = |st: &Wallet| {
+        let mut scan = TagScan::resume(st.wallet().db(), NETWORK).unwrap().unwrap();
+        assert_eq!(scan.first(), height);
+        for output in tagged_outputs(&block) {
+            scan.read(output);
+        }
+        scan.answered((height, block.hash()))
+    };
+
+    let old = discover(&st);
+    assert_eq!(old.outputs().count(), 1);
+    let db = st.wallet_mut().db_mut();
+    db.set_switched_ironwood_key(second, &key).unwrap();
+    db.queue_tagged_blocks(&old).unwrap();
+    chain::scan_cached_blocks(&params, &old.over(&ordinary), db, height, &prior, 1).unwrap();
+    assert_eq!(db.first_block_without_hybrid_check().unwrap(), Some(height));
+
+    let fresh = discover(&st);
+    assert_eq!(fresh.outputs().count(), 2);
+    let db = st.wallet_mut().db_mut();
+    db.queue_tagged_blocks(&fresh).unwrap();
+    chain::scan_cached_blocks(&params, &fresh.over(&ordinary), db, height, &prior, 1).unwrap();
+    assert_eq!(
+        db.first_block_without_hybrid_check().unwrap(),
+        Some(height + 1)
+    );
+    assert_eq!(receipt_count(&st, &tx), 2);
+}
+
+#[test]
+fn tag_discovery_omissions_are_filled_by_full_replay() {
+    let mut st = ready_wallet();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    let full = blocks(&st, height, 1).0.remove(0);
+    let mut partial = full.clone();
+    partial.vtx[0].ironwood_opaque_payloads[0].clear();
+    assert_eq!(replay_block(&partial, [&tx]).unwrap(), full);
+
+    // A missing payload does not excuse a mismatch in a known one.
+    partial.vtx[0].ironwood_opaque_payloads[1][0] ^= 1;
+    assert!(replay_block(&partial, [&tx]).is_err());
 }
 
 #[test]

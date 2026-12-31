@@ -12,6 +12,8 @@ and this library adheres to Rust's notion of
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 
+- Full Ironwood replay fills payloads omitted by tag discovery and rejects conflicting payloads.
+
 - A rescan that reaches a block replaced by a reorg reports `ScanError::PrevHashMismatch`, so the
   caller rewinds. Before, storing the block failed.
 
