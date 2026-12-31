@@ -20,7 +20,7 @@ pub(super) fn bare(full: &CompactBlock) -> CompactBlock {
     let mut block = full.clone();
     block.ironwood_opaque_payloads_included = false;
     for tx in &mut block.vtx {
-        tx.ironwood_opaque_payloads.clear();
+        tx.ironwood_payloads_mut().for_each(Vec::clear);
     }
     block
 }
@@ -54,10 +54,14 @@ fn a_block_takes_only_the_payloads_that_belong_to_it() {
     // The payload that the wallet did not get stays unknown, with or without another one.
     let mut filled = full.clone();
     filled.ironwood_opaque_payloads_included = false;
-    filled.vtx[0].ironwood_opaque_payloads[1].clear();
+    filled.vtx[0].ironwood_join_splits[0].outputs[1]
+        .opaque_payload
+        .clear();
     assert_eq!(fill(&bare, (5, 5), &ours), Ok(filled.clone()));
     assert_eq!(fill(&filled, (5, 5), &ours), Ok(filled.clone()));
-    filled.vtx[0].ironwood_opaque_payloads[0].clear();
+    filled.vtx[0].ironwood_join_splits[0].outputs[0]
+        .opaque_payload
+        .clear();
     assert_eq!(fill(&bare, (5, 5), &[]), Ok(filled));
 
     // The server knew another block, or none yet.
@@ -70,7 +74,7 @@ fn a_block_takes_only_the_payloads_that_belong_to_it() {
     let mismatch = Err(Error::Mismatch { height });
     assert_eq!(fill(&full, (9, 9), &ours), Ok(full.clone()));
     let mut hidden = full.clone();
-    hidden.vtx[0].ironwood_opaque_payloads[0][0] ^= 1;
+    hidden.vtx[0].ironwood_join_splits[0].outputs[0].opaque_payload[0] ^= 1;
     assert_eq!(fill(&hidden, (9, 9), &ours), mismatch);
 
     let damage: [fn(&mut TaggedOutput); 6] = [

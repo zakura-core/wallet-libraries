@@ -348,7 +348,7 @@ fn check_tag_server(world: &World, who: usize) {
         let filled = payloads.fill::<()>(&bare(block)).unwrap();
         assert!(is_compact_form(&filled.vtx[0], &mined.tx));
         assert!(has_payloads_of(&filled.vtx[0], &mined.tx));
-        let known = filled.vtx[0].ironwood_opaque_payloads.iter();
+        let known = filled.vtx[0].ironwood_outputs().map(|o| o.opaque_payload);
         placed += known.filter(|payload| !payload.is_empty()).count();
         resumed.read_known(block.height(), &filled.vtx[0]);
     }

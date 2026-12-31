@@ -119,16 +119,15 @@ pub fn replay_block<'a>(
         let tx = bodies
             .remove(&compact.txid())
             .ok_or(Error::Invalid("Missing JoinSplit transaction"))?;
-        // A block without payloads has no slots. One with supplemental payloads has them all.
-        if !block.ironwood_opaque_payloads_included && compact.ironwood_opaque_payloads.is_empty() {
-            compact
-                .ironwood_opaque_payloads
-                .resize(tracker::outputs(tx).count(), vec![]);
+        if block.ironwood_opaque_payloads_included
+            && compact.validate_ironwood(true, false).is_err()
+        {
+            return Err(Error::Invalid("Incomplete payload coverage"));
         }
         if !is_compact_form(compact, tx) || !has_payloads_of(compact, tx) {
             return Err(Error::Invalid("Replay does not match the compact block"));
         }
-        let slots = compact.ironwood_opaque_payloads.iter_mut();
+        let slots = compact.ironwood_payloads_mut();
         for (slot, (_, output)) in slots.zip(tracker::outputs(tx)) {
             if slot.is_empty() {
                 slot.extend_from_slice(output.payload.as_bytes());

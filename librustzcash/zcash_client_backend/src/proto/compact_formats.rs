@@ -61,8 +61,7 @@ pub struct CompactBlock {
 /// it can optionally include the minimum necessary data to detect payments to transparent addresses
 /// related to your wallet.
 /// It can also include post-quantum (PQ) transparent inputs and outputs.
-/// For v7 post-quantum shielded operations, it can also carry unpaired Orchard
-/// and Ironwood spend nullifiers without paired note commitments.
+/// For v7 it also carries Orchard key-switch spends and Ironwood JoinSplits.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactTx {
     /// The index of the transaction within the block.
@@ -98,10 +97,7 @@ pub struct CompactTx {
     pub outputs: ::prost::alloc::vec::Vec<CompactSaplingOutput>,
     #[prost(message, repeated, tag = "6")]
     pub actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
-    /// For v7 Ironwood variant 1 (Hinoki), one entry per encrypted output
-    /// in JoinSplit order, then output order within each JoinSplit. The
-    /// nullifier is the input nullifier at the same index in that JoinSplit.
-    /// Pairing starts over at each JoinSplit, even for unequal counts.
+    /// Ironwood variant 0 only. Variant 1 uses ironwoodJoinSplits.
     #[prost(message, repeated, tag = "9")]
     pub ironwood_actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
     /// `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
@@ -148,42 +144,52 @@ pub struct CompactTx {
     /// will silently miss these spends.
     #[prost(bytes = "vec", repeated, tag = "12")]
     pub orchard_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// Unpaired Ironwood spend nullifiers from v7 post-quantum shielded key
-    /// switches and payments, in record order. Each entry is a 32-byte
-    /// canonical Ironwood nullifier encoding.
-    ///
-    /// Within each JoinSplit record, nullifiers paired with encrypted outputs
-    /// stay in `ironwoodActions`; remaining inputs without paired outputs
-    /// appear here. Clients MUST mark matching notes spent without appending
-    /// leaves to the Ironwood note commitment tree.
-    ///
-    /// Included when `PoolType.IRONWOOD` is selected (including default
-    /// shielded requests) and in `GetBlock`, `GetBlockNullifiers`,
-    /// `GetBlockRange`, `GetBlockRangeNullifiers`, and `GetMempoolTx`, when
-    /// `LightdInfo.pqShieldedSupport` is true. Clients MUST check that flag
-    /// before treating an empty list as evidence that a transaction has no
-    /// unpaired Ironwood spends. Pre-NU9 clients that ignore unknown fields
-    /// will silently miss these spends.
-    #[prost(bytes = "vec", repeated, tag = "13")]
-    pub ironwood_spend_nullifiers: ::prost::alloc::vec::Vec<
-        ::prost::alloc::vec::Vec<u8>,
-    >,
-    /// When `PoolType.IRONWOOD_OPAQUE_PAYLOADS` is selected, servers MUST
-    /// copy one complete payload per v7 Ironwood variant-1 encrypted output
-    /// in the order defined for `ironwoodActions`, even when that field is
-    /// filtered out. Unpaired spends have no payload. Each entry MUST be
-    /// exactly 1,690 bytes. Hybrid payments use a 1,658-byte compact Kemeleon
-    /// ciphertext followed by a 32-byte discovery tag.
-    /// Empty for all other bundles and when payloads are not selected.
-    #[prost(bytes = "vec", repeated, tag = "14")]
-    pub ironwood_opaque_payloads: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// When `LightdInfo.ironwoodJoinSplitPayloadSupport` is true, report 1
-    /// for Hinoki JoinSplit bundles on `GetBlock` and on `GetBlockRange` or
-    /// `GetMempoolTx` requests selecting `IRONWOOD` (including the default
-    /// shielded selection) or `IRONWOOD_OPAQUE_PAYLOADS` or both. Zero for
-    /// variant 0, absent Ironwood bundles, other selections and nullifier streams.
+    /// 1 for a selected v7 Hinoki bundle, including a payload-only or
+    /// nullifier-only projection. Zero for legacy, absent or filtered bundles.
     #[prost(uint32, tag = "15")]
     pub ironwood_bundle_variant: u32,
+    /// One entry per variant-1 JoinSplit in transaction order. Clients MUST
+    /// reject unknown variants, variant 1 without records, records under
+    /// variant 0, or a transaction mixing JoinSplits and ironwoodActions.
+    #[prost(message, repeated, tag = "16")]
+    pub ironwood_join_splits: ::prost::alloc::vec::Vec<CompactIronwoodJoinSplit>,
+}
+/// One v7 Ironwood payment or key-switch record. Preserve wire order and
+/// padding within each record. Apply the following projections per record:
+/// - IRONWOOD (including the default shielded selection) includes every
+///    nullifier and compact output. Only outputs append commitment tree leaves.
+/// - IRONWOOD_OPAQUE_PAYLOADS adds opaquePayload to each output. Without
+///    IRONWOOD, omit nullifiers and all output fields except opaquePayload.
+/// - Nullifier RPCs return all nullifiers and omit outputs entirely.
+///
+/// For IRONWOOD scans (with or without payloads), clients MUST validate
+/// the input and output counts against the allowed v7 shapes and verify
+/// field lengths before advancing. Output i uses nullifier i of this record
+/// as rho. Restart indexing at zero for each record. Process every nullifier
+/// for spends, including those beyond the last output.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactIronwoodJoinSplit {
+    /// 32 bytes each, canonical Ironwood encoding.
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    #[prost(message, repeated, tag = "2")]
+    pub outputs: ::prost::alloc::vec::Vec<CompactIronwoodOutput>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactIronwoodOutput {
+    /// 32-byte note commitment x-coordinate.
+    #[prost(bytes = "vec", tag = "1")]
+    pub cmx: ::prost::alloc::vec::Vec<u8>,
+    /// 32-byte ephemeral public key.
+    #[prost(bytes = "vec", tag = "2")]
+    pub ephemeral_key: ::prost::alloc::vec::Vec<u8>,
+    /// First 52 bytes of encCiphertext.
+    #[prost(bytes = "vec", tag = "3")]
+    pub ciphertext: ::prost::alloc::vec::Vec<u8>,
+    /// Exactly 1,690 bytes when requested, otherwise empty. Hybrid outputs
+    /// carry a 1,658-byte compact Kemeleon ciphertext and a 32-byte discovery tag.
+    #[prost(bytes = "vec", tag = "4")]
+    pub opaque_payload: ::prost::alloc::vec::Vec<u8>,
 }
 /// A compact representation of a transparent transaction input.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

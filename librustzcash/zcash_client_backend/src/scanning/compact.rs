@@ -46,7 +46,7 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
         use orchard::{bundle::opaque_payloads::OpaquePayload, note::Rho};
         use zcash_keys::hybrid::delivery::CompactCandidate;
         for tx in &block.vtx {
-            if tx.ironwood_bundle_variant == 0 && tx.ironwood_opaque_payloads.is_empty() {
+            if tx.ironwood_bundle_variant == 0 && tx.ironwood_join_splits.is_empty() {
                 continue;
             }
             let txid = tx.txid();
@@ -56,33 +56,22 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 pool_type: ShieldedPool::Ironwood,
                 index,
             };
-            if tx.ironwood_bundle_variant != 1
-                || tx.ironwood_actions.len() != tx.ironwood_opaque_payloads.len()
-            {
-                return Err(invalid(0));
-            }
-            for (index, (action, bytes)) in tx
-                .ironwood_actions
-                .iter()
-                .zip(&tx.ironwood_opaque_payloads)
-                .enumerate()
-            {
-                if bytes.is_empty() && !block.ironwood_opaque_payloads_included {
+            tx.validate_ironwood_scan(block.ironwood_opaque_payloads_included)
+                .map_err(|_| invalid(0))?;
+            for (index, action) in tx.ironwood_outputs().enumerate() {
+                if action.opaque_payload.is_empty() {
                     continue;
                 }
-                let payload =
-                    OpaquePayload::from_bytes(bytes.clone()).map_err(|_| invalid(index))?;
+                let payload = OpaquePayload::from_bytes(action.opaque_payload.to_vec())
+                    .map_err(|_| invalid(index))?;
+
                 let candidate = CompactCandidate::new(
                     action.cmx().map_err(|_| invalid(index))?,
                     &action.ephemeral_key().map_err(|_| invalid(index))?,
                     Rho::from_nf_old(action.nf().map_err(|_| invalid(index))?),
                     &payload,
                 );
-                let prefix = action
-                    .ciphertext
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| invalid(index))?;
+                let prefix = action.ciphertext.try_into().map_err(|_| invalid(index))?;
                 for (account, window) in &mut *windows {
                     if let Some((note, scope, count)) = window.receive(&candidate, prefix) {
                         if count > 0 {
@@ -303,8 +292,7 @@ where
                 block_hash,
                 txid,
                 IronwoodDomain::for_compact_action,
-                tx.ironwood_actions
-                    .iter()
+                tx.ironwood_outputs()
                     .enumerate()
                     .map(|(i, action)| {
                         CompactAction::try_from(action).map_err(|_| ScanError::EncodingInvalid {
@@ -455,10 +443,7 @@ where
         #[cfg(feature = "orchard")]
         let (ironwood_spends, ironwood_spend_nfs) = {
             let ironwood_spend_nfs = tx
-                .ironwood_actions
-                .iter()
-                .map(|action| &action.nullifier)
-                .chain(&tx.ironwood_spend_nullifiers)
+                .ironwood_nullifiers()
                 .enumerate()
                 .map(|(index, bytes)| {
                     crate::proto::orchard_nullifier(bytes).map_err(|_| ScanError::EncodingInvalid {
@@ -469,6 +454,13 @@ where
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            tx.validate_ironwood_scan(block.ironwood_opaque_payloads_included)
+                .map_err(|_| ScanError::EncodingInvalid {
+                    at_height: cur_height,
+                    txid,
+                    pool_type: ShieldedPool::Ironwood,
+                    index: 0,
+                })?;
             let (ironwood_spends, ironwood_unlinked_nullifiers) = find_spent(
                 &ironwood_spend_nfs,
                 &nullifiers.ironwood,
@@ -579,8 +571,7 @@ where
             |output_idx| pos_tracker.ironwood_note_position(output_idx),
             &scanning_keys.ironwood,
             &spent_from_accounts,
-            &tx.ironwood_actions
-                .iter()
+            &tx.ironwood_outputs()
                 .enumerate()
                 .map(|(i, action)| {
                     let action = CompactAction::try_from(action).map_err(|_| {
@@ -629,8 +620,7 @@ where
                 .filter(|output| output.is_change())
                 .map(|output| output.index())
                 .collect::<HashSet<_>>();
-            tx.ironwood_actions
-                .iter()
+            tx.ironwood_outputs()
                 .enumerate()
                 .filter(|(index, _)| !change_indices.contains(index))
                 .map(|(index, raw)| {
@@ -647,11 +637,9 @@ where
                         action.nullifier().to_bytes(),
                         action.cmx().to_bytes(),
                         raw.ephemeral_key
-                            .as_slice()
                             .try_into()
                             .expect("CompactAction validation enforces ephemeral-key length"),
                         raw.ciphertext
-                            .as_slice()
                             .try_into()
                             .expect("CompactAction validation enforces ciphertext length"),
                         spent_from_accounts.iter().copied().collect(),
@@ -851,7 +839,7 @@ impl PositionTracker {
             ShieldedPool::Ironwood,
             NetworkUpgrade::Nu6_3,
             |m| m.ironwood_tree_size(),
-            |tx| tx.ironwood_actions.len(),
+            |tx| tx.ironwood_output_count(),
             |m| m.ironwood_commitment_tree_size,
         )?;
 
@@ -885,7 +873,7 @@ impl PositionTracker {
     #[cfg(feature = "orchard")]
     fn compact_tx_contains_last_ironwood_actions_in_block(&self, tx: &CompactTx) -> bool {
         self.ironwood_tree_position
-            + u32::try_from(tx.ironwood_actions.len())
+            + u32::try_from(tx.ironwood_output_count())
                 .expect("Ironwood action count cannot exceed a u32")
             == self.ironwood_final_tree_size
     }
@@ -897,7 +885,7 @@ impl PositionTracker {
         {
             self.orchard_tree_position +=
                 u32::try_from(tx.actions.len()).expect("Orchard action count cannot exceed a u32");
-            self.ironwood_tree_position += u32::try_from(tx.ironwood_actions.len())
+            self.ironwood_tree_position += u32::try_from(tx.ironwood_output_count())
                 .expect("Ironwood action count cannot exceed a u32");
         }
     }
@@ -1220,23 +1208,34 @@ mod tests {
 
     #[cfg(feature = "orchard")]
     #[test]
-    fn key_switch_spends_notes_without_adding_commitments() {
+    fn key_switch_checks_ten_spends_and_appends_two_leaves() {
         use prost::Message;
 
         let account = AccountId::ZERO;
         let owned = orchard::note::Nullifier::from_bytes(&[2; 32]).unwrap();
         let other = orchard::note::Nullifier::from_bytes(&[1; 32]).unwrap();
-        // Two length-delimited occurrences of Ztreamer CompactTx fields 12 and 13.
-        let mut wire = vec![0x62, 32];
-        wire.extend(other.to_bytes());
-        wire.extend([0x62, 32]);
-        wire.extend(owned.to_bytes());
-        wire.extend([0x6a, 32]);
-        wire.extend(other.to_bytes());
-        wire.extend([0x6a, 32]);
-        wire.extend(owned.to_bytes());
-        let mut tx = CompactTx::decode(wire.as_slice()).unwrap();
-        tx.txid = vec![3; 32];
+        use crate::proto::compact_formats::{CompactIronwoodJoinSplit, CompactIronwoodOutput};
+        let mut inputs = vec![other.to_bytes().to_vec(); 10];
+        inputs[9] = owned.to_bytes().to_vec();
+        let tx = CompactTx {
+            txid: vec![3; 32],
+            orchard_spend_nullifiers: vec![other.to_bytes().to_vec(), owned.to_bytes().to_vec()],
+            ironwood_bundle_variant: 1,
+            ironwood_join_splits: vec![CompactIronwoodJoinSplit {
+                nullifiers: inputs,
+                outputs: vec![
+                    CompactIronwoodOutput {
+                        cmx: vec![1; 32],
+                        ephemeral_key: vec![2; 32],
+                        ciphertext: vec![3; 52],
+                        ..Default::default()
+                    };
+                    2
+                ],
+            }],
+            ..Default::default()
+        };
+        let tx = CompactTx::decode(tx.encode_to_vec().as_slice()).unwrap();
         let mut block = CompactBlock {
             height: 1,
             hash: vec![1; 32],
@@ -1244,6 +1243,7 @@ mod tests {
             vtx: vec![tx],
             chain_metadata: Some(ChainMetadata {
                 orchard_commitment_tree_size: 7,
+                ironwood_commitment_tree_size: 2,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1279,24 +1279,24 @@ mod tests {
 
         let spends = scanned.transactions()[0].ironwood_spends();
         assert_eq!(spends.len(), 1);
-        assert_eq!(spends[0].index(), 1);
+        assert_eq!(spends[0].index(), 9);
         assert_eq!(spends[0].nf(), &owned);
-        assert_eq!(scanned.ironwood().nullifier_map()[0].2, [other]);
-        assert!(scanned.ironwood().commitments().is_empty());
-        assert_eq!(scanned.ironwood().final_tree_size(), 0);
+        assert_eq!(scanned.ironwood().nullifier_map()[0].2, [other; 9]);
+        assert_eq!(scanned.ironwood().commitments().len(), 2);
+        assert_eq!(scanned.ironwood().final_tree_size(), 2);
 
         for malformed in [vec![0; 31], vec![0xff; 32]] {
             block.vtx[0].orchard_spend_nullifiers[1] = owned.to_bytes().to_vec();
-            block.vtx[0].ironwood_spend_nullifiers[1] = malformed.clone();
+            block.vtx[0].ironwood_join_splits[0].nullifiers[9] = malformed.clone();
             assert!(matches!(
                 scan(&block),
                 Err(ScanError::EncodingInvalid {
                     pool_type: ShieldedPool::Ironwood,
-                    index: 1,
+                    index: 9,
                     ..
                 })
             ));
-            block.vtx[0].ironwood_spend_nullifiers[1] = owned.to_bytes().to_vec();
+            block.vtx[0].ironwood_join_splits[0].nullifiers[9] = owned.to_bytes().to_vec();
             block.vtx[0].orchard_spend_nullifiers[1] = malformed;
             assert!(matches!(
                 scan(&block),

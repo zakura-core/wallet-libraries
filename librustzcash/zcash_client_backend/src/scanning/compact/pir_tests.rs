@@ -58,10 +58,33 @@ fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
             3 => mixed.outputs.push(Default::default()),
             4 => mixed.actions.push(Default::default()),
             5 => mixed.orchard_spend_nullifiers.push(vec![0; 32]),
-            6 => mixed.ironwood_spend_nullifiers.push(vec![0; 32]),
+            6 => mixed.ironwood_join_splits.push(Default::default()),
             _ => unreachable!(),
         }
         assert!(!super::is_ironwood_pir_candidate(&mixed), "field {field}");
+    }
+}
+
+#[test]
+fn pir_accepts_direct_payments_but_excludes_key_switches() {
+    use crate::proto::compact_formats::{CompactIronwoodJoinSplit, CompactIronwoodOutput};
+
+    let output = CompactIronwoodOutput {
+        cmx: vec![0; 32],
+        ephemeral_key: vec![0; 32],
+        ciphertext: vec![0; 52],
+        opaque_payload: vec![],
+    };
+    for (inputs, outputs, eligible) in [(2, 2, true), (5, 5, true), (10, 2, false)] {
+        let tx = CompactTx {
+            ironwood_bundle_variant: 1,
+            ironwood_join_splits: vec![CompactIronwoodJoinSplit {
+                nullifiers: vec![vec![0; 32]; inputs],
+                outputs: vec![output.clone(); outputs],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(super::is_ironwood_pir_candidate(&tx), eligible);
     }
 }
 
