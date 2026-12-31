@@ -2113,10 +2113,11 @@ pub trait HybridAddressStore: WalletRead {
 
 /// How many blocks from an account's `recover_until` height on a restored wallet must still scan in
 /// full, see [`HybridHistory::hybrid_discovery_coverage`]. What another copy of the seed sent just
-/// before the restore is mined or has expired by then.
+/// before the restore is mined or has expired by then. It counts from two blocks later: a payment is
+/// built for the block after the tip, and can still be mined at its expiry height.
 #[cfg(feature = "orchard")]
 pub const RESTORE_SCAN_MARGIN: u32 =
-    zcash_primitives::transaction::builder::NU7_DEFAULT_TX_EXPIRY_DELTA;
+    zcash_primitives::transaction::builder::NU7_DEFAULT_TX_EXPIRY_DELTA + 2;
 
 /// Surviving JoinSplit history in block and transaction order.
 #[cfg(feature = "orchard")]
@@ -2131,7 +2132,9 @@ pub trait HybridHistory: HybridAddressStore {
     /// - If the account has a `recover_until` height, the chain must have reached it, and the blocks
     ///   below it and the next [`RESTORE_SCAN_MARGIN`] ones must be scanned in full. What the seed
     ///   sent before the restore can be there, and a search by tag does not find change without a
-    ///   tag, nor what that change was spent on.
+    ///   tag, nor what that change was spent on. If the wallet read these blocks without payloads
+    ///   before, queue all of them at once. A note that is found late does not show a spend in a
+    ///   later block that was scanned in full before it.
     /// - Each later block with a transaction that spends the account's notes must be searched by
     ///   tag or scanned in full.
     ///

@@ -429,9 +429,11 @@ block. It needs to know what it sent, not everything that it received. All of th
 
 - It has read every block up to its last one, at least without payloads. This shows every spend of a
   note that it knows.
-- If it was restored, it did a full scan of the blocks from before that, and of the next 120. The
+- If it was restored, it did a full scan of the blocks from before that, and of the next 122. The
   seed may have been in use there, with change that has no tag. A payment that it sent just before
-  the restore is mined or has expired by then, unless its sender chose a later expiry height.
+  the restore is mined or has expired by then, unless its sender chose a later expiry height. If the
+  wallet read these blocks without payloads before, it must queue all of them at once. Otherwise it
+  can scan a spend before it finds the note, and miss it.
 - It has searched each later block with a transaction that spends its notes, by tag or in full, and
   has that whole transaction.
 
