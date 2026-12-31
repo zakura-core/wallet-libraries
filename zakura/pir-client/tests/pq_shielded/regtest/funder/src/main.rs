@@ -21,7 +21,7 @@ const NU7_HEIGHT: u32 = 112;
 const FUNDING_FEE: u64 = 200_000;
 const SAPLING_NOTES: u64 = 2;
 /// One more than fit in one key switch.
-const ORCHARD_NOTES: u64 = 21;
+const ORCHARD_NOTES: u64 = 11;
 
 fn main() {
     let params = zcash_protocol::local_consensus::LocalNetwork {

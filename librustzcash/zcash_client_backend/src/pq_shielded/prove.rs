@@ -544,13 +544,8 @@ impl Built {
                 ironwood.push(witness);
             }
             let orchard = inputs.frozen.map(|root| {
-                // Each proof makes the value of its notes public. Split them evenly, so that none
-                // is left alone in the last one.
-                let proofs = old.len().div_ceil(KEY_SWITCH_ORCHARD_INPUTS);
-                let witnesses = old
-                    .chunks(old.len().div_ceil(proofs))
-                    .map(|notes| orchard_witness(&keys.legacy, root, notes, rng));
-                Ok::<_, Error>((root, witnesses.collect::<Result<Vec<_>, _>>()?))
+                let witness = orchard_witness(&keys.legacy, root, &old, rng)?;
+                Ok::<_, Error>((root, vec![witness]))
             });
             let orchard = orchard.transpose()?;
             let first = ironwood.first().ok_or(MISMATCH)?;

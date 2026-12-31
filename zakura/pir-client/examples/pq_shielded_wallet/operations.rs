@@ -30,7 +30,7 @@ const FINAL_RECIPIENT_SEED: u8 = 9;
 const TWO_NOTE_PAYMENT_FEE: u64 = 64_000;
 const FIVE_NOTE_PAYMENT_FEE: u64 = 80_000;
 /// How many old Orchard notes the account starts with.
-const ORCHARD_NOTES: usize = 21;
+const ORCHARD_NOTES: usize = 11;
 
 pub(super) async fn run(
     phase: Phase,

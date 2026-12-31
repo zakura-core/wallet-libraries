@@ -12,6 +12,26 @@ and this library adheres to Rust's notion of
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
+### Changed
+
+- A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
+  instead of 20 in two. The number of proofs is public, so a second one showed that the account held
+  more than 10. More notes take more transactions, which `plan_key_switches` lists, and so do those
+  of each one-time address. `largest_key_switch_payment` is lower for such accounts.
+
+- `pq_shielded::Request::IronwoodPayment` takes a list of payments: one address of any kind, or up
+  to `PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
+
+- `pq_shielded::Error::InsufficientFunds` replaces the `Invalid` errors for an amount that the notes
+  which can be spent now don't cover.
+
+- `pq_shielded::plan_shielding` takes the `CoinSigner`, and `Shielding::propose` an optional payment
+  to someone else's shielded address. Shielded coins become one note of change instead of two notes
+  at a receiving address. PQ transparent coins of one key share a signature where that shields more.
+
+- Keystone requests and replies have version 16, so devices need new firmware.
+  `Draft::read_keystone_approval` also returns the scripts of the coins.
+
 ### Added
 
 - `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
@@ -30,21 +50,6 @@ and this library adheres to Rust's notion of
   recipient can read the note.
 
 - `pq_shielded::Draft::build`, and `Proven::transaction` to check the coins that it spends.
-
-### Changed
-
-- `pq_shielded::Request::IronwoodPayment` takes a list of payments: one address of any kind, or up
-  to `PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
-
-- `pq_shielded::Error::InsufficientFunds` replaces the `Invalid` errors for an amount that the notes
-  which can be spent now don't cover.
-
-- `pq_shielded::plan_shielding` takes the `CoinSigner`, and `Shielding::propose` an optional payment
-  to someone else's shielded address. Shielded coins become one note of change instead of two notes
-  at a receiving address. PQ transparent coins of one key share a signature where that shields more.
-
-- Keystone requests and replies have version 16, so devices need new firmware.
-  `Draft::read_keystone_approval` also returns the scripts of the coins.
 
 ### Removed
 
