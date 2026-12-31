@@ -13,7 +13,7 @@ use crate::pq_shielded::{
         delivery::{test_decode, test_outgoing_key},
         tags::{Sequence, channel_secret, key_digest},
     },
-    receiver,
+    payee,
 };
 
 const VECTORS: &str = include_str!("../../../../../../docs/hybrid-delivery-vectors.json");
@@ -91,7 +91,7 @@ fn vectors() -> Value {
         assert!(Address::parse(NETWORK.kind, &encoded).is_none());
         let payment = Payment::without_memo(encoded.parse().unwrap(), Zatoshis::const_from_u64(1));
         assert!(matches!(
-            receiver(&TEST_NETWORK, &payment),
+            payee(&TEST_NETWORK, &payment),
             Err("Unsupported PQHybridIronwood delivery scheme")
         ));
         json!({

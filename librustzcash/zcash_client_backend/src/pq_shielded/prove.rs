@@ -1,5 +1,7 @@
 //! Build, approve and prove exactly the inputs and output amounts that were reviewed.
-use super::*;
+#[cfg(feature = "hybrid-kem")]
+use super::hybrid_ironwood::AccountTracker;
+use super::{keystone::CoinKey, *};
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
@@ -85,6 +87,9 @@ pub enum OutputRole {
     Padding,
 }
 
+/// The key that encrypts a note with its memo.
+pub type NoteKey = [u8; 32];
+
 /// A single output as reviewed, before custom encryption.
 #[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
 pub struct NoteDeliveryContext<'a> {
@@ -112,6 +117,8 @@ pub(super) struct OpenJoinSplit {
     pub(super) outputs: Vec<orchard::Note>,
     /// The hash of each output's opaque payload.
     pub(super) payloads: Vec<OpaquePayloadHash>,
+    /// The key that encrypts each output, if a [`NoteDelivery`] did.
+    pub(super) note_keys: Vec<Option<NoteKey>>,
 }
 
 /// What proves the spends of these old Orchard `notes` of `fvk` from the tree with this `root`.
@@ -132,33 +139,44 @@ fn orchard_witness(
 }
 
 /// How a transaction encrypts its Ironwood notes.
-pub trait NoteDelivery {
+pub trait NoteDelivery: Send + Sync {
     /// Encrypts `note` and `memo`, and makes the payload that goes with them. Only padding
     /// may return `None` to keep ordinary encryption and a random payload.
     ///
     /// The wallet encrypts every note to its recipient with ECDH alone first, but publishes that
     /// only if this returns `None`. Each note has its own randomness and is delivered once, in
-    /// the order of the outputs.
+    /// the order of the outputs. All other randomness comes from `rng`.
     fn deliver(
         &mut self,
         output: NoteDeliveryContext<'_>,
-    ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error>;
+        rng: &mut StdRng,
+    ) -> Result<Option<(JoinSplitOutput, OpaquePayload, NoteKey)>, Error>;
+
+    /// The same delivery, to use for one build of the transaction.
+    fn again(&self) -> Box<dyn NoteDelivery>;
+
+    /// Whether it would still deliver the same way after all that `sender` has sent by now.
+    #[cfg(feature = "hybrid-kem")]
+    fn follows(&self, sender: &AccountTracker) -> bool;
 }
 
-/// Puts what `delivery` makes of the notes of `witness` in the place of their ciphertexts.
+/// Puts what `delivery` makes of the notes of `witness` in the place of their ciphertexts. Also
+/// returns the key of each note that it encrypts.
 fn redeliver<const N: usize, const M: usize>(
     js: EncryptedJoinSplit,
     witness: &EncryptedWitness<N, M>,
     outputs: &[Output; M],
     delivery: &mut dyn NoteDelivery,
-) -> Result<EncryptedJoinSplit, Error> {
+    rng: &mut StdRng,
+) -> Result<(EncryptedJoinSplit, Vec<Option<NoteKey>>), Error> {
     let mut joinsplit = js.joinsplit().clone();
     let mut payloads = js.payloads().to_vec();
+    let mut keys = vec![];
     let made = joinsplit.outputs.iter_mut().zip(&mut payloads);
     for ((note, output), (ciphertexts, payload)) in
         witness.output_notes().iter().zip(outputs).zip(made)
     {
-        if let Some(delivered) = delivery.deliver(NoteDeliveryContext {
+        let context = NoteDeliveryContext {
             role: match output.to {
                 To::Change => OutputRole::Change,
                 To::Address(..) => OutputRole::Payment,
@@ -166,18 +184,22 @@ fn redeliver<const N: usize, const M: usize>(
             },
             note,
             memo: output.memo.as_array(),
-        })? {
-            if delivered.0.cmx() != ciphertexts.cmx() {
+        };
+        let delivered = delivery.deliver(context, rng)?;
+        keys.push(delivered.as_ref().map(|(.., key)| *key));
+        if let Some((made, carried, _)) = delivered {
+            if made.cmx() != ciphertexts.cmx() {
                 return Err(Error::Invalid("The delivery is of another note"));
             }
-            (*ciphertexts, *payload) = delivered;
+            (*ciphertexts, *payload) = (made, carried);
         } else if cfg!(feature = "hybrid-kem") && !matches!(output.to, To::Padding(_)) {
             return Err(Error::Invalid(
                 "Hybrid delivery omitted a payment or change output",
             ));
         }
     }
-    EncryptedJoinSplit::new(joinsplit, payloads).map_err(failed)
+    let js = EncryptedJoinSplit::new(joinsplit, payloads).map_err(failed)?;
+    Ok((js, keys))
 }
 
 /// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or with its `one_time`
@@ -188,7 +210,7 @@ fn joinsplit<const N: usize, const M: usize>(
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
     outputs: &[Output],
-    delivery: &mut Option<&mut dyn NoteDelivery>,
+    delivery: &mut Option<Box<dyn NoteDelivery>>,
     rng: &mut StdRng,
 ) -> Result<(EncryptedJoinSplit, OpenJoinSplit, EncryptedWitness<N, M>), Error> {
     let outputs: &[Output; M] = outputs
@@ -202,8 +224,7 @@ fn joinsplit<const N: usize, const M: usize>(
     let spent = inputs.iter().map(|(note, _)| *note).collect();
     let notes = outputs.each_ref().map(|output| {
         let to = match output.to {
-            // An internal address, so that the wallet trusts the note like any other change.
-            To::Change => keys.switched.address_at(0u32, zip32::Scope::Internal),
+            To::Change => change_address(&keys.switched),
             To::Address(receiver, _) | To::Padding(receiver) => receiver,
         };
         (to, NoteValue::from_raw(output.value))
@@ -215,9 +236,9 @@ fn joinsplit<const N: usize, const M: usize>(
         .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
     let (js, witness) = JoinSplit::encrypt(witness, sealed, rng).map_err(failed)?;
-    let js = match delivery {
-        Some(custom) => redeliver(js, &witness, outputs, *custom)?,
-        None => js,
+    let (js, note_keys) = match delivery {
+        Some(custom) => redeliver(js, &witness, outputs, &mut **custom, rng)?,
+        None => (js, vec![None; M]),
     };
     let open = OpenJoinSplit {
         inputs: spent,
@@ -225,6 +246,7 @@ fn joinsplit<const N: usize, const M: usize>(
         payloads: (js.payloads().iter())
             .map(hash_ironwood_opaque_payload)
             .collect(),
+        note_keys,
     };
     Ok((js, open, witness))
 }
@@ -283,7 +305,7 @@ pub(super) fn withdrawal(
     effects.authorize(proof).map_err(|_| MISMATCH)
 }
 
-/// A key switch or payment for a Keystone to approve, see [`draft`]. Dropping it cancels it.
+/// A key switch or payment to approve, see [`draft`]. Dropping it cancels it.
 ///
 /// The device can be the first to tell the wallet the account's new keys, with its approval. The
 /// wallet then has to build the transaction again that the device approved, so every build takes
@@ -295,6 +317,11 @@ pub struct Draft<A> {
     pub(super) outputs: Vec<Output>,
     /// The keys of the account, unless the wallet doesn't have them yet.
     pub(super) keys: Option<ViewingKeys>,
+    /// Where the keys of the coins that it spends come from, for a Keystone, or why it can't sign
+    /// for them. That doesn't matter to an account that signs for itself.
+    pub(super) coin_keys: Result<Vec<CoinKey>, &'static str>,
+    /// How it encrypts its notes, for a hybrid address.
+    pub(super) delivery: Option<Box<dyn NoteDelivery>>,
     seed: [u8; 32],
 }
 
@@ -313,17 +340,22 @@ impl<A: Copy> Draft<A> {
             inputs,
             outputs,
             keys,
+            coin_keys: Ok(vec![]),
+            delivery: None,
             seed: rand::random(),
         }
     }
 
     /// The transaction with these `keys`. Its randomness, and so all of its notes but the change
     /// and all of its payloads, are the same with any other keys.
-    pub(super) fn built(
-        &self,
-        keys: &ViewingKeys,
-        delivery: Option<&mut dyn NoteDelivery>,
-    ) -> Result<Built, Error> {
+    pub(super) fn built(&self, keys: &ViewingKeys) -> Result<Built, Error> {
+        #[cfg(feature = "hybrid-kem")]
+        if matches!(self.proposal.payees[..], [Payee::Hybrid(_)]) != self.delivery.is_some() {
+            return Err(Error::Invalid(
+                "Delivery must match the reviewed Ironwood receiver",
+            ));
+        }
+        let delivery = self.delivery.as_ref().map(|delivery| delivery.again());
         let (inputs, terms) = (&self.inputs, &self.proposal.terms);
         let mut rng = StdRng::from_seed(self.seed);
         Built::new(
@@ -337,19 +369,15 @@ impl<A: Copy> Draft<A> {
         )
     }
 
-    /// Builds the transaction with the `keys` of its account.
-    pub(super) fn build(
-        &self,
-        keys: &ViewingKeys,
-        delivery: Option<&mut dyn NoteDelivery>,
-    ) -> Result<Unsigned<A>, Error> {
+    /// Builds the transaction with the `keys` of its account, for [`SpendingKeys::approve`].
+    pub fn build(&self, keys: &ViewingKeys) -> Result<Unsigned<A>, Error> {
         if !self.inputs.belong_to(keys) {
             return Err(Error::Invalid(WRONG_KEYS));
         }
-        let built = self.built(keys, delivery)?;
+        let built = self.built(keys)?;
         let notes = self.outputs.iter().zip(built.notes()).enumerate();
-        let outputs = notes
-            .filter(|(_, (output, _))| output.value != 0)
+        let mut outputs: Vec<_> = notes
+            .filter(|(_, (output, _))| output.value != 0 || output.memo != MemoBytes::empty())
             .filter_map(|(index, (output, note))| {
                 let recipient = match &output.to {
                     // The account holds its own change from now on instead of having sent it.
@@ -373,9 +401,13 @@ impl<A: Copy> Draft<A> {
                 ))
             })
             .collect();
+        if let Some(coins) = self.proposal.terms.coins() {
+            outputs.extend(coin_outputs(coins)?);
+        }
         Ok(Unsigned {
             record: Record {
                 switched: Some(keys.switched.clone()),
+                delivery: self.delivery.as_ref().map(|delivery| delivery.again()),
                 ..Record::new(&self.proposal, &self.inputs, outputs)
             },
             coins: self.proposal.terms.coins.clone(),
@@ -423,7 +455,7 @@ impl Built {
         terms: &ReviewedTerms,
         inputs: &Inputs,
         outputs: &[Output],
-        mut delivery: Option<&mut dyn NoteDelivery>,
+        mut delivery: Option<Box<dyn NoteDelivery>>,
         rng: &mut StdRng,
     ) -> Result<Self, Error> {
         let fee = Zatoshis::const_from_u64(terms.fee);
@@ -444,10 +476,7 @@ impl Built {
         }
 
         let mut open = vec![];
-        let (effects, witnesses) = if matches!(
-            terms.request,
-            Request::IronwoodPayment(_) | Request::MixedPayment(_)
-        ) {
+        let (effects, witnesses) = if matches!(terms.request, Request::IronwoodPayment(_)) {
             // See the function `joinsplits` for which notes each takes.
             let mut spent = spent.rchunks(JOINSPLIT_NOTES).flatten().cloned();
             let (mut joinsplits, mut fives, mut two) = (vec![], vec![], None);
@@ -696,10 +725,7 @@ impl<A> Unsigned<A> {
         let tx = effects
             .authorize_with_transparent(authorization, scripts)
             .map_err(failed)?;
-        if let Some(coins) = &self.coins {
-            coins
-                .verify_vault_signatures(&tx)
-                .map_err(|_| Error::Invalid("Invalid vault signature"))?;
+        if self.coins.is_some() {
             let fee = tx.pq_shielded().and_then(|op| op.fee_inputs());
             let fee = fee.and_then(FeeInputs::minimum_fee).map(u64::from);
             if fee != Some(self.record.proposal.terms.fee) {
@@ -723,6 +749,9 @@ pub(super) struct Record<A> {
     anchor: TreeState,
     /// The key that the account gets its change with, for all but a withdrawal.
     switched: Option<FullViewingKey>,
+    /// See [`Draft`].
+    #[cfg_attr(not(feature = "hybrid-kem"), allow(dead_code))]
+    pub(super) delivery: Option<Box<dyn NoteDelivery>>,
     pub(super) outputs: Vec<SentTransactionOutput<A>>,
 }
 
@@ -738,6 +767,7 @@ impl<A: Copy> Record<A> {
             target: inputs.target,
             anchor: inputs.anchor,
             switched: None,
+            delivery: None,
             outputs,
         }
     }
@@ -750,6 +780,11 @@ pub struct Proven<A> {
 }
 
 impl<A: Copy> Proven<A> {
+    /// The transaction itself. The caller of [`Self::store`] checks the coins it spends with this.
+    pub fn transaction(&self) -> &Transaction {
+        &self.tx
+    }
+
     /// Stores the transaction, and marks the notes that it spends. Broadcast it after that. An
     /// account without a switched key gets that of the transaction at the same time.
     ///
@@ -757,12 +792,27 @@ impl<A: Copy> Proven<A> {
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.
     /// The wallet must have scanned every block through its current tip, or every one after those
     /// that the caller of [`Spendable::Checked`] has checked, since a new one could spend the notes
-    /// too. If it hasn't, store the same transaction again once it has. The coins
-    /// of [`propose_mixed`](super::propose_mixed) are the caller's to check again.
+    /// too. If it hasn't, store the same transaction again once it has. The coins of a
+    /// [`Shielding`] are the caller's to check again, see [`Self::transaction`].
     ///
     /// Serialize wallet writes during this call, as for [`create`]. Two connections that store
     /// different transactions at the same moment could otherwise both find the same note unspent.
+    ///
+    /// A payment to a hybrid address has a `store` function of its own in [`hybrid_ironwood`].
     pub fn store<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
+    where
+        D: WalletWrite
+            + WalletRead<AccountId = A, Error = E>
+            + InputSource<AccountId = A, Error = E>,
+    {
+        if self.record.delivery.is_some() {
+            return Err(Error::Invalid("Storing this takes the sender's history"));
+        }
+        self.save(db)
+    }
+
+    /// [`Self::store`] for any payment.
+    pub(super) fn save<D, E>(&self, db: &mut D) -> Result<TxId, Error<E>>
     where
         D: WalletWrite
             + WalletRead<AccountId = A, Error = E>
@@ -828,67 +878,40 @@ mod tests {
     use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqSigner, SeedPqSigner};
     use zcash_primitives::transaction::{
         TransactionData, TxVersion,
-        pq::pczt::{self as section, KeyOrigin},
+        pq::pczt::KeyOrigin,
         v7::{PqTxOut, pq_shielded::Verifier},
     };
     use zcash_protocol::consensus::{MAIN_NETWORK, NetworkType, TEST_NETWORK};
 
+    /// The notes also cover what the output adds to the fee.
     #[test]
-    fn mixed_payment_pays_both_address_types_and_preserves_the_fee() {
-        use zcash_script::script::Evaluable as _;
-        let keys =
-            SpendingKeys::from_seed(&MAIN_NETWORK, &[23; 32], zip32::AccountId::ZERO).unwrap();
-        let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
-        let legacy = transparent::pczt::Output::parse(
-            100_000,
-            transparent::address::TransparentAddress::PublicKeyHash([1; 20])
-                .script()
-                .to_bytes(),
-            None,
-            Default::default(),
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let vault = section::Output::parse(
-            50_000,
-            0,
-            1,
-            [7; 32],
-            None,
-            Default::default(),
-            None,
-            Default::default(),
-        )
-        .unwrap();
-        let coins = IronwoodPayment::new(
-            MAIN_NETWORK.network_type(),
-            to.address(),
-            Funding::WithNotes,
-            transparent::pczt::Bundle::parse(vec![], vec![legacy]).unwrap(),
-            section::Bundle::parse(vec![], vec![vault]).unwrap(),
-            vec![],
-        )
-        .unwrap();
-        let request = Request::MixedPayment(to);
-        let other = IronwoodReceiver::from_keys(&keys, 1).unwrap();
-        assert!(terms(&Request::MixedPayment(other), Some(&coins), &[300_000], &[]).is_none());
-        let (fee, values) = terms(&request, Some(&coins), &[300_000], &[]).unwrap();
-        assert_eq!(fee, 65_200);
-        assert_eq!(values, vec![42_400, 42_400]);
-        assert!(terms(&request, Some(&coins), &[150_000 + fee - 1], &[]).is_none());
-        assert!(
-            terms(
-                &Request::KeySwitch(OldPool::Ironwood),
-                Some(&coins),
-                &[300_000],
-                &[]
-            )
-            .is_none()
-        );
-        let outputs = coin_outputs::<(), ()>(&MAIN_NETWORK, &coins).unwrap();
-        assert_eq!(outputs[0].output_index(), 0);
-        assert_eq!(outputs[1].output_index(), 1);
+    fn notes_pay_a_transparent_address() {
+        let network = MAIN_NETWORK.network_type();
+        let keys = SpendingKeys::from_seed(&MAIN_NETWORK, &[23; 32], zip32::AccountId::ZERO);
+        let key = keys.unwrap().payment_viewing_key().unwrap();
+        let to = Destination::Legacy {
+            network,
+            address: TransparentAddress::PublicKeyHash([1; 20]),
+        };
+        let amount = Zatoshis::const_from_u64(100_000);
+        let coins = shield::pay_from_notes(network, &to, amount, change_address(&key)).unwrap();
+        let outputs = coin_outputs::<()>(&coins).unwrap();
+        let [output] = &outputs[..] else { panic!() };
+        let Recipient::External {
+            recipient_address, ..
+        } = output.recipient()
+        else {
+            panic!()
+        };
+        let payment = Payment::without_memo(recipient_address.clone(), amount);
+        let request = Request::IronwoodPayment(vec![payment]);
+        let pays = |notes: &[u64]| terms(&request, Some(&coins), notes, &[]);
+        let fee = 64_000 + 400;
+        assert_eq!(pays(&[300_000]), Some((fee, vec![200_000 - fee, 0])));
+        assert_eq!(pays(&[100_000 + fee]), Some((fee, vec![0, 0])));
+        assert_eq!(pays(&[100_000 + fee - 1]), None);
+        let switch = Request::KeySwitch(OldPool::Ironwood);
+        assert!(terms(&switch, Some(&coins), &[300_000], &[]).is_none());
     }
 
     /// The spending keys of the wallet that [`shielding`] is for.
@@ -897,7 +920,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Shields part of a transparent and a PQ transparent coin without any notes. Returns the
+    /// Shields part of a transparent and a PQ transparent coin. Returns the
     /// reviewed terms and the transaction to sign.
     fn shielding(
         seed: &SecretVec<u8>,
@@ -905,7 +928,7 @@ mod tests {
         legacy_key: &SecretKey,
     ) -> (ReviewedTerms, Unsigned<()>) {
         let keys = keys(seed);
-        let to = IronwoodReceiver::from_keys(&keys, 0).unwrap();
+        let viewing = keys.viewing_keys().unwrap();
         let first = PqKeyIndex::ZERO..PqKeyIndex::new(1).unwrap();
         let (policy, account) = (PqKeyPolicy::first_slice(), zip32::AccountId::ZERO);
         let owned = signer.keygen_public(account, policy, first).ok().unwrap();
@@ -932,15 +955,20 @@ mod tests {
         let tx = TransactionData::from_parts(version, branch, 0, 0.into(), None, None, None, None);
         let tx = tx.freeze().unwrap();
         let amount = PaymentAmount::Exact(Zatoshis::const_from_u64(600_000));
-        let plan = plan_shielding(NetworkType::Main, &[(legacy, tx.clone()), (pq, tx)], amount);
+        let plan = plan_shielding(
+            NetworkType::Main,
+            &[(legacy, tx.clone()), (pq, tx)],
+            amount,
+            CoinSigner::Software,
+        );
         let plan = plan.unwrap();
         assert_eq!(plan.coins().len(), 2);
         assert!(plan.change().is_positive());
-        let coins = plan.payment(to.address()).unwrap();
-        let request = Request::MixedPayment(to);
+        let coins = plan.payment(change_address(&viewing.switched)).unwrap();
+        let request = Request::IronwoodPayment(vec![]);
         let (fee, outputs) = terms(&request, Some(&coins), &[], &[]).unwrap();
         assert_eq!(fee, plan.fee().into_u64());
-        assert_eq!(outputs.iter().sum::<u64>(), 600_000);
+        assert_eq!(outputs, [600_000, 0]);
         let terms = ReviewedTerms {
             request,
             coins: Some(Arc::new(coins)),
@@ -952,15 +980,15 @@ mod tests {
         };
         let proposal = Proposal {
             network: MAIN_NETWORK.network_type(),
-            recipient: None,
+            payees: vec![],
             account: (),
             spendable: Spendable::Confirmed(ConfirmationsPolicy::MIN),
             locks: LockedInputPolicy::Exclude,
+            change_memo: None,
             terms: terms.clone(),
             readable: true,
         };
-        let viewing = keys.viewing_keys().unwrap();
-        let made = ironwood_outputs(&MAIN_NETWORK, &proposal, false).unwrap();
+        let made = ironwood_outputs(&proposal, false).unwrap();
         let inputs = Inputs {
             legacy: viewing.legacy.clone(),
             switched: Some(viewing.switched.clone()),
@@ -978,7 +1006,7 @@ mod tests {
             ironwood: Some([0; 32]),
         };
         let draft = Draft::new(&MAIN_NETWORK, &proposal, inputs, made, None);
-        (terms, draft.build(&viewing, None).unwrap())
+        (terms, draft.build(&viewing).unwrap())
     }
 
     #[test]
@@ -1014,7 +1042,6 @@ mod tests {
             tx.pq_shielded().unwrap().fee_inputs(),
             Some(coins.fee_inputs())
         );
-        coins.verify_vault_signatures(&tx).unwrap();
         let spent = coins.transparent().inputs().iter();
         let spent = spent.map(|coin| TxOut::new(*coin.value(), coin.script_pubkey().into()));
         let verifier = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();

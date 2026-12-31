@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Changed
+
+- `v3::IronwoodPayment::check_scripts` also verifies the scripts of PQ transparent coins, including
+  a signature that they share.
+
+### Removed
+
+- `v3::IronwoodPayment::verify_vault_signatures`. `check_scripts` does the same.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Changed
