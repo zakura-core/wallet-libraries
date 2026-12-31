@@ -21,7 +21,7 @@ where
 /// Runs `f` in a new deferred transaction, committed when `f` succeeds, or in the caller's
 /// transaction when one is open. A deferred transaction takes the write lock at its first
 /// write.
-pub(super) fn in_transaction<T, F>(
+pub(crate) fn in_transaction<T, F>(
     conn: &rusqlite::Connection,
     f: F,
 ) -> Result<T, SqliteClientError>

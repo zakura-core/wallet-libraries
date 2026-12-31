@@ -340,6 +340,128 @@ fn a_key_switch_needs_no_switched_key() {
     assert!(matches!(result, Err(TransactionError::NotesWaiting)));
 }
 
+/// The keys of this wallet are no secret, and it only looks for spends of its note.
+#[test]
+fn a_wallet_that_skips_blocks_can_pay_without_telling_who_has_its_keys() {
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let request = Request::KeySwitchPayment(paid(&st, 380_000));
+    let review = |st: &Wallet, spendable: Spendable| {
+        let db = st.wallet().db();
+        let largest = largest_key_switch_payment(db, &network, account, spendable.clone())?;
+        assert_eq!(largest.map(u64::from), Some(380_000));
+        propose(db, &network, account, request.clone(), spendable)
+    };
+    let (note, _) = review(&st, MIN.into()).unwrap().terms().inputs()[0];
+    let checked = |through| Spendable::Checked {
+        notes: vec![note],
+        through,
+    };
+    // It doesn't scan the first of these blocks.
+    let (skipped, _) = st.generate_empty_block();
+    let (tip, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+    let result = review(&st, MIN.into());
+    assert!(matches!(result, Err(TransactionError::NotScanned)));
+    let result = review(&st, checked(skipped - 1));
+    assert!(matches!(result, Err(TransactionError::NotScanned)));
+    let proposal = review(&st, checked(skipped)).unwrap();
+    let proposal = proposal.unreadable_by_sender();
+
+    let (tree, keys) = (store_head(&mut st), keys(&st));
+    let viewing = keys.viewing_keys().unwrap();
+    let db = st.wallet_mut().db_mut();
+    let refused = draft(db, &network, None, &proposal, &tree, None);
+    assert!(matches!(refused, Err(TransactionError::Invalid(_))));
+    let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+    let approval = keys.approve(&unsigned).unwrap();
+    let proven = unsigned.prove(&approval, vec![]).unwrap();
+    // Someone else could have spent the note in a block that came during the proof.
+    let (new, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(new).unwrap();
+    let result = proven.store(st.wallet_mut().db_mut());
+    assert!(matches!(result, Err(TransactionError::NotScanned)));
+    st.scan_cached_blocks(new, 1);
+    let db = st.wallet_mut().db_mut();
+    let id = proven.store(db).unwrap();
+    let tx = db.get_transaction(id).unwrap().unwrap();
+    let old = st.test_account_orchard().unwrap().clone();
+    let own = [old, keys.payment_viewing_key().unwrap()];
+    let scopes = [zip32::Scope::External, zip32::Scope::Internal];
+    let ovks = own.map(|key| scopes.map(|scope| key.to_ovk(scope)));
+    for made in tx.ironwood_joinsplits().unwrap().outputs() {
+        let recovers = |ovk| made.output.recover(ovk, made.rho).is_some();
+        assert!(!ovks.iter().flatten().any(recovers));
+    }
+    let recipient = HashMap::from([((), stranger(&st).payment_viewing_key().unwrap())]);
+    let accounts = HashMap::<(), _>::new();
+    let read =
+        decrypt_transaction_with_switched_keys(&network, None, None, &tx, &accounts, &recipient);
+    let values = read.ironwood_outputs().iter().map(|o| o.note().0.value());
+    assert_eq!(values.map(|v| v.inner()).collect::<Vec<_>>(), [380_000]);
+    // The note is spent now.
+    let result = propose(st.wallet().db(), &network, account, request, checked(new));
+    assert!(matches!(result, Err(TransactionError::Invalid(_))));
+}
+
+#[test]
+fn checked_notes_count_once_and_only_for_their_account() {
+    let mut st = wallet();
+    let (other, _) = st.create_account_from_test_seed("other");
+    let st = fund(st, Pool::Ironwood, 500_000, 0, 2, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let switch = Request::KeySwitch(OldPool::Ironwood);
+    let all = propose(st.wallet().db(), &network, account, switch.clone(), MIN).unwrap();
+    let (note, _) = all.terms().inputs()[0];
+    let db = st.wallet().db();
+    let through = db.chain_height().unwrap().unwrap();
+    let checked = |notes| Spendable::Checked { notes, through };
+    let largest = |account| {
+        let twice = checked(vec![note, note]);
+        let largest = largest_key_switch_payment(db, &network, account, twice).unwrap();
+        largest.map(u64::from)
+    };
+    assert_eq!(largest(account), Some(380_000));
+    assert_eq!(largest(other), None);
+    // The account's other notes don't keep a caller waiting that has none left to move.
+    let done = propose(db, &network, account, switch, checked(vec![]));
+    assert!(matches!(done, Err(TransactionError::NothingToMove)));
+}
+
+/// The import keeps what the wallet stored of older blocks, but they have to be scanned again.
+#[test]
+fn an_import_makes_a_wallet_scan_again_what_came_after_a_check() {
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let (network, account) = (*st.network(), st.test_account().unwrap().id());
+    let through = st.wallet().db().chain_height().unwrap().unwrap();
+    let request = Request::KeySwitch(OldPool::Ironwood);
+    let all = propose(st.wallet().db(), &network, account, request.clone(), MIN).unwrap();
+    let notes = vec![all.terms().inputs()[0].0];
+    let review = |st: &Wallet| {
+        let notes = notes.clone();
+        let checked = Spendable::Checked { notes, through };
+        propose(
+            st.wallet().db(),
+            &network,
+            account,
+            request.clone(),
+            checked,
+        )
+    };
+    // The import removes the newest 100 blocks.
+    let tip = st.generate_and_scan_empty_blocks(110);
+    review(&st).unwrap();
+    st.create_account_from_test_seed("other");
+    let kept = st.wallet().db().block_max_scanned().unwrap().unwrap();
+    let kept = kept.block_height();
+    assert!(kept > through);
+    st.scan_cached_blocks(kept + 1, (tip - kept) as usize);
+    assert!(matches!(review(&st), Err(TransactionError::NotScanned)));
+    st.scan_cached_blocks(through + 1, (kept - through) as usize);
+    review(&st).unwrap();
+}
+
 #[test]
 fn a_payment_needs_the_keys_behind_the_switched_key_that_the_account_stores() {
     let mut st = wallet();

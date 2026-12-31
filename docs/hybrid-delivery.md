@@ -139,9 +139,13 @@ Recovery from an address works across the full index range. Seed restoration wat
 sequential window of 10 unused addresses. Each additional address needs its own
 ML-KEM key pair. Arbitrary sparse indices outside that window
 are not automatically discovered. A wallet may read blocks in any order: when it finds a
-new address it reads again what an unread earlier payment could bring within reach, so it
-finds what reading in chain order would. Watch-list positions are local to a wallet and never
-enter the key schedule. Channel and change counters remain 64-bit integers.
+new address, or the app issues one, it reads again what an unread earlier payment could
+bring within reach, so it finds what reading in chain order would. A hybrid note can't be
+spent while a block above it is waiting to be read. So the blocks that issuing an address
+reopens come before older history. Those that a payment reopens by revealing an address come
+last, also if the app issues one later: a restore can find many addresses, and would read its
+newest blocks as many times. Watch-list positions are local to a wallet and never enter the
+key schedule. Channel and change counters remain 64-bit integers.
 
 Use `WalletScanner::issue_address` to save the highest issued index plus one in the
 wallet before sharing the address. A payment at index 9 opens index 10, but a

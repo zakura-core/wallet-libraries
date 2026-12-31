@@ -81,6 +81,9 @@ where
     let Some(IronwoodRecipient::Hybrid(to)) = proposal.recipient.as_ref() else {
         return Err(Error::Invalid("Expected a hybrid Ironwood payment"));
     };
+    if !proposal.readable {
+        return Err(Error::Invalid("The sender can read every hybrid payment"));
+    }
     let tracker = check_sender(db, proposal.account, history)?;
     let key = tracker.viewing_key();
     if tracker.network().kind != params.network_type() {
