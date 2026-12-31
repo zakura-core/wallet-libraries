@@ -18,9 +18,10 @@ use zcash_client_backend::{
     pq_shielded::{
         Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
         Proposal, Request, ReviewedTerms, SpendingKeys, largest_key_switch_payment,
-        largest_payment, propose, propose_mixed,
+        largest_payment, plan_sapling_withdrawals, propose, propose_mixed,
     },
     pq_transparent::PqTransparentReceiver,
+    wallet::NoteId,
 };
 use zcash_client_sqlite::testing::{
     BlockCache,
@@ -30,7 +31,7 @@ use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{
     PoolType,
-    consensus::{BlockHeight, BranchId, Parameters},
+    consensus::{BlockHeight, BranchId, NetworkType, Parameters},
     local_consensus::LocalNetwork,
     memo::{Memo, MemoBytes},
     value::Zatoshis,
@@ -213,6 +214,50 @@ fn a_later_note_can_cover_the_withdrawal_fee() {
     let proposal = propose(st.wallet().db(), st.network(), account, recipient, MIN).unwrap();
     assert_eq!(proposal.terms().outputs(), [454_000]);
     assert!(matches!(proposal.terms().inputs(), [(_, 2), (_, 0)]));
+}
+
+#[test]
+fn sapling_withdrawals_are_reviewed_before_their_receiver_is_known() {
+    let mut st = wallet();
+    let account = st.test_account().unwrap().id();
+    let key = st.test_account_sapling().unwrap().clone();
+    // The last one would leave 56 zatoshis, which nodes don't relay.
+    for value in [10_000, 500_000, 500_000, 10_000, 56_056] {
+        let value = Zatoshis::const_from_u64(value);
+        st.generate_next_block(&key, AddressType::DefaultExternal, value);
+    }
+    let (tip, _) = st.generate_empty_block();
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(ACTIVATION.into(), 6);
+    let db = st.wallet().db();
+    let plan = plan_sapling_withdrawals(db, st.network(), account, MIN).unwrap();
+    let spent = |inputs: &[(NoteId, u32)]| inputs.iter().map(|i| i.1).collect::<Vec<_>>();
+    let spends: Vec<_> = plan.iter().map(|w| spent(w.inputs())).collect();
+    assert_eq!(spends, [[0, 1], [2, 3]]);
+    assert!(
+        plan.iter()
+            .all(|w| (w.value(), w.fee()) == (510_000, 56_000))
+    );
+
+    let recipient = request(&st, Pool::Sapling);
+    let Request::SaplingWithdrawal(to) = recipient else {
+        unreachable!()
+    };
+    let elsewhere = [NetworkType::Main, NetworkType::Test];
+    for network in elsewhere {
+        let to = PqTransparentReceiver::from_commitment(network, to.scheme(), *to.commitment());
+        assert!(plan[0].clone().to(to).is_err());
+    }
+    // It is the withdrawal that the wallet would make if it knew the receiver at once.
+    let planned = plan[0].clone().to(to).unwrap();
+    let made = propose(db, st.network(), account, recipient, MIN).unwrap();
+    let terms = |p: &Proposal<_>| {
+        let terms = p.terms();
+        let inputs = terms.inputs().to_vec();
+        let money = (terms.value(), terms.released(), terms.fee());
+        (inputs, money, terms.outputs().to_vec())
+    };
+    assert_eq!(terms(&planned), terms(&made));
 }
 
 #[test]
