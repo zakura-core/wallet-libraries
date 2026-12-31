@@ -19,8 +19,6 @@
 //!
 //! As with ordinary sends, broadcast the stored transaction returned by
 //! [`WalletRead::get_transaction`]. A submission timeout does not require another proof.
-#[cfg(feature = "hybrid-kem")]
-#[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub mod hybrid_ironwood;
 mod keystone;
 mod prove;
@@ -63,6 +61,7 @@ use transparent::address::Script;
 use zakura_one_time_ivk::{KeyId, Purpose};
 use zakura_recovery_tree::{Pool, SectionLevel, TreeState};
 use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_keys::hybrid::HybridReceiver;
 use zcash_primitives::transaction::{
     Transaction,
     builder::default_tx_expiry_delta,
@@ -368,23 +367,19 @@ fn receiver(
     let Address::Unified(ua) = address else {
         return Err(MISSING);
     };
-    #[cfg(feature = "hybrid-kem")]
-    {
-        use zcash_keys::hybrid::HybridReceiver;
-        match ua.hybrid_receiver() {
-            HybridReceiver::Unsupported => {
-                return Err("Unsupported PQHybridIronwood delivery scheme");
-            }
-            HybridReceiver::Supported(to) => {
-                return Ok(IronwoodRecipient::Hybrid(Box::new(to.clone())));
-            }
-            HybridReceiver::Absent => {}
-        }
+    match ua.hybrid_receiver() {
+        HybridReceiver::Unsupported => Err("Unsupported PQHybridIronwood delivery scheme"),
+        #[cfg(feature = "hybrid-kem")]
+        HybridReceiver::Supported(to) => Ok(IronwoodRecipient::Hybrid(Box::new(to.clone()))),
+        // Never pay the address with ECDH alone.
+        #[cfg(not(feature = "hybrid-kem"))]
+        HybridReceiver::Supported(_) => Err("This wallet can't pay hybrid addresses"),
+        HybridReceiver::Absent => ua
+            .orchard()
+            .copied()
+            .map(IronwoodRecipient::Standard)
+            .ok_or(MISSING),
     }
-    ua.orchard()
-        .copied()
-        .map(IronwoodRecipient::Standard)
-        .ok_or(MISSING)
 }
 
 /// Reviewed terms, independent of the database's local account identifier.

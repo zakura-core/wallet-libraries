@@ -1,7 +1,10 @@
 //! Payments to hybrid addresses.
-use super::{tracker::OutputTags, *};
+use super::{Address, tracker::OutputTags, *};
 use crate::data_api::{HybridPayment, PendingIronwoodSpends};
-use crate::pq_shielded::prove::{NoteDelivery, NoteDeliveryContext, OutputRole};
+use crate::pq_shielded::{
+    prove::{NoteDelivery, NoteDeliveryContext, OutputRole},
+    *,
+};
 use orchard::bundle::opaque_payloads::OpaquePayload;
 
 /// Encrypts the payment and the change of one transaction.

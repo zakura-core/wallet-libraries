@@ -72,6 +72,11 @@ mod decrypt;
 pub mod fees;
 #[cfg(feature = "pq-shielded-transactions")]
 pub mod pq_shielded;
+/// Reading of NU9 payments. The `pq-shielded-transactions` feature adds sending.
+#[cfg(all(feature = "orchard", not(feature = "pq-shielded-transactions")))]
+pub mod pq_shielded {
+    pub mod hybrid_ironwood;
+}
 pub mod pq_transparent;
 pub mod proposal;
 pub mod proto;

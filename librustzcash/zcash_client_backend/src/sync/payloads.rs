@@ -11,7 +11,7 @@ use zcash_protocol::consensus::{BlockHeight, TxIndex};
 
 impl SyncOptions {
     pub(super) fn fetch_payloads(self) -> bool {
-        cfg!(feature = "hybrid-kem") && self.ironwood_payloads
+        cfg!(feature = "orchard") && self.ironwood_payloads
     }
 }
 
@@ -127,14 +127,16 @@ mod tests {
     use tonic::Code;
 
     #[test]
-    fn both_build_and_wallet_must_opt_in() {
-        assert!(!SyncOptions::default().fetch_payloads());
+    fn wallets_download_payloads_unless_they_opt_out() {
         assert_eq!(
-            SyncOptions {
-                ironwood_payloads: true
+            SyncOptions::default().fetch_payloads(),
+            cfg!(feature = "orchard")
+        );
+        assert!(
+            !SyncOptions {
+                ironwood_payloads: false
             }
-            .fetch_payloads(),
-            cfg!(feature = "hybrid-kem")
+            .fetch_payloads()
         );
     }
 
