@@ -120,6 +120,7 @@ pq-shielded-regtest = [
     "lightwalletd",
     "zcash_client_backend/pq-shielded-transactions",
     "zcash_client_backend/hybrid-kem",
+    "zcash_client_sqlite/pq-shielded-transactions",
     "dep:rand_10",
 ]
 reqwest = ["dep:reqwest"]

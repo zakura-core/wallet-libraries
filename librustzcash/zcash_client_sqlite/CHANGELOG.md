@@ -39,6 +39,13 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- The `pq-shielded-transactions` feature stores the keys that an account needs for NU9.
+  `WalletDb::set_switched_viewing_keys` keeps those of a hardware account, with which the wallet
+  builds its transactions, and `WalletDb::get_switched_viewing_keys` reads them.
+  `WalletDb::store_switched_key_of_seed` derives the switched key of an account whose seed the wallet
+  has. Call it when adding such an account, so that a restored wallet finds its switched funds.
+  The new column needs a migration, which existing wallets run when they are opened.
+
 - Store recovered Ironwood sends without inventing a destination or replacing an address saved when the payment was created.
 
 - Save compact Ironwood data and hybrid address progress with the scanned range.
