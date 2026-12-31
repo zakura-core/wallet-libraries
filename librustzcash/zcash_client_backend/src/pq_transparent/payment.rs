@@ -58,7 +58,7 @@ pub enum SelectedCoin {
     },
 }
 impl SelectedCoin {
-    fn value(&self) -> Option<Zatoshis> {
+    pub(crate) fn value(&self) -> Option<Zatoshis> {
         match self {
             Self::Legacy { coin, .. } => Some(coin.value()),
             Self::PqTransparent { coin, .. } => Some(coin.value()),
@@ -196,12 +196,15 @@ pub enum PaymentError {
     Envelope(pczt::v3::Error),
 }
 
+/// The smallest PQ transparent output that nodes relay, in zatoshis.
+pub(crate) const MIN_PQ_OUTPUT: u64 = 57;
+
 impl Destination {
     /// Returns [`PaymentError::Dust`] when a transparent amount is below its relay floor.
     /// Check fixed recipients before selecting inputs since more coins cannot raise the amount.
     pub fn check_dust(&self, value: Zatoshis) -> Result<(), PaymentError> {
         let floor = match self {
-            Self::PqTransparent(_) => 57,
+            Self::PqTransparent(_) => MIN_PQ_OUTPUT,
             Self::Legacy { .. } => 54,
             Self::Ironwood { .. } => 0,
         };
@@ -289,7 +292,7 @@ impl Destination {
     }
 }
 
-const MAX_RELAY_BYTES: usize = 320_000;
+pub(crate) const MAX_RELAY_BYTES: usize = 320_000;
 // Allow for header, deltas, bundle identifiers, length prefixes and two transparent outputs.
 const PAYMENT_OVERHEAD: usize = 128 + 2 * PqTxOut::SERIALIZED_SIZE;
 
@@ -753,7 +756,7 @@ pub fn spent_key_change(
     Ok(spent_key_change_with_key(network, inputs)?.map(|(receiver, _, origin)| (receiver, origin)))
 }
 
-fn spent_key_change_with_key(
+pub(crate) fn spent_key_change_with_key(
     network: NetworkType,
     inputs: &[SelectedCoin],
 ) -> Result<Option<(PqTransparentReceiver, [u8; 40], KeyOrigin)>, PaymentError> {

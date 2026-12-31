@@ -157,6 +157,13 @@ orchard = [
 ## without it do not know, so they refuse to open it.
 recovery-trees = ["dep:zakura-recovery-tree", "zcash_client_backend/recovery-trees"]
 
+## Stores the viewing keys of `zcash_client_backend::pq_shielded` with which a wallet builds the
+## NU9 transactions of a hardware account, and derives those of an account whose seed it has.
+pq-shielded-transactions = [
+    "orchard",
+    "zcash_client_backend/pq-shielded-transactions",
+]
+
 ## Exposes APIs that are useful for testing, such as `proptest` strategies.
 test-dependencies = [
     "dep:tempfile",
