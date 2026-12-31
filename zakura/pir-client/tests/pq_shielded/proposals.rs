@@ -1,6 +1,8 @@
 //! Exercise NU9 proposals on scanned SQLite wallets without a node.
 #[path = "coins.rs"]
 mod coins;
+#[path = "discovery.rs"]
+mod discovery;
 #[path = "hybrid.rs"]
 mod hybrid;
 #[path = "sequences.rs"]
