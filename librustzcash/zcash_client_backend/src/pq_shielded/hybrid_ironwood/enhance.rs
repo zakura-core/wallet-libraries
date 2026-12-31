@@ -126,19 +126,21 @@ fn decrypt<'a, D: WalletRead>(
     Ok((decrypted, recovered_sends))
 }
 
-/// The memos of the Ironwood outputs that the wallet can decrypt in `tx`, a transaction mined at
-/// `height` that it has saved, with the account and index of each output. Nothing is sent to a
-/// server.
-pub fn saved_memos<D: WalletRead>(
+/// Decrypts `tx`, a transaction mined at `height` that the wallet has saved, with its hybrid keys
+/// too. Also returns the hybrid payments that the wallet sent. Nothing is sent to a server.
+#[allow(clippy::type_complexity)]
+pub fn decrypt_saved<'a, D: WalletRead>(
     params: &impl Parameters,
     db: &D,
     height: BlockHeight,
-    tx: &Transaction,
-) -> Result<Vec<(D::AccountId, usize, MemoBytes)>, D::Error> {
+    tx: &'a Transaction,
+) -> Result<
+    (
+        DecryptedTransaction<'a, Transaction, D::AccountId>,
+        Vec<DecryptedOutput<orchard::Note, D::AccountId>>,
+    ),
+    D::Error,
+> {
     // The network only matters for tags, and this tries every key instead of looking tags up.
-    let (decrypted, _) = decrypt(params, Network::MAINNET, db, Some(height), tx, true)?;
-    let outputs = decrypted.ironwood_outputs().iter();
-    Ok(outputs
-        .map(|output| (*output.account(), output.index(), output.memo().clone()))
-        .collect())
+    decrypt(params, Network::MAINNET, db, Some(height), tx, true)
 }

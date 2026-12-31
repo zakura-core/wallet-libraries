@@ -31,8 +31,9 @@ use zcash_client_backend::{
         enhance_pir::EnhancementMode,
         testing::{NoteCommitments, TestFvk, TestRng},
         transparent_ledger::{
+            AccountActivity,
             TransparentLedgerMode::{self, PrivateRequired, Public},
-            TransparentLedgerWrite,
+            TransparentLedgerRead, TransparentLedgerWrite,
         },
     },
     pq_shielded::hybrid_ironwood::{EnhancementError, ViewingKey, WalletHistory, enhance_public},
@@ -446,7 +447,7 @@ struct Seen {
 
 /// The history of both accounts. Transactions are named by where they are mined, since changing the
 /// encryption of a payment changes its ID.
-type History = [Vec<TransactionSummary>; 2];
+type History = [Vec<(TransactionSummary, AccountActivity)>; 2];
 
 /// A wallet with two accounts, and what the test has given it so far.
 struct App {
@@ -933,6 +934,9 @@ impl App {
                 .collect();
             assert_eq!(shown.len(), rows.len(), "a transaction is listed twice");
             assert_eq!(shown, amounts[index], "history of account {index}");
+            let ids: Vec<_> = rows.iter().map(|row| row.txid).collect();
+            let details = db.transaction_history_details(account, &ids).unwrap();
+            let activity = details.into_iter().map(|details| details.activity);
             for row in &mut rows {
                 let (height, place) = places[&row.txid];
                 let mut name = [0; 32];
@@ -942,7 +946,8 @@ impl App {
                 // SQLite row IDs are local.
                 row.transaction_id = 0;
             }
-            rows.sort_by_key(|row| *row.txid.as_ref());
+            let mut rows: Vec<_> = rows.into_iter().zip(activity).collect();
+            rows.sort_by_key(|(row, _)| *row.txid.as_ref());
             rows
         })
     }
@@ -1335,7 +1340,15 @@ impl World {
                     let to = |account| To::new(account, 0, *hybrid);
                     let to = [
                         (to(0), Scope::Internal, total - 800),
-                        (to(2), Scope::External, 0),
+                        // Padding, which nobody can read.
+                        (
+                            To {
+                                damage: true,
+                                ..to(2)
+                            },
+                            Scope::External,
+                            0,
+                        ),
                     ];
                     self.pay_ironwood(spends, 0, to);
                 }
@@ -1511,6 +1524,80 @@ fn a_payment_far_past_the_paid_addresses_needs_the_saved_address_count() {
         assert!(restored.up_to_date(&world.chain));
         let notes: BTreeSet<_> = restored.notes().into_keys().collect();
         assert_eq!(notes, found.into_iter().collect());
+    }
+}
+
+/// A wallet can download a transaction before it reads the payloads of the block. Once it has both,
+/// it must show the same as a wallet that read the payloads first: change and a key switch as such
+/// rather than as payments received, and what each payment sent.
+#[test]
+fn a_hybrid_payment_downloaded_before_its_payloads_has_its_history() {
+    let scan = || Step::Scan {
+        order: Order::OldestFirst,
+        payloads: false,
+        batches: 1_000,
+    };
+    let pay = Step::PayIronwood {
+        to: [To::new(0, 0, false), To::new(1, 0, false)],
+        together: false,
+        pq_transparent: None,
+    };
+    let send = |account, change| Step::Spend {
+        account,
+        to_own: false,
+        hybrid: true,
+        change,
+        together: false,
+    };
+    // Reads the notes before they are spent, then the spends, then downloads those.
+    let steps = vec![
+        Step::PayMixed,
+        pay,
+        scan(),
+        send(0, Some(true)),
+        Step::SwitchKey { hybrid: true },
+        send(1, None),
+        scan(),
+        Step::Deliver { bodies: 100 },
+    ];
+    futures::executor::block_on(check_case(&Case { seed: 0, steps }));
+}
+
+/// Older wallets saved the payloads and memos but missed the sender of change and payments
+/// without change. Reading the same blocks again must repair both without another download.
+#[test]
+fn rescanning_saved_hybrid_payments_repairs_incomplete_history() {
+    let mut world = World::new(0, false);
+    let expected = futures::executor::block_on(world.run_all(&[
+        Step::PayMixed,
+        Step::SwitchKey { hybrid: true },
+        Step::Spend {
+            account: 0,
+            to_own: false,
+            hybrid: true,
+            change: None,
+            together: false,
+        },
+    ]));
+
+    // Keep the full transactions, compact records and received memos intact.
+    let db = world.app.st.wallet().conn();
+    let removed = db
+        .execute(
+            "DELETE FROM sent_notes WHERE transaction_id IN (
+                SELECT t.id_tx FROM transactions t
+                JOIN hybrid_compact_transactions h ON h.txid = t.txid
+                WHERE t.raw IS NOT NULL)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 3, "the switch and both outputs of the payment");
+    assert_ne!(world.app.history(&world.chain), expected);
+
+    let blocks = NU9..world.chain.height() + 1;
+    for _ in 0..2 {
+        world.app.scan_blocks(&world.chain, blocks.clone(), true);
+        assert_eq!(world.app.history(&world.chain), expected);
     }
 }
 

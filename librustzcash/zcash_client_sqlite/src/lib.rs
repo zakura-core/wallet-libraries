@@ -3972,7 +3972,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         }
         #[cfg(feature = "orchard")]
         for (txid, height, ..) in &compact {
-            self.read_saved_memos(*txid, *height)?;
+            self.read_saved_transaction(*txid, *height)?;
         }
         #[cfg(feature = "orchard")]
         for (txid, height, hash, bytes) in compact {
@@ -4005,38 +4005,41 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         Ok(())
     }
 
-    /// Fills in the memos of notes that a scan found in a transaction that was already saved, as
-    /// a rescan with hybrid payloads does. The wallet never asks for a saved transaction again.
+    /// Reads a transaction that is already saved again when a scan reads its payloads, since it may
+    /// have been saved without them, or with fewer keys or addresses. Stores what that shows as a
+    /// download would, such as memos, change and what was sent. The wallet never asks for a saved
+    /// transaction again.
     #[cfg(feature = "orchard")]
-    fn read_saved_memos(&self, txid: TxId, height: BlockHeight) -> Result<(), SqliteClientError> {
-        let missing: bool = self.conn.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ironwood_received_notes n
-             JOIN transactions t ON t.id_tx = n.transaction_id
-             WHERE t.txid = ?1 AND t.raw IS NOT NULL
-             AND n.memo IS NULL AND n.one_time_key_id IS NULL)",
-            [txid.as_ref()],
-            |row| row.get(0),
-        )?;
-        if !missing {
+    fn read_saved_transaction(
+        &mut self,
+        txid: TxId,
+        height: BlockHeight,
+    ) -> Result<(), SqliteClientError> {
+        use rusqlite::OptionalExtension;
+        use zcash_client_backend::{
+            data_api::ll::wallet::put_ironwood_outputs, pq_shielded::hybrid_ironwood::decrypt_saved,
+        };
+        let tx_ref = self
+            .conn
+            .0
+            .query_row(
+                "SELECT id_tx FROM transactions WHERE txid = ?1 AND raw IS NOT NULL",
+                [txid.as_ref()],
+                |row| row.get(0).map(TxRef),
+            )
+            .optional()?;
+        let Some(tx_ref) = tx_ref else {
             return Ok(());
-        }
+        };
         let Some(tx) = self.get_transaction(txid)? else {
             return Ok(());
         };
-        use zcash_client_backend::pq_shielded::hybrid_ironwood::saved_memos;
-        for (account, index, memo) in saved_memos(&self.params, self, height, &tx)? {
-            self.conn.0.execute(
-                "UPDATE ironwood_received_notes SET memo = ?1
-                 WHERE memo IS NULL AND one_time_key_id IS NULL AND action_index = ?2
-                 AND account_id = (SELECT id FROM accounts WHERE uuid = ?3)
-                 AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?4)",
-                rusqlite::params![
-                    wallet::encoding::memo_repr(Some(&memo)),
-                    i64::try_from(index).expect("an output index fits i64"),
-                    account.0,
-                    txid.as_ref()
-                ],
-            )?;
+        let (decrypted, sent) = decrypt_saved(&self.params, self, height, &tx)?;
+        let funding_account = self.get_funding_accounts(&tx)?.into_iter().next();
+        let params = self.params.clone();
+        put_ironwood_outputs(self, &params, tx_ref, funding_account, &decrypted, |_| ())?;
+        for sent in &sent {
+            wallet::put_recovered_ironwood_send(self.conn.0, tx_ref, sent)?;
         }
         Ok(())
     }

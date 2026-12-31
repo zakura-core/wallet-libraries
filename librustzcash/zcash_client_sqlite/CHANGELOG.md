@@ -16,6 +16,9 @@ and this library adheres to Rust's notion of
 
 - Show the memo of a hybrid payment that is found after its transaction was saved.
 
+- Show a hybrid key switch as change, and what each hybrid payment sent, when the transaction was
+  saved before its block was read with payloads.
+
 - Rewinding now removes notes of dropped blocks from the note commitment trees even when the
   wallet has no scanned block above the rewind height. Before, scanning the replacement blocks
   could fail with a tree conflict.
