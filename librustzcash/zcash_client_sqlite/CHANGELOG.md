@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A wallet restored from its seed no longer misses a hybrid payment that lies between two payments
+  to earlier addresses when it reads the newest blocks first.
+
 - Rescan NU9 blocks that were read without hybrid payloads once sync downloads payloads.
 
 - Show the memo of a hybrid payment that is found after its transaction was saved.

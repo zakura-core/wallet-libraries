@@ -139,7 +139,9 @@ scope and index. The delegated incoming key checks only the external scope.
 Recovery from an address works across the full index range. Seed restoration watches a
 sequential window of 10 unused addresses. Each additional address needs its own
 ML-KEM key pair. Arbitrary sparse indices outside that window
-are not automatically discovered. Watch-list positions are local to a wallet and never
+are not automatically discovered. A wallet may read blocks in any order: when it finds a
+new address it reads again what an unread earlier payment could bring within reach, so it
+finds what reading in chain order would. Watch-list positions are local to a wallet and never
 enter the key schedule. Channel and change counters remain 64-bit integers.
 
 Use `WalletScanner::issue_address` to save the highest issued index plus one in the

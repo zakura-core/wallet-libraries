@@ -3909,13 +3909,13 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                 self.conn.0.execute("UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
                     WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",rusqlite::params![id.0,count])?;
             }
-            // A tip-first restore may have missed receipts beyond the old address window.
-            // This batch already tried the expanded window in output order.
-            if expanded
-                && let Some(last) = blocks.last()
-                && scan.tip.is_some_and(|(tip, _)| tip > last.height())
-            {
-                wallet::scanning::rescan_after_address_discovery(self.conn.0, last.height())?;
+            // The scan already tried this batch with all addresses that it found.
+            if expanded && let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
+                wallet::scanning::rescan_after_address_discovery(
+                    self.conn.0,
+                    &self.params,
+                    first.height()..last.height() + 1,
+                )?;
             }
         }
         #[cfg(feature = "orchard")]

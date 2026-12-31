@@ -115,8 +115,30 @@ pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
     params: &P,
 ) -> Result<(), SqliteClientError> {
+    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, params)?)
+}
+
+/// Reopens the blocks at `heights`, which are in order.
+#[cfg(feature = "orchard")]
+fn queue_hybrid_rescans(
+    conn: &rusqlite::Transaction<'_>,
+    heights: &[u32],
+) -> Result<(), SqliteClientError> {
+    for run in heights.chunk_by(|height, next| height + 1 == *next) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        queue_hybrid_rescan(conn, first.into()..BlockHeight::from(last) + 1)?;
+    }
+    Ok(())
+}
+
+/// The heights of the scanned blocks that [`queue_blocks_without_payloads`] reopens, lowest first.
+#[cfg(feature = "orchard")]
+fn blocks_without_payloads<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+) -> Result<Vec<u32>, SqliteClientError> {
     let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
-        return Ok(());
+        return Ok(vec![]);
     };
     // Without a switched key there is no hybrid address, and the query matches nothing.
     let heights = conn
@@ -129,23 +151,54 @@ pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
              ORDER BY b.height",
         )?
         .query_map([u32::from(nu9)], |row| row.get::<_, u32>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for run in heights.chunk_by(|height, next| height + 1 == *next) {
-        let (first, last) = (run[0], run[run.len() - 1]);
-        queue_hybrid_rescan(conn, first.into()..BlockHeight::from(last) + 1)?;
-    }
-    Ok(())
+        .collect::<Result<_, _>>()?;
+    Ok(heights)
 }
 
-/// Reopen only completed ranges beyond the batch that expanded the hybrid address window.
+/// Reopens the scanned blocks that may hold payments to addresses that the wallet only watches
+/// since it read `batch`. The batch itself was already tried with all of them.
+///
+/// All blocks after the batch were read with fewer addresses. So were those before it, but they
+/// matter only above a block that the wallet has yet to read. A payment there can bring a later one
+/// within reach without adding an address, so nothing would reopen the later one then. With no such
+/// block, the chain up to the batch was read in order, and nothing in it is reopened.
 #[cfg(feature = "orchard")]
-pub(crate) fn rescan_after_address_discovery(
+pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
-    last: BlockHeight,
+    params: &P,
+    batch: Range<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
-    for range in suggest_scan_ranges(conn, Scanned)? {
+    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
+        return Ok(());
+    };
+    let ranges = suggest_scan_ranges(conn, Scanned)?;
+    let unread = ranges
+        .iter()
+        .filter(|range| range.priority() > Scanned)
+        .filter_map(|range| range.truncate_start(nu9))
+        .map(|range| range.block_range().start);
+    let without_payloads = blocks_without_payloads(conn, params)?;
+    let first_unread = (without_payloads.first())
+        .map(|height| BlockHeight::from(*height))
+        .into_iter()
+        .chain(unread)
+        .min();
+    if let Some(first_unread) = first_unread {
+        // The blocks without payloads are reopened separately, by `queue_blocks_without_payloads`.
+        let heights = conn
+            .prepare_cached(
+                "SELECT height FROM hybrid_scanned_blocks
+                 WHERE height > ?1 AND height < ?2 ORDER BY height",
+            )?
+            .query_map([u32::from(first_unread), u32::from(batch.start)], |row| {
+                row.get(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        queue_hybrid_rescans(conn, &heights)?;
+    }
+    for range in ranges {
         if range.priority() == Scanned
-            && let Some(later) = range.truncate_start(last + 1)
+            && let Some(later) = range.truncate_start(batch.end)
         {
             queue_hybrid_rescan(conn, later.block_range().clone())?;
         }
