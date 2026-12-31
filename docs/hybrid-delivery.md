@@ -482,6 +482,22 @@ An output that is not in its block at the given place, or differs from it, is a 
 other payloads stay unknown, so such a scan does not count as one of the whole block: a wallet that
 later downloads payloads reads it again. The wallet keeps the payloads that it knows with the block.
 
+A wallet records which blocks it has searched, apart from those with a full scan, so that the next
+search starts after them. A block counts as searched only if all of these hold:
+
+- The block before the first one that the wallet asked for is still in its chain. Another one there
+  can have other payments, and with them other tags.
+- The server answered for every listed tag, with the keys and issued addresses that the wallet has
+  when it records the block. If it got more since it asked, it must ask again.
+- The wallet has the block with every payment that the server found in it.
+- The wallet has every block from this one to the last one that the server answered for. Each
+  names the hash of the one before, and the last has the hash that the server gave. Until then the
+  server can be on another chain. The last block alone is not enough for a wallet that reads blocks
+  out of order.
+
+Read every block that the server answered for again, not only those with a payment. The server of
+the ordinary blocks would otherwise learn where the payments are.
+
 ### When the chain rolls back
 
 A payment that is gone may have opened a channel or used a counter. If a sender goes on with that

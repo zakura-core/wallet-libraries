@@ -26,6 +26,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
+  and `DiscoveryAnswer` records which blocks were searched. They need a store with
+  `data_api::DiscoveryStore`, which other wallets don't have to implement.
+
 - `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
   elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
   in them and does not mark the block as fully scanned.

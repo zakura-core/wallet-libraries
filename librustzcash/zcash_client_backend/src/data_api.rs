@@ -2123,6 +2123,53 @@ pub trait HybridHistory: HybridAddressStore {
     ) -> Result<Vec<(crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
 }
 
+/// Storage for a wallet that finds its hybrid payments by their tags, without the payloads of
+/// others. See [`DiscoveryAnswer`] for the steps.
+///
+/// A block that was searched by tag still counts as scanned without payloads, so
+/// [`WalletWrite::queue_blocks_without_payloads`] queues it for a full scan.
+///
+/// [`DiscoveryAnswer`]: crate::pq_shielded::hybrid_ironwood::DiscoveryAnswer
+#[cfg(feature = "orchard")]
+pub trait DiscoveryStore: WalletWrite {
+    /// The first block that can have hybrid payments of some account, but was searched neither by
+    /// tag nor in full. `None` without a switched key or NU9.
+    fn first_undiscovered_block(&self) -> Result<Option<BlockHeight>, <Self as WalletRead>::Error>;
+
+    /// The transactions with hybrid outputs of the wallet in the blocks below `end`, in chain
+    /// order. Payloads that the wallet does not know are empty.
+    #[allow(clippy::type_complexity)]
+    fn discovered_transactions(
+        &self,
+        end: BlockHeight,
+    ) -> Result<
+        Vec<(BlockHeight, crate::proto::compact_formats::CompactTx)>,
+        <Self as WalletRead>::Error,
+    >;
+
+    /// Queues the scanned blocks that `answer` is about, except those that were searched before
+    /// and in which it has nothing new. Returns `false`, and queues nothing, if the answer does not
+    /// fit the wallet any more.
+    ///
+    /// All of them are read again and not only those with a payment, which would tell the block
+    /// server where the payments are.
+    fn queue_discovery(
+        &mut self,
+        answer: &crate::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
+    ) -> Result<bool, <Self as WalletRead>::Error>;
+
+    /// Records that these blocks, which are in order, were searched. A block is left out if the
+    /// wallet has another one there, or does not have every payment that `answer` found in it.
+    /// Returns `false`, and records nothing, if the answer does not fit the wallet any more.
+    ///
+    /// They count once the wallet can follow the chain from them to the last block of the answer.
+    fn store_discovery_progress(
+        &mut self,
+        answer: &crate::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
+        blocks: &[crate::pq_shielded::hybrid_ironwood::BlockLink],
+    ) -> Result<bool, <Self as WalletRead>::Error>;
+}
+
 /// Storage required to check for a pending payment before a hybrid send.
 #[cfg(feature = "orchard")]
 pub trait PendingIronwoodSpends: WalletRead {

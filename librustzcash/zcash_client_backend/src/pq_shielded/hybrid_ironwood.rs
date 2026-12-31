@@ -25,12 +25,14 @@ use zcash_protocol::{
 use zip32::DiversifierIndex;
 
 mod discovery;
+mod progress;
 mod supplemental;
 #[cfg(test)]
 mod tests;
 mod tracker;
 
 pub use discovery::{TagDiscovery, TaggedOutput};
+pub use progress::{BlockLink, DiscoveryAnswer, DiscoverySession};
 pub use supplemental::{SupplementalPayloadError, SupplementalPayloadSource, SupplementalPayloads};
 pub use tags::{Lookup, TAG_LEN, Tag, tag};
 pub use tracker::{AccountTracker, DiscoveredOutputs, IncomingTracker, ReceivedOutput, SentOutput};

@@ -39,6 +39,11 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletDb` implements `DiscoveryStore`: it remembers which blocks were searched for hybrid payments
+  by tag. They still count as unscanned for a wallet that downloads all payloads. The migration
+  `SWITCHED_IRONWOOD_KEYS` creates one more table for this. A database that already ran an
+  unreleased version of it must be created again.
+
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved.
 
 - Store recovered Ironwood sends without inventing a destination or replacing an address saved when the payment was created.

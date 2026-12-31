@@ -37,6 +37,16 @@ impl SupplementalPayloads {
         }
     }
 
+    /// The last block that the server knew.
+    pub fn anchor(&self) -> (BlockHeight, BlockHash) {
+        self.anchor
+    }
+
+    /// The outputs, in the order of their blocks.
+    pub fn outputs(&self) -> impl Iterator<Item = &TaggedOutput> {
+        self.outputs.values().flatten()
+    }
+
     /// Reads the blocks of `source` with these payloads.
     pub fn over<'a, S>(&'a self, source: &'a S) -> SupplementalPayloadSource<'a, S> {
         SupplementalPayloadSource {

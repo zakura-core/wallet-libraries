@@ -607,6 +607,17 @@ pub(super) const TABLE_HYBRID_SCANNED: &str = "CREATE TABLE hybrid_scanned_block
                 height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
                 block_hash BLOB NOT NULL
             )";
+/// The blocks that were searched for hybrid payments by their tags. The answer of a server is about
+/// the chain that ends in its last block, so a block counts only once the wallet knows that the
+/// block at `awaits_height` follows it. Then both columns are `NULL`.
+pub(super) const TABLE_HYBRID_DISCOVERED: &str = "CREATE TABLE hybrid_discovered_blocks (
+                height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
+                block_hash BLOB NOT NULL,
+                parent_hash BLOB NOT NULL,
+                awaits_height INTEGER,
+                awaits_hash BLOB,
+                CHECK ((awaits_height IS NULL) = (awaits_hash IS NULL))
+            )";
 pub(super) const TABLE_HYBRID_COMPACT: &str = "CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,
                 height INTEGER NOT NULL REFERENCES blocks(height) ON DELETE CASCADE,
