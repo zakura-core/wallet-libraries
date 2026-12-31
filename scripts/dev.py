@@ -212,6 +212,8 @@ def execute(args) -> int:
     with open_lease(config, profile) as lease:
         print(f"build directory: {lease.path}", flush=True)
         env = dict(os.environ, CARGO_TARGET_DIR=str(lease.path))
+        if args.cases:
+            env["PROPTEST_CASES"] = str(args.cases)
         before = source_state()
         started = time.monotonic()
         code = 1
@@ -277,6 +279,7 @@ def main(argv=None) -> int:
     parser.add_argument("--profile", help="Cargo profile; final validation uses test")
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("--ignored", action="store_true", help="run only ignored tests, showing their output")
+    parser.add_argument("--cases", type=int, help="how many random cases each property test tries, unless it fixes its own count")
     parser.add_argument("--doc", action="store_true", help="run only documentation tests")
     parser.add_argument("--only", choices=VERIFY, help="one repository verification script")
     # Options may follow the command or the test filter, as documented.
@@ -291,6 +294,8 @@ def main(argv=None) -> int:
         parser.error("--ignored requires a test-name filter")
     if args.doc and args.ignored:
         parser.error("--doc cannot be combined with --ignored")
+    if args.cases is not None and (args.command != "test" or args.cases < 1):
+        parser.error("--cases requires the test command and a positive number")
     if args.only and args.command != "verify":
         parser.error("--only requires verify")
     if args.package and args.command in {"doctor", "verify"}:
