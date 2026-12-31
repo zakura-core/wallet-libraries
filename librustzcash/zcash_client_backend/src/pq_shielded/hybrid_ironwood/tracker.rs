@@ -20,7 +20,7 @@ use super::{
 };
 
 /// Each additional external address requires a separate ML-KEM key pair.
-pub(super) const ADDRESS_WINDOW: usize = 10;
+pub const ADDRESS_WINDOW: usize = 10;
 /// Channel and change counters only require additional tag lookups.
 const COUNTER_WINDOW: u64 = 20;
 

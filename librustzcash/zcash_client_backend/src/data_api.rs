@@ -2108,6 +2108,10 @@ pub trait HybridAddressStore: WalletRead {
     /// If this raises the count while blocks are still unread, the scanned blocks above the lowest
     /// of them must be queued again. A payment that is still unread may bring a later one within
     /// reach, and with the count already raised, finding it no longer shows that.
+    ///
+    /// A count that goes up by more than the addresses that the wallet watches ahead comes from
+    /// elsewhere, such as a backup. A store that records searches by tag, see [`DiscoveryStore`],
+    /// must then drop these records, since the searches did not ask for all of the addresses.
     fn retain_hybrid_addresses(
         &mut self,
         account: Self::AccountId,
@@ -2138,7 +2142,7 @@ pub trait HybridHistory: HybridAddressStore {
     ///   sent before the restore can be there, and a search by tag does not find change without a
     ///   tag, nor what that change was spent on. If the wallet read these blocks without payloads
     ///   before, queue all of them at once. A note that is found late does not show a spend in a
-    ///   later block that was scanned in full before it.
+    ///   later block that was scanned in full before it, until that block is scanned again.
     /// - Each later block with a transaction that spends the account's notes must be searched by
     ///   tag or scanned in full.
     ///
@@ -2188,7 +2192,8 @@ pub trait DiscoveryStore: WalletWrite {
     /// fit the wallet any more.
     ///
     /// All of them are read again and not only those with a payment, which would tell the block
-    /// server where the payments are.
+    /// server where the payments are. For the same reason, a new payment in a block that was
+    /// searched before queues many blocks around it too.
     fn queue_discovery(
         &mut self,
         answer: &crate::pq_shielded::hybrid_ironwood::DiscoveryAnswer,

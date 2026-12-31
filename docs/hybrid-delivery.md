@@ -437,7 +437,7 @@ block. It needs to know what it sent, not everything that it received. All of th
   seed may have been in use there, with change that has no tag. A payment that it sent just before
   the restore is mined or has expired by then, unless its sender chose a later expiry height. If the
   wallet read these blocks without payloads before, it must queue all of them at once. Otherwise it
-  can scan a spend before it finds the note, and miss it.
+  can scan a spend before it finds the note, and must then read the block of the spend once more.
 - It has searched each later block with a transaction that spends its notes, by tag or in full, and
   has that whole transaction.
 
@@ -526,6 +526,14 @@ search starts after them. A block counts as searched only if all of these hold:
 
 Read every block that the server answered for again, not only those with a payment. The server of
 the ordinary blocks would otherwise learn where the payments are.
+
+Sometimes a block that was already searched must be read once more, because it has a payment or a
+spend that the wallet could not see before. Read it together with the other searched blocks of the
+same 1,000 heights. The server of the blocks then learns in which of these ranges the wallet has
+something, but not in which block.
+
+If the number of issued addresses goes up by more than the ten that the wallet watches ahead, for
+example from a backup, no block counts as searched any more.
 
 ### When the chain rolls back
 
