@@ -1251,6 +1251,24 @@ fn internal_receivers_are_reserved_at_every_index() {
     }
 }
 
+/// Old notes can't pay a hybrid address, so the largest payment to one leaves them out.
+#[test]
+fn hybrid_payments_never_come_from_old_notes() {
+    let st = fund_wallet(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let (db, account) = (st.wallet().db(), st.test_account().unwrap().id());
+    let network = st.network().network_type();
+    let hybrid = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .encode(network);
+    let most =
+        |to| pq_shielded::propose_max_payment(db, st.network(), account, to, None, true, MIN);
+    assert!(most(paid(&st, 1).recipient_address().clone()).is_ok());
+    assert!(matches!(
+        most(hybrid.parse().unwrap()),
+        Err(TransactionError::Invalid(_))
+    ));
+}
+
 #[test]
 fn hybrid_payments_require_a_nu9_target_height() {
     let mut st = wallet();

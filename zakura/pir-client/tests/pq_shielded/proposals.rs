@@ -18,7 +18,8 @@ use zcash_client_backend::{
     pq_shielded::{
         Error as TransactionError, Funding, IronwoodPayment, IronwoodReceiver, OldPool, Payment,
         Proposal, Request, ReviewedTerms, SpendingKeys, ViewingKeys, largest_key_switch_payment,
-        largest_payment, plan_sapling_withdrawals, propose, propose_mixed,
+        largest_payment, plan_sapling_withdrawals, propose, propose_max_payment, propose_mixed,
+        propose_payment,
     },
     pq_transparent::PqTransparentReceiver,
     wallet::NoteId,
@@ -347,6 +348,88 @@ fn a_mixed_payment_prefers_a_different_transaction_only_if_it_can_pay() {
     st.scan_cached_blocks(tip, 1);
     st.generate_and_scan_empty_blocks(1);
     assert!(matches!(review(&st).terms().inputs(), [(_, 0), (_, 3)]));
+}
+
+/// New notes pay if they can, then old ones, and the account hears if it needs several payments.
+#[test]
+fn a_payment_comes_from_the_notes_that_can_make_it() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let account = st.test_account().unwrap().id();
+    let new = IronwoodFvk(keys(&st).payment_viewing_key().unwrap());
+    let old = IronwoodFvk(st.test_account_orchard().unwrap().clone());
+    st.generate_and_scan_empty_blocks(3);
+    let note = |key: &IronwoodFvk| {
+        let value = Zatoshis::const_from_u64(500_000);
+        FakeCompactOutput::new(key.clone(), AddressType::DefaultExternal, value)
+    };
+    let (tip, _, _) = st.generate_next_block_multi(&[note(&new), note(&old), note(&old)]);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(tip, 1);
+    st.generate_and_scan_empty_blocks(1);
+    let terms = |result: Result<Proposal<_>, _>| result.map(|p| p.terms().clone());
+    let review = |st: &Wallet, amount, key_switch| {
+        let (db, payment) = (st.wallet().db(), paid(st, amount));
+        terms(propose_payment(
+            db,
+            st.network(),
+            account,
+            payment,
+            key_switch,
+            MIN,
+        ))
+    };
+    let most = |st: &Wallet, key_switch| {
+        let (db, to) = (st.wallet().db(), paid(st, 1).recipient_address().clone());
+        terms(propose_max_payment(
+            db,
+            st.network(),
+            account,
+            to,
+            Some(MemoBytes::from_bytes(b"all of it").unwrap()),
+            key_switch,
+            MIN,
+        ))
+        .unwrap()
+    };
+    let is_short = |result: Result<ReviewedTerms, _>| {
+        let why = "Invalid transaction amount or insufficient funds";
+        matches!(result, Err(TransactionError::Invalid(e)) if e == why)
+    };
+    // One new note pays all but the fee of 64,000, and two old ones all but 120,000.
+    for key_switch in [false, true] {
+        let terms = review(&st, 436_000, key_switch).unwrap();
+        assert!(matches!(terms.request(), Request::IronwoodPayment(_)));
+        assert_eq!(terms.key_switch_change(), None);
+    }
+    assert_eq!(most(&st, false).outputs(), [436_000, 0]);
+    assert!(is_short(review(&st, 436_001, false)));
+    let switches = review(&st, 436_001, true).unwrap();
+    assert_eq!(switches.key_switch_change(), Some(443_999));
+    let largest = most(&st, true);
+    assert_eq!(largest.outputs(), [880_000, 0]);
+    assert_eq!(largest.key_switch_change(), Some(0));
+    assert!(matches!(largest.request(), Request::KeySwitchPayment(p) if p.memo().is_some()));
+    // Two payments can send this, one from each.
+    let several = |result| matches!(result, Err(TransactionError::TooManyNotes));
+    assert!(several(review(&st, 880_001, true)));
+    assert!(several(review(&st, 1_316_000, true)));
+    assert!(is_short(review(&st, 1_316_001, true)));
+    assert!(is_short(review(&st, 0, true)));
+}
+
+/// An account that has only old notes can also need several payments.
+#[test]
+fn old_notes_alone_can_need_several_payments() {
+    let st = single_note::funded(Pool::Ironwood, 500_000, 0, 25, false);
+    let account = st.test_account().unwrap().id();
+    let review = |amount| {
+        let (db, payment) = (st.wallet().db(), paid(&st, amount));
+        propose_payment(db, st.network(), account, payment, true, MIN).map(|_| ())
+    };
+    assert!(review(20 * 500_000 - 192_000).is_ok());
+    let result = review(22 * 500_000);
+    assert!(matches!(result, Err(TransactionError::TooManyNotes)));
 }
 
 /// Change too small for an ordinary send still counts after a key switch, and pays for free from

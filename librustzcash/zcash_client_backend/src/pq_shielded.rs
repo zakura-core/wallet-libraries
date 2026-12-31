@@ -60,6 +60,7 @@ use std::{
 use transparent::address::Script;
 use zakura_one_time_ivk::{KeyId, Purpose};
 use zakura_recovery_tree::{Pool, SectionLevel, TreeState};
+use zcash_address::ZcashAddress;
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::hybrid::HybridReceiver;
 use zcash_primitives::transaction::{
@@ -119,7 +120,8 @@ pub enum Error<E = Infallible> {
     NotesWaiting,
     /// The account can send this amount only in several payments, since one spends up to 15 notes,
     /// or 20 old ones, see [`Request::KeySwitch`]. Each can send up to [`largest_payment`], or
-    /// [`largest_key_switch_payment`].
+    /// [`largest_key_switch_payment`]. [`propose_payment`] also returns this if only the two kinds
+    /// of notes together cover the amount.
     TooManyNotes,
     /// Common could not construct a proof.
     Proof(String),
@@ -423,6 +425,14 @@ impl ReviewedTerms {
     pub fn fee(&self) -> u64 {
         self.fee
     }
+    /// What a [`Request::KeySwitchPayment`] moves to the account's switched key, which can be
+    /// zero, or `None` for the other requests.
+    pub fn key_switch_change(&self) -> Option<u64> {
+        let Request::KeySwitchPayment(payment) = &self.request else {
+            return None;
+        };
+        (self.value - self.fee).checked_sub(payment.amount()?.into())
+    }
     /// Shielded output values in order (including zero padding), or the
     /// withdrawal value. Each JoinSplit of a payment lists what it pays and then its change, also
     /// in a key switch that pays. One that only moves notes lists its only note. See
@@ -565,15 +575,32 @@ fn largest_amount(values: &[u64]) -> Option<u64> {
     counts.filter_map(amount).max()
 }
 
-/// Whether notes with these `values`, largest first, cover `amount` only in several payments. One
-/// can send up to `largest` of its notes, and each of several takes the next notes, as many as
-/// one of these `sizes`. For key switches, these are the [`proof_values`] instead.
-fn needs_several_payments(
-    values: &[u64],
-    amount: u64,
-    sizes: &[usize],
-    largest: fn(&[u64]) -> Option<u64>,
-) -> bool {
+/// Computes the most that one transaction can send from notes with these values.
+type Largest = fn(&[u64]) -> Option<u64>;
+
+/// How the notes that `request` holds pay in several transactions: the sizes that each can have, and
+/// the most that one can send. For key switches, both are about the [`proof_values`].
+fn in_turn(request: &Request) -> (&'static [usize], Largest) {
+    match request {
+        // Payments of one JoinSplit each send the most, since they have no least part.
+        Request::IronwoodPayment(_) => (&[JOINSPLIT_NOTES], largest_amount),
+        // Here full ones do, since a second JoinSplit costs less than another transaction. Ones
+        // of one JoinSplit do if the fee leaves the first of two too little to pay its part.
+        Request::KeySwitchPayment(_) => (&[KEY_SWITCH_JOINSPLITS, 1], largest_switched_amount),
+        _ => (&[], |_| None),
+    }
+}
+
+/// Whether notes with these `values`, largest first, cover `amount` only in several payments, see
+/// [`most_in_turn`].
+fn needs_several_payments(values: &[u64], amount: u64, sizes: &[usize], largest: Largest) -> bool {
+    largest(values).unwrap_or(0) < amount && amount <= most_in_turn(values, sizes, largest)
+}
+
+/// The most that several payments send in all from notes with these `values`, largest first. One
+/// can send up to `largest` of its notes, and each takes the next notes, as many as one of these
+/// `sizes`. For key switches, these are the [`proof_values`] instead.
+fn most_in_turn(values: &[u64], sizes: &[usize], largest: Largest) -> u64 {
     // The most that payments send from the notes after each position.
     let mut most = vec![0u64; values.len() + 1];
     for from in (0..values.len()).rev() {
@@ -583,7 +610,7 @@ fn needs_several_payments(
         };
         most[from] = sizes.iter().map(sent).max().unwrap_or(0);
     }
-    largest(values).unwrap_or(0) < amount && amount <= most[0]
+    most[0]
 }
 
 /// The fee and the outputs of a payment of `amount` that spends notes with these `values`. The
@@ -830,19 +857,13 @@ fn select<D: InputSource>(
     if let Some(notes) = choose(request, coins, eligible) {
         return Ok(notes);
     }
-    let several = match request {
-        // Payments of one JoinSplit each send the most, since they have no least part.
-        Request::IronwoodPayment(payment) => payment.amount().is_some_and(|amount| {
-            needs_several_payments(&held, amount.into(), &[JOINSPLIT_NOTES], largest_amount)
-        }),
-        // Here full ones do, since a second JoinSplit costs less than another transaction. Ones
-        // of one JoinSplit do if the fee leaves the first of two too little to pay its part.
-        Request::KeySwitchPayment(payment) => payment.amount().is_some_and(|amount| {
-            let sizes = [KEY_SWITCH_JOINSPLITS, 1];
-            needs_several_payments(&held, amount.into(), &sizes, largest_switched_amount)
-        }),
-        _ => false,
+    let amount = match request {
+        Request::IronwoodPayment(payment) | Request::KeySwitchPayment(payment) => payment.amount(),
+        _ => None,
     };
+    let (sizes, largest) = in_turn(request);
+    let several =
+        amount.is_some_and(|amount| needs_several_payments(&held, amount.into(), sizes, largest));
     Err(match request {
         Request::SaplingWithdrawal(_) | Request::KeySwitch(_) => {
             why_nothing_moves(db, account, old_pools(request), tip, |notes| {
@@ -1143,6 +1164,93 @@ fn check_withdrawal_receiver(
     output.map(|_| ()).ok_or(Error::Invalid(
         "Invalid PQ transparent receiver for this network",
     ))
+}
+
+/// Review a payment from the notes that can make it. Those under the account's switched key pay if
+/// they cover it. Otherwise its old Ironwood notes do if `key_switch` allows that, which moves
+/// their change to the switched key, see [`ReviewedTerms::key_switch_change`]. One transaction
+/// can't spend both, and Orchard notes never pay, see [`Request::KeySwitchPayment`].
+///
+/// Set `key_switch` if the account's signer can approve a key switch. A hybrid address can be paid
+/// only from the switched key. See [`propose`] for the rest.
+pub fn propose_payment<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    payment: Payment,
+    key_switch: bool,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Proposal<A>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    let old_pay = key_switch && old_notes_can_pay(params, &payment).map_err(Error::Invalid)?;
+    let amount = payment.amount();
+    let new = Request::IronwoodPayment(payment.clone());
+    let from_new = propose(db, params, account, new.clone(), confirmations);
+    if !old_pay || !matches!(from_new, Err(Error::Invalid(_) | Error::TooManyNotes)) {
+        return from_new;
+    }
+    let old = Request::KeySwitchPayment(payment);
+    let from_old = propose(db, params, account, old.clone(), confirmations);
+    if !matches!(from_old, Err(Error::Invalid(_))) {
+        return from_old;
+    }
+    let tip = nu9_tip(db, params)?;
+    let mut most = 0;
+    for request in [new, old] {
+        let unlocked = LockedInputPolicy::Exclude;
+        let notes = eligible(db, account, &request, tip, confirmations, &unlocked)?;
+        let (sizes, largest) = in_turn(&request);
+        most += most_in_turn(&taken_in(&request, &notes), sizes, largest);
+    }
+    match amount {
+        _ if most == 0 => from_new,
+        Some(amount) if amount.is_positive() && u64::from(amount) <= most => {
+            Err(Error::TooManyNotes)
+        }
+        _ => Err(Error::Invalid(INSUFFICIENT)),
+    }
+}
+
+/// Whether a [`Request::KeySwitchPayment`] can make this `payment`, or why nothing can.
+fn old_notes_can_pay(params: &impl Parameters, payment: &Payment) -> Result<bool, &'static str> {
+    let to = receiver(params, payment)?;
+    Ok(matches!(to, IronwoodRecipient::Standard(_)))
+}
+
+/// Review the largest payment to `to` with this `memo` that [`propose_payment`] can make now. The
+/// amount is in the [`ReviewedTerms::request`].
+pub fn propose_max_payment<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    account: A,
+    to: ZcashAddress,
+    memo: Option<MemoBytes>,
+    key_switch: bool,
+    confirmations: ConfirmationsPolicy,
+) -> Result<Proposal<A>, Error<E>>
+where
+    D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+    A: Copy,
+{
+    nu9_tip(db, params)?;
+    let nothing = Payment::without_memo(to.clone(), Zatoshis::ZERO);
+    let old_pay = old_notes_can_pay(params, &nothing).map_err(Error::Invalid)?;
+    let mut most = largest_payment(db, account, confirmations)?;
+    if key_switch && old_pay {
+        most = most.max(largest_key_switch_payment(
+            db,
+            params,
+            account,
+            confirmations,
+        )?);
+    }
+    let most = most.ok_or(Error::Invalid(INSUFFICIENT))?;
+    let payment = Payment::new(to, Some(most), memo, None, None, vec![])
+        .map_err(|_| Error::Invalid("The address can't receive a memo"))?;
+    propose_payment(db, params, account, payment, key_switch, confirmations)
 }
 
 /// The largest amount that an [`Request::IronwoodPayment`] can pay now, or `None` if the
