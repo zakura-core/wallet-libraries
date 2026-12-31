@@ -127,8 +127,8 @@ impl<T: Transport> Client<T> {
     /// Looks for the payments that `tags` expects in every block from `first` on that the server
     /// has. `tags` learns from the outputs, so drop it if this fails.
     ///
-    /// It reads the blocks in order. A tag that an output adds is asked for from the span of that
-    /// output on, so a payment to a later address in an earlier span is missed.
+    /// It reads spans in order, revisiting earlier spans for newly watched addresses. Channel
+    /// and change counters advance from the span where they were learned.
     ///
     /// The server decides how much there is to fetch, so limit the time of the whole search and
     /// not only that of each request.
@@ -159,8 +159,34 @@ impl<T: Transport> Client<T> {
         // The search goes on after a bad entry as if its row were empty. If it stopped, a server
         // could put one in a row and see that the wallet read it.
         let mut outputs = vec![];
-        for span in &spans {
-            outputs.extend(self.search(span, first.into(), tags).await?);
+        let mut read = BTreeSet::new();
+        let mut skip = BTreeSet::new();
+        if let Some((earliest, rest)) = spans.split_first() {
+            loop {
+                outputs.extend(
+                    self.search(earliest, first.into(), tags, &skip, &mut read)
+                        .await?,
+                );
+                // The first span already exhausted the addresses it revealed. Only growth
+                // after that can leave an earlier span without a first-payment lookup.
+                let covered = tags.address_lookups();
+                for span in rest {
+                    outputs.extend(
+                        self.search(span, first.into(), tags, &skip, &mut read)
+                            .await?,
+                    );
+                }
+                let addresses = tags.address_lookups();
+                if addresses == covered {
+                    break;
+                }
+                // Backfill only new addresses. If they reveal channels, follow those forward
+                // in this pass too. The table cache avoids repeating queries already made.
+                skip = tags.lookups();
+                for lookup in addresses.difference(&covered) {
+                    skip.remove(lookup);
+                }
+            }
         }
         if let Some(bad) = self.bad.take() {
             // Asking only some tables again would show where the bad entry was.
@@ -195,8 +221,11 @@ impl<T: Transport> Client<T> {
             if earliest.start_height <= first {
                 break;
             }
+            if left == 0 {
+                return Err(Invalid::Malformed("history size").into());
+            }
             let route = format!("/map/chunks/{id}");
-            let chunk = self.get(&route, MAX_MAP_BYTES).await?;
+            let chunk = self.get(&route, left.min(MAX_MAP_BYTES)).await?;
             left = (left.checked_sub(chunk.len())).ok_or(Invalid::Malformed("history size"))?;
             let mut chunk = map.parse_chunk(id, &chunk, earliest)?;
             chunk.append(&mut spans);
@@ -213,6 +242,8 @@ impl<T: Transport> Client<T> {
         span: &Span,
         first: u32,
         tags: &mut TagDiscovery<A>,
+        skip: &BTreeSet<Lookup>,
+        read: &mut BTreeSet<Place>,
     ) -> Result<Vec<TaggedOutput>, Failure<T>> {
         let mut ours = vec![];
         if span.entries_count == 0 {
@@ -224,9 +255,9 @@ impl<T: Transport> Client<T> {
             let route = format!("/spill/{}", hex::encode(span.spill_sha256));
             spilled = span.read_spill(&self.get(&route, span.spill_bytes()).await?)?;
         }
-        let mut read = BTreeSet::new();
         loop {
-            let lookups = tags.lookups();
+            let mut lookups = tags.lookups();
+            lookups.retain(|lookup| !skip.contains(lookup));
             for table in &span.tables {
                 self.ask(span, table, &lookups).await?;
                 self.wrong = self.wrong.or(self.answers[&table.session_id].wrong);
@@ -252,7 +283,11 @@ impl<T: Transport> Client<T> {
                     }
                 }
             }
-            if tags.lookups().is_subset(&lookups) {
+            if tags
+                .lookups()
+                .difference(skip)
+                .all(|lookup| lookups.contains(lookup))
+            {
                 return Ok(ours);
             }
         }

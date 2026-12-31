@@ -275,6 +275,8 @@ struct Host {
     broken: RefCell<Option<String>>,
     /// How many queries wait for a reply.
     open: Cell<usize>,
+    /// Bytes read from older map chunks, including a partially read response.
+    history_bytes: Cell<usize>,
 }
 
 /// Why a request failed.
@@ -289,6 +291,7 @@ impl Host {
             tamper: Cell::new(|_, _| ()),
             broken: RefCell::default(),
             open: Cell::default(),
+            history_bytes: Cell::default(),
         }
     }
 
@@ -330,6 +333,13 @@ impl Transport for &Host {
     async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Self::Error> {
         let route = url.strip_prefix("https://pir.test/discovery/v1").unwrap();
         let file = self.server.borrow().files[route].clone();
+        if route.starts_with("/map/chunks/") {
+            self.history_bytes
+                .set(self.history_bytes.get() + file.len().min(limit));
+            if file.len() > limit {
+                return Err(Unreachable);
+            }
+        }
         self.deliver(url, 0, limit, file)
     }
 
@@ -516,6 +526,65 @@ async fn a_wallet_finds_a_first_and_a_repeated_payment_and_asks_no_more_than_it_
 }
 
 #[tokio::test]
+async fn a_repeat_payment_does_not_reopen_earlier_spans() {
+    let (mut st, first, height, _) = paid_wallet();
+    let second = repeat(&st, &first, 1);
+    let (last, _) = st.generate_next_block_from_tx(1, &second);
+    let full = blocks(&st, height, 2);
+    let start = u32::from(height);
+    let ranges = [
+        (start..=start, slots(&full.0[0])),
+        (start + 1..=start + 1, slots(&full.0[1])),
+    ];
+    let host = Host::new(Server::new([5; 32], full.0[1].hash().0, &ranges));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    let found = find(&mut client, &st, height).await.unwrap();
+    assert_eq!(heights(&found), [height, last]);
+    // Each span needs an initial round and one for the tags its payment reveals.
+    assert_eq!(host.requests()["setup"], 4);
+}
+
+#[tokio::test]
+async fn a_new_address_reopens_earlier_spans_during_restore() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let params = *st.network();
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    // The wallet initially watches 0 through 9. Each payment reveals the previous one.
+    let payments = [20, 10, 9].map(|index| payment_pair(&st, index).0);
+    let heights_paid = payments
+        .each_ref()
+        .map(|tx| st.generate_next_block_from_tx(1, tx).0);
+    let [first, _, last] = heights_paid;
+    st.wallet_mut().update_chain_tip(last).unwrap();
+    let full = blocks(&st, first, 3);
+    let ranges = full
+        .0
+        .iter()
+        .map(|block| {
+            let height = u32::from(block.height());
+            (height..=height, slots(block))
+        })
+        .collect::<Vec<_>>();
+    let host = Host::new(Server::new([5; 32], full.0[2].hash().0, &ranges));
+    let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
+    let found = find(&mut client, &st, first).await.unwrap();
+    assert_eq!(heights(&found), heights_paid);
+    host.requests();
+    let again = find(&mut client, &st, first).await.unwrap();
+    assert_eq!(heights(&again), heights_paid);
+    assert_eq!(host.requests(), counts([("map", 1)]));
+
+    let payloads = SupplementalPayloads::new(found.last, found.outputs);
+    let ordinary = ordinary_blocks(&st, first, 3);
+    let source = payloads.over(&ordinary);
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&params, &source, db, first, &prior, 3).unwrap();
+    assert_eq!(payments.each_ref().map(|tx| receipt_count(&st, tx)), [2; 3]);
+}
+
+#[tokio::test]
 async fn copies_of_a_tag_and_later_chunks_do_not_hide_a_payment() {
     let (st, _, height, _) = paid_wallet();
     let start = u32::from(height);
@@ -658,13 +727,32 @@ async fn a_server_can_not_name_more_history_than_the_limit() {
         chunk.resize(MAX_MAP_BYTES, b' ');
         map["chunk_sha256s"][id as usize] = hex::encode(Sha256::digest(&chunk)).into();
     }
-    let map = serde_json::to_vec(&map).unwrap();
-    server.files.insert("/map".into(), map);
+    server
+        .files
+        .insert("/map".into(), serde_json::to_vec(&map).unwrap());
     let host = Host::new(server);
     let mut client = Client::new(ORIGIN, &host, NETWORK).unwrap();
     let refused = find(&mut client, &st, height).await;
+    // The inline map and exactly sixteen older chunks exhaust the history budget.
+    assert_eq!(host.requests(), counts([("map", 17)]));
+    assert_eq!(host.history_bytes.take(), 64 * 1024 * 1024);
     let reason = Invalid::Malformed("history size");
     assert!(matches!(refused, Err(Error::Invalid(invalid)) if invalid == reason));
+
+    // Leave just one byte for the final request. The transport must stop mid-chunk.
+    {
+        let mut server = host.server.borrow_mut();
+        let chunk = server.files.get_mut("/map/chunks/1").unwrap();
+        chunk.pop();
+        let digest = hex::encode(Sha256::digest(chunk));
+        map["chunk_sha256s"][1] = digest.into();
+        server
+            .files
+            .insert("/map".into(), serde_json::to_vec(&map).unwrap());
+    }
+    let refused = find(&mut client, &st, height).await;
+    assert!(matches!(refused, Err(Error::Transport(Unreachable))));
+    assert_eq!(host.history_bytes.get(), 64 * 1024 * 1024);
 }
 
 #[tokio::test]

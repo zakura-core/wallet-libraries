@@ -5,7 +5,8 @@
 ### Added
 
 - `discovery`, behind the `discovery` feature: finds a wallet's hybrid payments by their tags
-  through a caller-supplied transport, without everyone's payloads.
+  through a caller-supplied transport, without everyone's payloads. It revisits earlier spans for
+  newly watched addresses and limits historical map downloads to 64 MiB per search.
 
 ## [0.3.0-alpha.1] - 2026-12-31
 
