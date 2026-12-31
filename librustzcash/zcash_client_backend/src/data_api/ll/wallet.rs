@@ -1157,19 +1157,13 @@ where
         },
     )?;
 
-    // Ironwood outputs are Orchard-shaped but belong to a distinct pool; store them in the
-    // Ironwood tables rather than misfiling them alongside Orchard notes.
     #[cfg(feature = "orchard")]
-    put_shielded_outputs(
+    put_ironwood_outputs(
         wallet_db,
-        Some(params),
+        params,
         tx_ref,
         funding_account,
-        d_tx.ironwood_outputs(),
-        |_, _| Ok(None),
-        |wallet_db, output, tx_ref, spent_in| {
-            wallet_db.put_received_ironwood_note(output, tx_ref, d_tx.mined_height(), spent_in)
-        },
+        &d_tx,
         |_account_id| {
             #[cfg(feature = "transparent-inputs")]
             gap_update_set.insert((_account_id, TransparentKeyScope::EXTERNAL));
@@ -1233,6 +1227,40 @@ where
     }
 
     Ok(())
+}
+
+/// Stores the Ironwood outputs of `d_tx`, which is stored as `tx_ref`: the notes that the wallet
+/// received, and what `funding_account` sent. Queues no requests.
+///
+/// [`store_decrypted_tx`] calls this. A store also calls it for a transaction that it already has,
+/// once more keys can decrypt it.
+#[cfg(feature = "orchard")]
+pub fn put_ironwood_outputs<DbT, P>(
+    wallet_db: &mut DbT,
+    params: &P,
+    tx_ref: <DbT as LowLevelWalletRead>::TxRef,
+    funding_account: Option<<DbT as LowLevelWalletRead>::AccountId>,
+    d_tx: &DecryptedTransaction<'_, Transaction, <DbT as LowLevelWalletRead>::AccountId>,
+    on_external_account: impl FnMut(<DbT as LowLevelWalletRead>::AccountId),
+) -> Result<(), <DbT as LowLevelWalletRead>::Error>
+where
+    DbT: LowLevelWalletWrite,
+    P: consensus::Parameters,
+{
+    // Ironwood outputs are Orchard-shaped but belong to a distinct pool; store them in the
+    // Ironwood tables rather than misfiling them alongside Orchard notes.
+    put_shielded_outputs(
+        wallet_db,
+        Some(params),
+        tx_ref,
+        funding_account,
+        d_tx.ironwood_outputs(),
+        |_, _| Ok(None),
+        |wallet_db, output, tx_ref, spent_in| {
+            wallet_db.put_received_ironwood_note(output, tx_ref, d_tx.mined_height(), spent_in)
+        },
+        on_external_account,
+    )
 }
 
 pub(crate) fn detect_wallet_transparent_outputs<P, AccountId, E>(

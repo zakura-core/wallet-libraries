@@ -31,8 +31,9 @@ use zcash_client_backend::{
         enhance_pir::EnhancementMode,
         testing::{NoteCommitments, TestFvk, TestRng},
         transparent_ledger::{
+            AccountActivity,
             TransparentLedgerMode::{self, PrivateRequired, Public},
-            TransparentLedgerWrite,
+            TransparentLedgerRead, TransparentLedgerWrite,
         },
     },
     pq_shielded::hybrid_ironwood::{EnhancementError, ViewingKey, WalletHistory, enhance_public},
@@ -446,7 +447,7 @@ struct Seen {
 
 /// The history of both accounts. Transactions are named by where they are mined, since changing the
 /// encryption of a payment changes its ID.
-type History = [Vec<TransactionSummary>; 2];
+type History = [Vec<(TransactionSummary, AccountActivity)>; 2];
 
 /// A wallet with two accounts, and what the test has given it so far.
 struct App {
@@ -933,6 +934,9 @@ impl App {
                 .collect();
             assert_eq!(shown.len(), rows.len(), "a transaction is listed twice");
             assert_eq!(shown, amounts[index], "history of account {index}");
+            let ids: Vec<_> = rows.iter().map(|row| row.txid).collect();
+            let details = db.transaction_history_details(account, &ids).unwrap();
+            let activity = details.into_iter().map(|details| details.activity);
             for row in &mut rows {
                 let (height, place) = places[&row.txid];
                 let mut name = [0; 32];
@@ -942,7 +946,8 @@ impl App {
                 // SQLite row IDs are local.
                 row.transaction_id = 0;
             }
-            rows.sort_by_key(|row| *row.txid.as_ref());
+            let mut rows: Vec<_> = rows.into_iter().zip(activity).collect();
+            rows.sort_by_key(|(row, _)| *row.txid.as_ref());
             rows
         })
     }
@@ -1335,7 +1340,15 @@ impl World {
                     let to = |account| To::new(account, 0, *hybrid);
                     let to = [
                         (to(0), Scope::Internal, total - 800),
-                        (to(2), Scope::External, 0),
+                        // Padding, which nobody can read.
+                        (
+                            To {
+                                damage: true,
+                                ..to(2)
+                            },
+                            Scope::External,
+                            0,
+                        ),
                     ];
                     self.pay_ironwood(spends, 0, to);
                 }
@@ -1518,8 +1531,8 @@ fn a_payment_far_past_the_paid_addresses_needs_the_saved_address_count() {
 }
 
 /// A wallet can download a transaction before it reads the payloads of the block. Once it has both,
-/// it must show the same as a wallet that read the payloads first: a key switch as change rather
-/// than as a payment received, and what each payment sent.
+/// it must show the same as a wallet that read the payloads first: change and a key switch as such
+/// rather than as payments received, and what each payment sent.
 #[test]
 fn a_hybrid_payment_downloaded_before_its_payloads_has_its_history() {
     let scan = || Step::Scan {
@@ -1528,28 +1541,27 @@ fn a_hybrid_payment_downloaded_before_its_payloads_has_its_history() {
         batches: 1_000,
     };
     let pay = Step::PayIronwood {
-        to: [To::new(0, 0, false), To::new(2, 0, false)],
+        to: [To::new(0, 0, false), To::new(1, 0, false)],
         together: false,
         pq_transparent: None,
     };
-    let switch = Step::SwitchKey { hybrid: true };
-    let send_all = Step::Spend {
-        account: 0,
+    let send = |account, change| Step::Spend {
+        account,
         to_own: false,
         hybrid: true,
-        change: None,
+        change,
         together: false,
     };
-    // Reads the notes before they are spent, then the spends, then downloads both.
-    let download = Step::Deliver { bodies: 100 };
+    // Reads the notes before they are spent, then the spends, then downloads those.
     let steps = vec![
         Step::PayMixed,
         pay,
         scan(),
-        switch,
-        send_all,
+        send(0, Some(true)),
+        Step::SwitchKey { hybrid: true },
+        send(1, None),
         scan(),
-        download,
+        Step::Deliver { bodies: 100 },
     ];
     futures::executor::block_on(check_case(&Case { seed: 0, steps }));
 }
