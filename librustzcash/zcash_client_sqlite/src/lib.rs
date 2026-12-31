@@ -3929,6 +3929,37 @@ fn keep_known_payloads(
     Ok(())
 }
 
+/// Replaces the payloads that a scan saved for a transaction by those of the transaction itself.
+/// One that a server supplied can be wrong, and only the ID of the transaction shows that.
+#[cfg(feature = "orchard")]
+fn correct_known_payloads(
+    conn: &rusqlite::Transaction<'_>,
+    full: &Transaction,
+) -> Result<(), SqliteClientError> {
+    use prost::Message;
+    use rusqlite::OptionalExtension;
+    use zcash_client_backend::pq_shielded::hybrid_ironwood::take_payloads;
+    let id = full.txid();
+    let saved = conn
+        .prepare_cached("SELECT compact FROM hybrid_compact_transactions WHERE txid = ?1")?
+        .query_row([id.as_ref()], |row| row.get::<_, Vec<u8>>(0))
+        .optional()?;
+    let Some(saved) = saved else {
+        return Ok(());
+    };
+    let mut compact = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*saved)
+        .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+    take_payloads(&mut compact, full);
+    let corrected = compact.encode_to_vec();
+    if corrected != saved {
+        conn.execute(
+            "UPDATE hybrid_compact_transactions SET compact = ?2 WHERE txid = ?1",
+            rusqlite::params![id.as_ref(), corrected],
+        )?;
+    }
+    Ok(())
+}
+
 impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P, CL, R> {
     /// Records `key` as the switched Ironwood viewing key of `account`, see
     /// [`WalletRead::get_switched_ironwood_keys`]. The blocks from NU9 on that the wallet has
@@ -4125,6 +4156,26 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             .collect();
         #[cfg(feature = "orchard")]
         let journal = wallet::one_time_ivk::journal::collect(&blocks);
+        #[cfg(feature = "orchard")]
+        let new_notes = {
+            let mut known = self.conn.0.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM ironwood_received_notes WHERE nf = ?1)",
+            )?;
+            let mut new = vec![];
+            let txs = blocks.iter().flat_map(|block| block.transactions());
+            for nf in txs
+                .flat_map(|tx| tx.ironwood_outputs())
+                .filter_map(|o| o.nf())
+            {
+                let nf = nf.to_bytes();
+                if !known.query_row([nf], |row| row.get::<_, bool>(0))? {
+                    new.push(nf);
+                }
+            }
+            new
+        };
+        #[cfg(feature = "orchard")]
+        let end = blocks.last().map(|block| block.height() + 1);
         // A refund memo stored before its block, or mined again by a reorg's replacement
         // chain, is accepted once these blocks are stored.
         #[cfg(feature = "orchard")]
@@ -4160,6 +4211,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             if !covered {
                 keep_known_payloads(self.conn.0, hash, &mut tx)?;
             }
+            if let Some(full) = self.get_transaction(txid)? {
+                zcash_client_backend::pq_shielded::hybrid_ironwood::take_payloads(&mut tx, &full);
+            }
             let bytes = prost::Message::encode_to_vec(&tx);
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",
@@ -4176,6 +4230,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         )?;
         #[cfg(feature = "orchard")]
         wallet::one_time_ivk::journal::record(self.conn.0, &self.transparent_pir_session, journal)?;
+        #[cfg(feature = "orchard")]
+        if let Some(end) = end {
+            wallet::scanning::rescan_for_spends_of_late_notes(self.conn.0, &new_notes, end)?;
+        }
         #[cfg(feature = "orchard")]
         {
             let sessions = self.one_time_sessions();
@@ -4527,6 +4585,8 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         }
         #[cfg(feature = "orchard")]
         let txid = d_tx.tx().txid();
+        #[cfg(feature = "orchard")]
+        correct_known_payloads(self.conn.0, d_tx.tx())?;
         store_decrypted_tx(
             self,
             &self.params.clone(),
