@@ -1763,17 +1763,37 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         account: AccountUuid,
         count: u32,
     ) -> Result<(), Self::Error> {
-        let changed = self.conn.borrow().execute(
-            "UPDATE switched_ironwood_keys SET hybrid_address_count = MAX(hybrid_address_count, ?2)
-             WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)",
-            rusqlite::params![account.0, count],
-        )?;
-        if changed != 1 {
-            return Err(SqliteClientError::CorruptedData(
-                "Missing switched account".into(),
-            ));
-        }
-        Ok(())
+        wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
+            let raised = conn.execute(
+                "UPDATE switched_ironwood_keys SET hybrid_address_count = ?2
+                 WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)
+                 AND hybrid_address_count < ?2",
+                rusqlite::params![account.0, count],
+            )?;
+            if raised == 1 {
+                // A note can be spent once every block above it is read. These hold the newest
+                // notes, so they must not wait for the rest of a restore. Each raise reads them
+                // again, so an app that needs many addresses should raise the count once.
+                return wallet::scanning::rescan_above_unread_block(
+                    conn,
+                    &self.params,
+                    None,
+                    ScanPriority::ChainTip,
+                );
+            }
+            let known: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM switched_ironwood_keys
+                 WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1))",
+                [account.0],
+                |row| row.get(0),
+            )?;
+            if !known {
+                return Err(SqliteClientError::CorruptedData(
+                    "Missing switched account".into(),
+                ));
+            }
+            Ok(())
+        })
     }
 }
 
