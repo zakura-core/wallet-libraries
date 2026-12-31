@@ -9524,6 +9524,151 @@ mod tests {
         assert_eq!(st.wallet_mut().truncate_to_height(b + 3).unwrap(), b - 1);
     }
 
+    /// Returns the Sapling viewing key of someone other than the test wallet.
+    fn stranger_sapling_fvk() -> sapling::zip32::DiversifiableFullViewingKey {
+        ExtendedSpendingKey::master(&[7; 32]).to_diversifiable_full_viewing_key()
+    }
+
+    /// Mines `count` blocks that each pay `recipient`. Returns the chain state after each.
+    fn mine_paying<F: TestFvk>(
+        st: &mut TestState<BlockCache, crate::testing::db::TestDb, LocalNetwork>,
+        recipient: &F,
+        count: usize,
+    ) -> Vec<ChainState> {
+        (0..count)
+            .map(|_| {
+                let value = Zatoshis::const_from_u64(10_000);
+                st.generate_next_block(recipient, AddressType::DefaultExternal, value);
+                st.latest_cached_block().unwrap().chain_state().clone()
+            })
+            .collect()
+    }
+
+    /// Replaces the blocks above `fork` with two others that pay `recipient`, and scans those
+    /// from the first one that the wallet hasn't scanned.
+    fn follow_fork<F: TestFvk>(
+        st: &mut TestState<BlockCache, crate::testing::db::TestDb, LocalNetwork>,
+        recipient: &F,
+        fork: BlockHeight,
+        first_unscanned: BlockHeight,
+    ) {
+        // The wallet has already been rewound, so this only drops the replaced blocks.
+        st.truncate_to_height(fork);
+        mine_paying(st, recipient, 2);
+        let tip = fork + 2;
+        st.scan_cached_blocks(first_unscanned, (tip + 1 - first_unscanned) as usize);
+        assert_eq!(max_block_height(st.wallet().conn()), Some(tip));
+    }
+
+    /// Runs `check` for payments to someone else in each shielded pool.
+    macro_rules! for_each_pool {
+        ($check:ident) => {
+            $check(stranger_sapling_fvk());
+            #[cfg(feature = "orchard")]
+            $check(stranger_orchard_fvk());
+            #[cfg(feature = "orchard")]
+            $check(IronwoodFvk(stranger_orchard_fvk()));
+        };
+    }
+
+    /// A wallet that has scanned only the newest block is rewound to a block before it. That
+    /// removes every scanned block, and the note commitment trees must go back as well, or the
+    /// wallet can't scan the blocks that replace the old ones.
+    #[test]
+    fn truncate_to_chain_state_below_all_scanned_blocks_truncates_trees() {
+        fn check<F: TestFvk>(stranger: F) {
+            let mut st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_account_from_sapling_activation(BlockHash([0; 32]))
+                .build();
+            let b = st.sapling_activation_height();
+            let states = mine_paying(&mut st, &stranger, 3);
+            st.scan_cached_blocks(b + 2, 1);
+            assert_eq!(
+                sapling_checkpoint_heights(st.wallet().conn()),
+                vec![b + 1, b + 2]
+            );
+
+            st.wallet_mut()
+                .truncate_to_chain_state(states[0].clone())
+                .unwrap();
+            assert_eq!(max_block_height(st.wallet().conn()), None);
+            assert_eq!(sapling_checkpoint_heights(st.wallet().conn()), vec![b]);
+
+            follow_fork(&mut st, &stranger, b, b + 1);
+        }
+        for_each_pool!(check);
+    }
+
+    /// Builds a wallet that has scanned only its first block, `b`, while its note commitment
+    /// trees also have the state after `b + 2`. It scanned `b + 3` first, which a rewind removed.
+    /// Returns the wallet, `b` and the chain state after `b + 1`.
+    fn wallet_with_trees_above_scanned_blocks<F: TestFvk>(
+        stranger: &F,
+    ) -> (
+        TestState<BlockCache, crate::testing::db::TestDb, LocalNetwork>,
+        BlockHeight,
+        ChainState,
+    ) {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let b = st.sapling_activation_height();
+        let states = mine_paying(&mut st, stranger, 4);
+        st.scan_cached_blocks(b + 3, 1);
+        assert_eq!(st.wallet_mut().truncate_to_height(b + 2).unwrap(), b + 2);
+        st.scan_cached_blocks(b, 1);
+
+        assert_eq!(max_block_height(st.wallet().conn()), Some(b));
+        assert_eq!(
+            sapling_checkpoint_heights(st.wallet().conn()),
+            vec![b - 1, b, b + 2]
+        );
+        (st, b, states[1].clone())
+    }
+
+    /// The note commitment trees can reach above the last scanned block. A rewind to between the
+    /// two must truncate them, or the wallet can't scan the blocks that replace the old ones.
+    #[test]
+    fn truncate_to_height_above_all_scanned_blocks_truncates_trees() {
+        fn check<F: TestFvk>(stranger: F) {
+            let (mut st, b, _) = wallet_with_trees_above_scanned_blocks(&stranger);
+
+            // Only `b` has both a scanned block and a checkpoint.
+            assert_eq!(st.wallet_mut().truncate_to_height(b + 1).unwrap(), b);
+            assert_eq!(max_block_height(st.wallet().conn()), Some(b));
+            assert_eq!(
+                sapling_checkpoint_heights(st.wallet().conn()),
+                vec![b - 1, b]
+            );
+
+            follow_fork(&mut st, &stranger, b, b + 1);
+        }
+        for_each_pool!(check);
+    }
+
+    /// The same as [`truncate_to_height_above_all_scanned_blocks_truncates_trees`], but going back
+    /// to exactly `b + 1` by its chain state.
+    #[test]
+    fn truncate_to_chain_state_above_all_scanned_blocks_truncates_trees() {
+        fn check<F: TestFvk>(stranger: F) {
+            let (mut st, b, state) = wallet_with_trees_above_scanned_blocks(&stranger);
+
+            st.wallet_mut().truncate_to_chain_state(state).unwrap();
+            assert_eq!(max_block_height(st.wallet().conn()), Some(b));
+            assert_eq!(
+                sapling_checkpoint_heights(st.wallet().conn()),
+                vec![b - 1, b, b + 1]
+            );
+
+            follow_fork(&mut st, &stranger, b + 1, b + 1);
+        }
+        for_each_pool!(check);
+    }
+
     /// The name of the received-note table for a pool, written out rather than derived from
     /// `table_constants`, so that these tests do not assert through the same mapping the code
     /// under test uses.
