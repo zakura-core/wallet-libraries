@@ -453,7 +453,7 @@ struct App {
     st: Wallet,
     accounts: [AccountUuid; 2],
     transparent: [TransparentAddress; 2],
-    /// Whether the last scan of each block had its payloads.
+    /// Whether it has read each block with its payloads, since it last had to read it again.
     scanned: BTreeMap<u32, bool>,
     /// The last block whose notes its trees may hold, which can be past all that it has read.
     trees_end: u32,
@@ -535,12 +535,8 @@ impl App {
         self.scanned.len() == chain.blocks.len() && self.wanted().is_empty()
     }
 
-    fn first_without_payloads(&self) -> Option<u32> {
-        let mut without = self
-            .scanned
-            .iter()
-            .filter(|(height, had)| **height >= NU9 && !**had);
-        without.next().map(|(height, _)| *height)
+    fn has_all_payloads(&self) -> bool {
+        self.scanned.range(NU9..).all(|(_, had)| *had)
     }
 
     /// Reads at most this many ranges of the blocks that the wallet asks for.
@@ -585,30 +581,26 @@ impl App {
                     .for_each(|tx| tx.ironwood_opaque_payloads.clear());
             }
         }
+        let wanted = self.wanted();
         let network = *self.st.network();
         let db = self.st.wallet_mut().db_mut();
         let (from, count) = (heights.start.into(), range.len());
         scan_cached_blocks(&network, &source, db, from, &range[0].before, count).unwrap();
         self.trees_end = self.trees_end.max(heights.end - 1);
-        self.scanned
-            .extend(heights.map(|height| (height, payloads)));
+        for height in heights {
+            let had = self.scanned.get(&height) == Some(&true) && !wanted.contains(&height);
+            self.scanned.insert(height, had || payloads);
+        }
     }
 
-    /// Answers the wallet's requests for full transactions until `limit` of them were sent, or
-    /// until it asks for one with a note that it has not found yet. It would never show the memo
-    /// of that note, see `a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo`.
-    async fn deliver(&mut self, chain: &Chain, bodies: &Bodies, limit: usize) {
+    /// Answers the wallet's requests for full transactions until `limit` of them were sent.
+    async fn deliver(&mut self, bodies: &Bodies, limit: usize) {
         let network = *self.st.network();
-        let notes = self.notes();
-        let too_early: HashSet<_> = (chain.txs().flat_map(|(_, tx)| tx.ids()))
-            .filter(|(id, coin)| coin.kind.pool().is_some() && !notes.contains_key(id))
-            .map(|(id, _)| id.0)
-            .collect();
         let sent = std::cell::RefCell::new(vec![]);
         // Each pass ends with nothing to do, the limit, or a transaction that nobody has.
         for _ in 0..200 {
             let fetch = async |id, _| {
-                if sent.borrow().len() == limit || too_early.contains(&id) {
+                if sent.borrow().len() == limit {
                     return Err(None);
                 }
                 let tx = bodies.get(&id).ok_or(Some(id))?;
@@ -812,7 +804,7 @@ impl App {
         }
 
         let up_to_date = self.up_to_date(chain);
-        let all_payloads = self.first_without_payloads().is_none();
+        let all_payloads = self.has_all_payloads();
         for (index, account) in self.accounts.into_iter().enumerate() {
             let sent: HashSet<_> = (chain.txs())
                 .filter(|(height, tx)| {
@@ -882,17 +874,24 @@ impl App {
         }
     }
 
+    /// Has the wallet ask again for the blocks that it read without payloads.
+    fn turn_on_payloads(&mut self) {
+        let db = self.st.wallet_mut();
+        db.queue_blocks_without_payloads().unwrap();
+    }
+
     /// Reads everything and checks it.
     async fn catch_up(&mut self, world: (&Chain, &Bodies), order: Order, rng: &mut TestRng) {
         let (chain, bodies) = world;
         let tip = chain.height().into();
         self.st.wallet_mut().update_chain_tip(tip).unwrap();
+        self.turn_on_payloads();
         self.scan(chain, order, true, 1_000, rng);
         assert!(self.up_to_date(chain), "still wants {:?}", self.wanted());
         self.receive_records(chain);
         // Not ready to send yet if it has spent anything, whatever the order it read that in.
         self.check(chain, tip.into());
-        self.deliver(chain, bodies, usize::MAX).await;
+        self.deliver(bodies, usize::MAX).await;
         self.check(chain, tip.into());
         for account in self.accounts {
             assert!(self.can_send(account), "has everything but can't send");
@@ -1291,17 +1290,6 @@ impl World {
         self.forgotten_at = old_tip + FORGOTTEN;
     }
 
-    /// Reads again every block that the wallet read without payloads. It doesn't ask for them
-    /// itself, so an app has to rewind.
-    fn rewind_to_missing_payloads(&mut self) {
-        if let Some(height) = self.app.first_without_payloads() {
-            let before = &self.chain.blocks[(height - ACTIVATION) as usize].before;
-            self.app.rewind(before, &mut self.scan_rng);
-            let tip = self.chain.height().into();
-            self.app.st.wallet_mut().update_chain_tip(tip).unwrap();
-        }
-    }
-
     async fn run(&mut self, step: &Step) {
         self.step += 1;
         let together = match step {
@@ -1393,7 +1381,7 @@ impl World {
             Step::Rewind { blocks, keep } => self.reorganize(*blocks, *keep),
             Step::Restart => self.app.restart(),
             Step::Deliver { bodies } => {
-                self.app.deliver(&self.chain, &self.bodies, *bodies).await;
+                self.app.deliver(&self.bodies, *bodies).await;
             }
             Step::Scan {
                 order,
@@ -1401,7 +1389,7 @@ impl World {
                 batches,
             } => {
                 if *payloads {
-                    self.rewind_to_missing_payloads();
+                    self.app.turn_on_payloads();
                 }
                 self.app
                     .scan(&self.chain, *order, *payloads, *batches, &mut self.scan_rng);
@@ -1420,7 +1408,6 @@ impl World {
         }
         self.mine_waiting();
         self.mine_through(self.forgotten_at);
-        self.rewind_to_missing_payloads();
         let world = (&self.chain, &self.bodies);
         self.app
             .catch_up(world, Order::Random, &mut self.scan_rng)
@@ -1548,7 +1535,6 @@ fn a_payment_far_past_the_paid_addresses_needs_the_saved_address_count() {
 /// A restore that reads the newest blocks first can download a transaction for its ordinary note
 /// before it knows the hybrid address that the other output pays. It must still show both memos.
 #[test]
-#[ignore = "a stored transaction is never read again for a note found later, which needs a fix"]
 fn a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo() {
     let mut world = World::new(0, false);
     world.issued[0] = 16;
@@ -1567,11 +1553,10 @@ fn a_hybrid_note_found_after_its_transaction_was_downloaded_has_its_memo() {
     db.update_chain_tip(tip.into()).unwrap();
     restored.scan_blocks(&world.chain, tip..tip + 1, true);
     assert!(!restored.notes().contains_key(&paid[0]));
-    futures::executor::block_on(restored.deliver(&Chain::new(), &world.bodies, usize::MAX));
+    futures::executor::block_on(restored.deliver(&world.bodies, usize::MAX));
     let rng = &mut world.scan_rng;
     restored.scan(&world.chain, Order::NewestFirst, true, 1_000, rng);
     assert!(restored.up_to_date(&world.chain));
-    futures::executor::block_on(restored.deliver(&Chain::new(), &world.bodies, usize::MAX));
     for id in paid {
         assert!(restored.notes().contains_key(&id), "{id:?}");
         assert!(restored.memo(&id).is_some(), "{id:?} has no memo");
@@ -1631,7 +1616,6 @@ fn a_rewind_above_all_blocks_read_forgets_later_notes() {
 
 /// A wallet that starts to download payloads must look again at the blocks it read without them.
 #[test]
-#[ignore = "blocks read without payloads are never asked for again, which a later change fixes"]
 fn downloading_payloads_later_finds_earlier_hybrid_payments() {
     let mut world = World::new(0, false);
     let paid = pay_address(&mut world, 0);
@@ -1643,11 +1627,7 @@ fn downloading_payloads_later_finds_earlier_hybrid_payments() {
     } = &mut world;
     app.scan(chain, Order::OldestFirst, false, 1_000, scan_rng);
     assert!(!app.notes().contains_key(&paid));
-    chain.mine(vec![], scan_rng);
-    app.st
-        .wallet_mut()
-        .update_chain_tip(chain.height().into())
-        .unwrap();
+    app.turn_on_payloads();
     app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
     assert!(app.notes().contains_key(&paid));
 }
