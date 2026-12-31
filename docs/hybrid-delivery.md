@@ -140,9 +140,11 @@ sequential window of 10 unused addresses. Each additional address needs its own
 ML-KEM key pair. Arbitrary sparse indices outside that window
 are not automatically discovered. A wallet may read blocks in any order: when it finds a
 new address, or the app issues one, it reads again what an unread earlier payment could
-bring within reach, so it finds what reading in chain order would. Notes in blocks that it
-reads again can be spent once it has done so. Watch-list positions are local to a wallet
-and never enter the key schedule. Channel and change counters remain 64-bit integers.
+bring within reach, so it finds what reading in chain order would. A note can be spent once
+every block above it is read. So after the app issues an address, those blocks come before
+older history. After a payment reveals one they come last, since a restore can find many
+addresses and would read its newest blocks as many times. Watch-list positions are local to
+a wallet and never enter the key schedule. Channel and change counters remain 64-bit integers.
 
 Use `WalletScanner::issue_address` to save the highest issued index plus one in the
 wallet before sharing the address. A payment at index 9 opens index 10, but a

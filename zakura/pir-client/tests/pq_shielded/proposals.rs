@@ -12,7 +12,10 @@ use zakura_pir_client::recovery_witness::{Leaf, Pool, TreeState};
 use zcash_client_backend::{
     data_api::{
         Account, WalletRead, WalletWrite,
-        testing::{AddressType, FakeCompactOutput, IronwoodFvk, TestBuilder, TestState},
+        chain::ChainState,
+        testing::{
+            AddressType, FakeCompactOutput, InitialChainState, IronwoodFvk, TestBuilder, TestState,
+        },
         wallet::{ConfirmationTier, ConfirmationsPolicy},
     },
     pq_shielded::{
@@ -102,11 +105,16 @@ fn wallet() -> Wallet {
 }
 
 fn wallet_with_factory(factory: TestDbFactory) -> Wallet {
-    wallet_before_nu9(factory, 3)
+    wallet_before_nu9(factory, 3, chain_start())
 }
 
-/// A wallet that starts this many blocks before NU9.
-fn wallet_before_nu9(factory: TestDbFactory, blocks: u32) -> Wallet {
+/// The chain just before the first block of a test wallet, with empty trees.
+fn chain_start() -> ChainState {
+    ChainState::empty((ACTIVATION - 1).into(), BlockHash([0; 32]))
+}
+
+/// A wallet that starts after `start`, this many blocks before NU9.
+fn wallet_before_nu9(factory: TestDbFactory, blocks: u32, start: ChainState) -> Wallet {
     let activation = Some(BlockHeight::from_u32(ACTIVATION));
     TestBuilder::new()
         .with_network(LocalNetwork {
@@ -117,7 +125,12 @@ fn wallet_before_nu9(factory: TestDbFactory, blocks: u32) -> Wallet {
         })
         .with_data_store_factory(factory)
         .with_block_cache(BlockCache::new())
-        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .with_initial_chain_state(|_, _| InitialChainState {
+            chain_state: start,
+            prior_sapling_roots: vec![],
+            prior_orchard_roots: vec![],
+        })
+        .with_account_having_current_birthday()
         .build()
 }
 

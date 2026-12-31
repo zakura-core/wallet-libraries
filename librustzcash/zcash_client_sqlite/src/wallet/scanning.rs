@@ -100,12 +100,17 @@ pub(crate) fn suggest_scan_ranges(
 pub(super) fn queue_hybrid_rescan(
     conn: &rusqlite::Connection,
     range: Range<BlockHeight>,
+    priority: ScanPriority,
 ) -> Result<(), SqliteClientError> {
     conn.execute(
         "DELETE FROM hybrid_scanned_blocks WHERE height >= ?1 AND height < ?2",
         [u32::from(range.start), u32::from(range.end)],
     )?;
-    super::one_time_ivk::queue_rescan(conn, range)
+    if range.is_empty() {
+        return Ok(());
+    }
+    let entry = ScanRange::from_parts(range.clone(), priority);
+    replace_queue_entries(conn, &range, std::iter::once(entry), true)
 }
 
 /// Reopen the blocks that some account's hybrid payments could be in, but that were scanned
@@ -118,7 +123,7 @@ pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
     let Some(start) = first_hybrid_height(conn, params)? else {
         return Ok(());
     };
-    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, start)?)
+    queue_hybrid_rescans(conn, &blocks_without_payloads(conn, start)?, Historic)
 }
 
 /// Reopens the blocks at `heights`, which are in order.
@@ -126,10 +131,11 @@ pub(crate) fn queue_blocks_without_payloads<P: consensus::Parameters>(
 fn queue_hybrid_rescans(
     conn: &rusqlite::Connection,
     heights: &[u32],
+    priority: ScanPriority,
 ) -> Result<(), SqliteClientError> {
     for run in heights.chunk_by(|height, next| height + 1 == *next) {
         let (first, last) = (run[0], run[run.len() - 1]);
-        queue_hybrid_rescan(conn, first.into()..BlockHeight::from(last) + 1)?;
+        queue_hybrid_rescan(conn, first.into()..BlockHeight::from(last) + 1, priority)?;
     }
     Ok(())
 }
@@ -177,6 +183,9 @@ fn blocks_without_payloads(
 /// All blocks after the batch were read with fewer addresses. So were those before it, but they
 /// matter only above a block that the wallet has yet to read, as [`rescan_above_unread_block`]
 /// says.
+///
+/// They wait behind older history. A restore can find many addresses one by one, and reading its
+/// newest blocks first after each would download them as many times.
 #[cfg(feature = "orchard")]
 pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
     conn: &rusqlite::Transaction<'_>,
@@ -184,12 +193,12 @@ pub(crate) fn rescan_after_address_discovery<P: consensus::Parameters>(
     batch: Range<BlockHeight>,
 ) -> Result<(), SqliteClientError> {
     let ranges = suggest_scan_ranges(conn, Scanned)?;
-    rescan_above_unread_block(conn, params, Some(batch.start))?;
+    rescan_above_unread_block(conn, params, Some(batch.start), Historic)?;
     for range in ranges {
         if range.priority() == Scanned
             && let Some(later) = range.truncate_start(batch.end)
         {
-            queue_hybrid_rescan(conn, later.block_range().clone())?;
+            queue_hybrid_rescan(conn, later.block_range().clone(), Historic)?;
         }
     }
     Ok(())
@@ -206,6 +215,7 @@ pub(crate) fn rescan_above_unread_block<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
     end: Option<BlockHeight>,
+    priority: ScanPriority,
 ) -> Result<(), SqliteClientError> {
     let Some(start) = first_hybrid_height(conn, params)? else {
         return Ok(());
@@ -239,7 +249,7 @@ pub(crate) fn rescan_above_unread_block<P: consensus::Parameters>(
             |row| row.get(0),
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    queue_hybrid_rescans(conn, &heights)
+    queue_hybrid_rescans(conn, &heights, priority)
 }
 
 pub(crate) fn insert_queue_entries<'a>(

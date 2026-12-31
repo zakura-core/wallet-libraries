@@ -1771,7 +1771,14 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
                 rusqlite::params![account.0, count],
             )?;
             if raised == 1 {
-                return wallet::scanning::rescan_above_unread_block(conn, &self.params, None);
+                // A note can be spent once every block above it is read. These hold the newest
+                // notes, so they must not wait for the rest of a restore.
+                return wallet::scanning::rescan_above_unread_block(
+                    conn,
+                    &self.params,
+                    None,
+                    ScanPriority::ChainTip,
+                );
             }
             let known: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM switched_ironwood_keys
