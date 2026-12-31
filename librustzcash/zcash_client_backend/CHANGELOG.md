@@ -12,6 +12,9 @@ and this library adheres to Rust's notion of
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
+- `HybridAddressStore::retain_hybrid_addresses` must queue again the scanned blocks above the lowest
+  unread one when it raises the count. Custom stores must do the same.
+
 - A scan that finds a payment to a new hybrid address tries the whole range again with the
   addresses it now watches, so it no longer misses an earlier payment in the range.
 
@@ -134,6 +137,11 @@ and this library adheres to Rust's notion of
   `SpendingKeys::approve` signs it, `Unsigned::prove` adds the proofs and
   `Proven::store` saves it. `Proposal::locked_by` keeps the inputs for whoever
   locked them. A proposal now outlives new blocks.
+- `pq_shielded::Spendable::Checked` lets a key switch spend notes that the caller
+  has checked itself, for a wallet that skips blocks. `propose` and
+  `largest_key_switch_payment` take it in place of a `ConfirmationsPolicy`.
+  `Proposal::unreadable_by_sender` keeps what a transaction pays from anyone who
+  has the keys of the account.
 - Keystone approval of the key switches and payments in `pq_shielded`, by QR
   code. `pq_shielded::draft` builds the transaction, and
   `Draft::keystone_request` and `Draft::read_keystone_approval` get the device's

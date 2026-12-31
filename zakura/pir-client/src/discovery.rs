@@ -30,12 +30,14 @@ use zcash_protocol::consensus::BlockHeight;
 /// How many queries a wallet makes at least for each table, and a multiple of which it always
 /// makes. A new account watches 30 tags.
 pub const BATCH: usize = 32;
-/// How many requests are open at a time.
-const REQUESTS: usize = 8;
+/// How many requests are open at a time. A server answers no more than this for one client and
+/// refuses the others.
+const REQUESTS: usize = 4;
 
 /// Hosts supply their route policy, cancellation and timeout for every request. Enforce `limit`
 /// while streaming and reject responses other than success. Do not follow redirects or retry in
-/// cleartext.
+/// cleartext. A busy server refuses a query with status 429: wait and send it again, since one
+/// failed request ends the search.
 #[allow(async_fn_in_trait)]
 pub trait Transport {
     /// Why a request failed.
