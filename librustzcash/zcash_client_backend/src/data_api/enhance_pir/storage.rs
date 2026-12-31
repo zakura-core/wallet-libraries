@@ -12,9 +12,9 @@ use crate::data_api::Account;
 use incrementalmerkletree::Position;
 use orchard::{
     Address,
-    keys::PreparedIncomingViewingKey,
-    note::{ExtractedNoteCommitment, Note, NoteVersion, Nullifier},
-    note_encryption::{CompactAction, IronwoodDomain},
+    keys::{FullViewingKey, PreparedIncomingViewingKey},
+    note::{ExtractedNoteCommitment, Note, NoteVersion, Nullifier, Rho},
+    note_encryption::{CompactAction, IronwoodDomain, JoinSplitOutput},
     value::ValueCommitment,
 };
 use zcash_note_encryption::{EphemeralKeyBytes, ShieldedOutput, try_output_recovery_with_ovk};
@@ -76,7 +76,8 @@ pub enum IronwoodOutgoingResult<AccountId> {
         value: Zatoshis,
         memo: MemoBytes,
     },
-    /// The request identity matches, but outgoing recovery did not succeed.
+    /// The request identity matches, but outgoing recovery did not succeed, or the output only
+    /// fills a JoinSplit.
     NotRecoverable,
 }
 
@@ -218,6 +219,18 @@ pub trait EnhancePirStorage {
 
     /// Loads viewing keys from the same storage snapshot as the pending context.
     fn get_account(&self, id: Self::AccountId) -> Result<Option<Self::Account>, Self::Error>;
+
+    /// The account's key in [`WalletRead::get_switched_ironwood_keys`], from the same snapshot.
+    /// Without it, payments that the key sent are not recovered.
+    ///
+    /// [`WalletRead::get_switched_ironwood_keys`]: crate::data_api::WalletRead::get_switched_ironwood_keys
+    fn get_switched_ironwood_key(
+        &self,
+        _id: Self::AccountId,
+    ) -> Result<Option<FullViewingKey>, Self::Error> {
+        Ok(None)
+    }
+
     /// Returns authentication context for an unresolved position.
     fn pending_ironwood_memo(
         &self,
@@ -435,7 +448,13 @@ fn validate_record<DbT: EnhancePirStorage>(
                 let Some(fvk) = account.ufvk().and_then(|k| k.orchard()) else {
                     continue;
                 };
-                if let Some((note, recipient, memo)) = recover_outgoing(fvk, &pending, record) {
+                let mut sent = recover_outgoing(fvk, &pending, record);
+                // Only a JoinSplit can spend the notes of a switched key.
+                if sent.is_none() && is_joinsplit(record) {
+                    sent = (db.get_switched_ironwood_key(account_id)?)
+                        .and_then(|fvk| recover_outgoing(&fvk, &pending, record));
+                }
+                if let Some((note, recipient, memo)) = sent {
                     if recovered.is_some() {
                         return Ok(Err(EnhancePirStoreResult::Rejected));
                     }
@@ -508,13 +527,33 @@ fn decrypt_memo<AccountId>(
     Some(MemoBytes::from_bytes(&memo).expect("note decryption returns exactly 512 bytes"))
 }
 
+/// Whether the record is of a JoinSplit output, which has no value commitment. The server puts
+/// zeros there. If it lies, recovery fails, as with any other wrong value.
+fn is_joinsplit(record: &EnhanceRecord) -> bool {
+    *record.cv_net() == [0; 32]
+}
+
+/// Decrypts an output that the holder of `fvk` sent. Like whole-transaction decryption, it leaves
+/// out the empty outputs that fill a JoinSplit, which paid nobody.
 fn recover_outgoing<AccountId>(
-    fvk: &orchard::keys::FullViewingKey,
+    fvk: &FullViewingKey,
     pending: &PendingIronwoodOutgoing<AccountId>,
     record: &EnhanceRecord,
 ) -> Option<(Note, Address, [u8; 512])> {
-    let nullifier = Option::from(Nullifier::from_bytes(&pending.nullifier))?;
     let cmx = Option::from(ExtractedNoteCommitment::from_bytes(&pending.cmx))?;
+    if is_joinsplit(record) {
+        let output = JoinSplitOutput::from_parts(
+            cmx,
+            EphemeralKeyBytes(pending.ephemeral_key),
+            stitched_enc_ciphertext(&pending.compact_ciphertext, record),
+            *record.out_ciphertext(),
+        );
+        let rho = Option::from(Rho::from_bytes(&pending.nullifier))?;
+        return (output.recover(&fvk.to_ovk(Scope::External), rho)).filter(|(note, _, memo)| {
+            note.value().inner() != 0 || memo != MemoBytes::empty().as_array()
+        });
+    }
+    let nullifier = Option::from(Nullifier::from_bytes(&pending.nullifier))?;
     let cv_net = Option::from(ValueCommitment::from_bytes(record.cv_net()))?;
     let compact = CompactAction::from_parts(
         nullifier,
@@ -540,8 +579,9 @@ fn recover_outgoing<AccountId>(
 mod tests {
     use crate::data_api::enhance_pir::EnhanceRecordParts;
     use orchard::{
+        keys::OutgoingViewingKey,
         note::{Note, NoteVersion, Nullifier, RandomSeed, Rho},
-        note_encryption::{IronwoodDomain, IronwoodNoteEncryption},
+        note_encryption::{IronwoodDomain, IronwoodNoteEncryption, JoinSplitOutput},
         value::NoteValue,
     };
     use pasta_curves::{
@@ -709,5 +749,66 @@ mod tests {
         bad_pending.ephemeral_key[0] ^= 1;
         bad_pending.compact_ciphertext[0] ^= 1;
         assert!(recover_outgoing(&fvk, &bad_pending, &record).is_none());
+    }
+
+    /// A JoinSplit output that `ovk` can recover, as the wallet and the server keep it.
+    fn joinsplit_output(
+        ovk: &OutgoingViewingKey,
+        value: u64,
+        memo: [u8; 512],
+    ) -> (Note, PendingIronwoodOutgoing<()>, EnhanceRecord) {
+        let nullifier = [5; 32];
+        let rho = Rho::from_bytes(&nullifier).unwrap();
+        let recipient =
+            FullViewingKey::from(&orchard::keys::SpendingKey::from_bytes([6; 32]).unwrap());
+        let note = Note::from_parts(
+            recipient.address_at(0u32, Scope::External),
+            NoteValue::from_raw(value),
+            rho,
+            RandomSeed::from_bytes([7; 32], &rho).unwrap(),
+            NoteVersion::V3,
+        )
+        .unwrap();
+        let output = JoinSplitOutput::rebuild(ovk, note, memo).unwrap();
+        let pending = PendingIronwoodOutgoing {
+            request_id: IronwoodEnhanceRequestId::new(TxId::from_bytes([0; 32]), 0),
+            account_ids: vec![()],
+            nullifier,
+            cmx: output.cmx().to_bytes(),
+            ephemeral_key: output.ephemeral_key().0,
+            compact_ciphertext: output.enc_ciphertext()[..52].try_into().unwrap(),
+        };
+        let record = EnhanceRecord::from_parts(EnhanceRecordParts {
+            enc_ciphertext_suffix: output.enc_ciphertext()[52..].try_into().unwrap(),
+            cv_net: [0; 32],
+            out_ciphertext: *output.out_ciphertext(),
+            has_transparent_inputs: false,
+            has_transparent_outputs: false,
+            metadata: EnhanceTransactionMetadata::new(0, Some(0)).unwrap(),
+        });
+        (note, pending, record)
+    }
+
+    #[test]
+    fn recovers_joinsplit_outputs_but_not_filler() {
+        let key = |seed| {
+            FullViewingKey::from(&orchard::keys::SpendingKey::from_bytes([seed; 32]).unwrap())
+        };
+        let (fvk, other) = (key(1), key(2));
+        let ovk = fvk.to_ovk(Scope::External);
+        let empty = *MemoBytes::empty().as_array();
+        // Someone may be sent a memo without money. Only an output with neither is filler.
+        for (value, memo) in [(123, [4; 512]), (123, empty), (0, [4; 512])] {
+            let (note, mut pending, record) = joinsplit_output(&ovk, value, memo);
+            assert_eq!(
+                recover_outgoing(&fvk, &pending, &record),
+                Some((note, note.recipient(), memo))
+            );
+            assert!(recover_outgoing(&other, &pending, &record).is_none());
+            pending.nullifier[0] ^= 1;
+            assert!(recover_outgoing(&fvk, &pending, &record).is_none());
+        }
+        let (_, pending, record) = joinsplit_output(&ovk, 0, empty);
+        assert!(recover_outgoing(&fvk, &pending, &record).is_none());
     }
 }
