@@ -597,11 +597,12 @@ CREATE TABLE ironwood_received_notes (
     UNIQUE (transaction_id, action_index)
 )";
 /// The viewing key of each account's Ironwood addresses that commit to a Bonsai public key.
-/// Notes that it received have their whole address in `switched_recipient`.
+/// Notes that it received have their whole address in `switched_recipient`. `viewing_keys` also has
+/// what the wallet needs to build transactions of a hardware account, if the wallet knows it.
 pub(super) const TABLE_SWITCHED_IRONWOOD_KEYS: &str = "CREATE TABLE switched_ironwood_keys (
                 account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
                 fvk BLOB NOT NULL CHECK (length(fvk) = 96),
-                hybrid_address_count INTEGER NOT NULL DEFAULT 0 CHECK (hybrid_address_count BETWEEN 0 AND 4294967295)
+                hybrid_address_count INTEGER NOT NULL DEFAULT 0 CHECK (hybrid_address_count BETWEEN 0 AND 4294967295), viewing_keys BLOB
             )";
 pub(super) const TABLE_HYBRID_SCANNED: &str = "CREATE TABLE hybrid_scanned_blocks (
                 height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
