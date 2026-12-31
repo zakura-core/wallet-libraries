@@ -34,7 +34,8 @@ and this library adheres to Rust's notion of
 
 - `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
   elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
-  in them and does not mark the block as fully scanned.
+  in them and does not mark the block as fully scanned. A store replaces such payloads with
+  `take_payloads` once it has the transaction.
 
 - `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
   outputs that a tag server returns for them, so that a wallet can find payments that request a tag

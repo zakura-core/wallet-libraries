@@ -45,7 +45,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
-- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved.
+- A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
+  payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
+  so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
 
 - The `pq-shielded-transactions` feature stores the keys that an account needs for NU9.
   `WalletDb::set_switched_viewing_keys` keeps those of a hardware account, with which the wallet
