@@ -449,6 +449,17 @@ struct Seen {
 /// encryption of a payment changes its ID.
 type History = [Vec<(TransactionSummary, AccountActivity)>; 2];
 
+/// Opens the wallet's database file again, as a restarted app does.
+pub(super) fn reopen(st: &mut Wallet) {
+    let network = *st.network();
+    let path = st.wallet().conn().path().unwrap().to_owned();
+    let clock = FixedClock::new(std::time::SystemTime::UNIX_EPOCH);
+    let mut db = WalletDb::for_path(path, network, clock, TestRng::seed_from_u64(1)).unwrap();
+    db.set_transparent_ledger_mode(Public);
+    db.set_enhancement_mode(EnhancementMode::Standard);
+    *st.wallet_mut().db_mut() = db;
+}
+
 /// A wallet with two accounts, and what the test has given it so far.
 struct App {
     st: Wallet,
@@ -489,13 +500,7 @@ impl App {
     }
 
     fn restart(&mut self) {
-        let network = *self.st.network();
-        let path = self.st.wallet().conn().path().unwrap().to_owned();
-        let clock = FixedClock::new(std::time::SystemTime::UNIX_EPOCH);
-        let mut db = WalletDb::for_path(path, network, clock, TestRng::seed_from_u64(1)).unwrap();
-        db.set_transparent_ledger_mode(Public);
-        db.set_enhancement_mode(EnhancementMode::Standard);
-        *self.st.wallet_mut().db_mut() = db;
+        reopen(&mut self.st);
     }
 
     /// Goes back to `to`, or as sync does, to a block at or before it that the wallet picks.
@@ -953,7 +958,7 @@ impl App {
     }
 }
 
-fn account_keys(st: &Wallet, index: usize) -> SpendingKeys {
+pub(super) fn account_keys(st: &Wallet, index: usize) -> SpendingKeys {
     let account = zip32::AccountId::try_from(index as u32).unwrap();
     let seed = st.test_seed().unwrap().expose_secret();
     SpendingKeys::from_seed(st.network(), seed, account).unwrap()
