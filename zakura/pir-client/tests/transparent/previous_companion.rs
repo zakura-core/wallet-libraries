@@ -6,6 +6,7 @@ use zakura_pir_client::transparent::{
     engine::{Acceptance, Anchor, ChainView},
     recovery_types::{AccountLifecycle, ChainPoint, RecoveryBlockHash, TransparentAddressWatchSet},
 };
+use zcash_protocol::consensus::NetworkType;
 
 struct LocalChain;
 impl ChainView for LocalChain {
@@ -41,6 +42,7 @@ fn previous_companion_reopens_and_replays_unacknowledged_work()
     let schema_before = schema(&connection)?;
     drop(connection);
     let config = TransparentHistoryRecoveryConfig {
+        network: NetworkType::Main,
         source: b"standalone-example".to_vec(),
         account_binding: vec![1],
         origin: "https://example.invalid".into(),

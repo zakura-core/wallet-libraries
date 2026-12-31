@@ -28,6 +28,7 @@ use zakura_pir_client::transparent::{
     Anchor, Discovery, DiscoveryLimits, Outcome, discover_active_addresses,
 };
 use zakura_pir_protocol::transparent::events::{ReceiveEvent, SpendEvent, TransparentEvent, Txid};
+use zcash_protocol::consensus::NetworkType;
 
 /// The first height the fixture publishes, a mainnet height.
 const H0: u64 = 3_428_143;
@@ -37,6 +38,7 @@ const END: u64 = H0 + 700;
 
 /// Vizor's per-discovery limits.
 const LIMITS: DiscoveryLimits = DiscoveryLimits {
+    network: NetworkType::Main,
     scripts: 20,
     shards: 1_024,
     queries: 256,

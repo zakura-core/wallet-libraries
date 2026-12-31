@@ -6,6 +6,7 @@ use zakura_pir_client::transparent::{
     engine::{Acceptance, Anchor, ChainView},
     recovery_types::{AccountLifecycle, ChainPoint, RecoveryBlockHash, TransparentAddressWatchSet},
 };
+use zcash_protocol::consensus::NetworkType;
 
 struct LocalChain;
 impl ChainView for LocalChain {
@@ -37,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir(&directory)?;
     let path = directory.join("companion.sqlite");
     let config = TransparentHistoryRecoveryConfig {
+        network: NetworkType::Main,
         source: b"standalone-example".to_vec(),
         account_binding: vec![1],
         origin: "https://example.invalid".into(),

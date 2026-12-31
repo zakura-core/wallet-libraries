@@ -33,7 +33,10 @@ use zakura_pir_protocol::transparent::recovery::{
     AddressRange, ChainPoint, PageRequest, TransparentLedgerCommit, WholeTransactionFee,
 };
 use zakura_pir_protocol::transparent::recovery::{PublicationAnchor, RecoveryRevision};
-use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
+use zcash_protocol::{
+    consensus::{BlockHeight, NetworkType},
+    value::Zatoshis,
+};
 const MORE: Progress = Progress {
     covered_through: 0,
     outcome: Outcome::More,
@@ -41,6 +44,7 @@ const MORE: Progress = Progress {
 
 fn config() -> TransparentHistoryRecoveryConfig {
     TransparentHistoryRecoveryConfig {
+        network: NetworkType::Main,
         source: b"explicit-fixture-source".to_vec(),
         account_binding: vec![1],
         origin: "http://127.0.0.1:1".into(),
