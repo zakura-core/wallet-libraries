@@ -58,7 +58,7 @@ pub enum SelectedCoin {
     },
 }
 impl SelectedCoin {
-    fn value(&self) -> Option<Zatoshis> {
+    pub(crate) fn value(&self) -> Option<Zatoshis> {
         match self {
             Self::Legacy { coin, .. } => Some(coin.value()),
             Self::PqTransparent { coin, .. } => Some(coin.value()),
@@ -292,7 +292,7 @@ impl Destination {
     }
 }
 
-const MAX_RELAY_BYTES: usize = 320_000;
+pub(crate) const MAX_RELAY_BYTES: usize = 320_000;
 // Allow for header, deltas, bundle identifiers, length prefixes and two transparent outputs.
 const PAYMENT_OVERHEAD: usize = 128 + 2 * PqTxOut::SERIALIZED_SIZE;
 
@@ -756,7 +756,7 @@ pub fn spent_key_change(
     Ok(spent_key_change_with_key(network, inputs)?.map(|(receiver, _, origin)| (receiver, origin)))
 }
 
-fn spent_key_change_with_key(
+pub(crate) fn spent_key_change_with_key(
     network: NetworkType,
     inputs: &[SelectedCoin],
 ) -> Result<Option<(PqTransparentReceiver, [u8; 40], KeyOrigin)>, PaymentError> {

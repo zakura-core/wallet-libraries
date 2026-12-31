@@ -75,6 +75,9 @@ and this library adheres to Rust's notion of
   and the signer can approve a key switch, from its old Ironwood notes.
   `pq_shielded::propose_max_payment` proposes the largest such payment, and
   `ReviewedTerms::key_switch_change` tells what one moves to the switched key.
+- From NU9, `pq_shielded::plan_shielding` chooses the transparent and PQ transparent coins that one
+  transaction shields, with its fee and change. `Shielding::propose` proposes the payment, and
+  `pq_shielded::sign_coins` signs the coins for `pq_shielded::create_with_signer`.
 - With `pq-shielded-transactions`, use `pq_shielded::propose` and
   `pq_shielded::create` for Sapling withdrawals to PQ transparent, key switches
   and Ironwood payments. A key switch pays the account's switched key, which is
