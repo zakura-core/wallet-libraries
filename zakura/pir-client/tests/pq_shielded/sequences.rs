@@ -13,6 +13,9 @@
 //! Two limits: Sapling, Orchard and ordinary transparent coins are received but never spent, and
 //! balances aren't checked from a rewind until the end of the case, since the wallet waits for
 //! payments that left the chain to come back.
+//!
+//! The ignored tests show known bugs of the wallet. The random cases avoid or allow only what these
+//! show, so a fix can remove that too.
 use super::{
     discovery::{Host, ORIGIN, Server, slots},
     hybrid::{
@@ -147,6 +150,13 @@ enum Sync {
     },
 }
 
+/// From an honest server that has the whole chain.
+const BY_TAG: Sync = Sync::ByTag {
+    behind: 0,
+    hides: None,
+    old_answer: false,
+};
+
 #[derive(Clone, Copy, Debug)]
 enum Order {
     OldestFirst,
@@ -198,6 +208,8 @@ enum Step {
         keep: u8,
     },
     Restart,
+    /// Mines so many empty blocks that the wallet drops what it kept of the ones before.
+    Wait,
     Deliver {
         bodies: usize,
     },
@@ -220,8 +232,8 @@ fn cases() -> impl Strategy<Value = Case> {
     let to = || {
         (
             0..3usize,
-            // Often the last one, which moves the range the furthest.
-            prop_oneof![any::<u8>(), Just(u8::MAX)],
+            // Often the last one, which moves the range the furthest, or the first one again.
+            prop_oneof![any::<u8>(), Just(u8::MAX), Just(0)],
             prop::bool::weighted(0.7),
             prop::bool::weighted(0.7),
             prop::bool::weighted(0.1),
@@ -252,7 +264,7 @@ fn cases() -> impl Strategy<Value = Case> {
     let sync = prop_oneof![
         9 => Just(Sync::Full),
         3 => Just(Sync::WithoutPayloads),
-        8 => (0..4u8, prop::option::weighted(0.1, any::<u8>()), prop::bool::weighted(0.3))
+        8 => (prop_oneof![5 => 0..4u8, 1 => LONG as u8..LONG as u8 + 8], prop::option::weighted(0.1, any::<u8>()), prop::bool::weighted(0.3))
             .prop_map(|(behind, hides, old_answer)| Sync::ByTag { behind, hides, old_answer }),
     ];
     let step = prop_oneof![
@@ -274,6 +286,7 @@ fn cases() -> impl Strategy<Value = Case> {
         }),
         3 => (1..8usize, any::<u8>()).prop_map(|(blocks, keep)| Step::Rewind { blocks, keep }),
         1 => Just(Step::Restart),
+        1 => Just(Step::Wait),
         4 => (0..5usize).prop_map(|bodies| Step::Deliver { bodies }),
         14 => (order, sync, 1..6usize)
             .prop_map(|(order, sync, batches)| Step::Scan { order, sync, batches }),
@@ -770,6 +783,21 @@ impl App {
         }
     }
 
+    fn sync(&mut self, chain: &Chain, sync: Sync, order: Order, batches: usize, rng: &mut TestRng) {
+        match sync {
+            Sync::Full => {
+                self.turn_on_payloads();
+                self.scan(chain, order, true, batches, rng);
+            }
+            Sync::WithoutPayloads => self.scan(chain, order, false, batches, rng),
+            Sync::ByTag {
+                behind,
+                hides,
+                old_answer,
+            } => self.search(chain, order, (behind, hides, old_answer), batches, rng),
+        }
+    }
+
     /// Some of the blocks that the wallet asks for, and perhaps a few after them.
     fn pick(&self, chain: &Chain, order: Order, rng: &mut TestRng) -> Option<Range<u32>> {
         let wanted = self.wanted();
@@ -821,10 +849,9 @@ impl App {
         if let Some(pick) = hides {
             let count = blocks.len();
             let hidden = &mut blocks[usize::from(pick) % count].vtx;
-            for tx in hidden {
-                self.misled |= !tx.ironwood_opaque_payloads.is_empty();
-                tx.ironwood_opaque_payloads.clear();
-            }
+            let all = hidden.len();
+            hidden.retain(|tx| tx.ironwood_join_splits.is_empty());
+            self.misled |= hidden.len() < all;
         }
         Some(answer(session, &blocks))
     }
@@ -1130,8 +1157,7 @@ impl App {
             } else {
                 // It only knows the note from its whole transaction, or from before a rewind. Once
                 // it reads the payload or finds the tag, it learns the place.
-                let by_tag =
-                    tagged.contains(id) && !self.misled && expected.height < undiscovered;
+                let by_tag = tagged.contains(id) && !self.misled && expected.height < undiscovered;
                 let in_full = full.contains(&expected.height);
                 assert!(coin.hybrid && !by_tag && !in_full, "{id:?}: {expected:?}");
                 if seen.nullifier.is_some() {
@@ -1260,6 +1286,11 @@ impl App {
         self.restored_at = Some(tip);
         let sql = "UPDATE accounts SET recover_until_height = ?1";
         self.st.wallet().conn().execute(sql, [tip]).unwrap();
+        self.st.wallet_mut().update_chain_tip(tip.into()).unwrap();
+        // It may only turn to tags after it has read everything without payloads.
+        if rng.gen_bool(0.5) {
+            self.scan(chain, Order::Random, false, 1_000, rng);
+        }
         self.search_all(chain, Order::Random, rng);
         self.receive_records(chain);
         self.check(chain, tip);
@@ -1845,6 +1876,7 @@ impl World {
             }
             Step::Rewind { blocks, keep } => self.reorganize(*blocks, *keep),
             Step::Restart => self.app.restart(),
+            Step::Wait => self.mine_through(self.chain.height() + LONG),
             Step::Deliver { bodies } => {
                 self.app.deliver(&self.bodies, *bodies).await;
             }
@@ -1853,22 +1885,8 @@ impl World {
                 sync,
                 batches,
             } => {
-                let (app, rng) = (&mut self.app, &mut self.scan_rng);
-                match *sync {
-                    Sync::Full => {
-                        app.turn_on_payloads();
-                        app.scan(&self.chain, *order, true, *batches, rng);
-                    }
-                    Sync::WithoutPayloads => app.scan(&self.chain, *order, false, *batches, rng),
-                    Sync::ByTag {
-                        behind,
-                        hides,
-                        old_answer,
-                    } => {
-                        let server = (behind, hides, old_answer);
-                        app.search(&self.chain, *order, server, *batches, rng);
-                    }
-                }
+                let rng = &mut self.scan_rng;
+                self.app.sync(&self.chain, *sync, *order, *batches, rng);
                 if self.app.up_to_date(&self.chain) {
                     self.app.receive_records(&self.chain);
                 }
@@ -1910,13 +1928,11 @@ async fn check_case(case: &Case) {
         "a restored wallet shows something else"
     );
 
-    // They also restore every payment that has a tag, without the payloads of the others. If all
-    // hybrid payments do, that is everything. A full scan then adds the rest.
+    // They also restore every payment that has a tag, without the payloads of the others. The
+    // history can still lack what the wallet sent in a payment without a tag of its own. A full scan
+    // then adds the rest.
     let mut by_tag = App::restored(&world.app);
     by_tag.restore_by_tag(chain, &world.bodies, rng).await;
-    if by_tag.has_every_note(chain) {
-        assert_eq!(by_tag.history(chain), history, "tags show something else");
-    }
     by_tag
         .catch_up((chain, &world.bodies), Order::Random, rng)
         .await;
@@ -1928,10 +1944,16 @@ async fn check_case(case: &Case) {
 
     // The seed alone restores what is within reach of the addresses paid before. In any order it
     // finds at least that, since it reads again what a newly found address may bring within reach.
+    // It may change how it reads blocks before it is done.
     let mut seed_only = App::new(TestDbFactory::default());
     let tip = chain.height().into();
     seed_only.st.wallet_mut().update_chain_tip(tip).unwrap();
-    seed_only.scan(chain, Order::Random, true, 1_000, rng);
+    for _ in 0..rng.gen_range(0..4) {
+        let sync = [Sync::Full, Sync::WithoutPayloads, BY_TAG][rng.gen_range(0..3)];
+        let batches = rng.gen_range(1..4);
+        seed_only.sync(chain, sync, Order::NewestFirst, batches, rng);
+    }
+    seed_only.sync(chain, Sync::Full, Order::Random, 1_000, rng);
     let (missed, _) = beyond_the_window(chain.txs().map(|(_, tx)| tx));
     let (ledger, found) = (chain.ledger(), seed_only.notes());
     assert!(found.keys().all(|id| ledger.contains_key(id)));
@@ -2060,7 +2082,7 @@ fn a_seed_restores_every_kind_of_payment_over_private_queries() {
 /// the payment for the note that it spent, and sees the change in it. It must also see that the
 /// change was spent later.
 #[test]
-#[ignore = "the wallet stores the change without its nullifier, so it stays in the balance"]
+#[ignore = "the wallet misses such change, or stores it without its nullifier"]
 fn a_restore_by_tag_sees_that_untagged_change_was_spent() {
     let mut world = World::new(0, false);
     world.pay_ironwood(
@@ -2098,6 +2120,84 @@ fn a_restore_by_tag_sees_that_untagged_change_was_spent() {
     assert_eq!(left, 58_400);
     let account = restored.accounts[0];
     assert_eq!(restored.balances(account)[5], left);
+}
+
+/// The wallet changes how it finds payments after each one, and again while it is behind.
+#[test]
+fn a_wallet_that_keeps_changing_how_it_reads_blocks_shows_everything() {
+    let scan = |sync, batches| Step::Scan {
+        order: Order::OldestFirst,
+        sync,
+        batches,
+    };
+    let pay = Step::PayIronwood {
+        to: [To::new(0, 0, true), To::new(1, 0, true)],
+        together: false,
+        pq_transparent: None,
+    };
+    let send = |account| Step::Spend {
+        account,
+        to_own: true,
+        hybrid: true,
+        change: Some(true),
+        tagged: true,
+        together: false,
+    };
+    // Nothing comes back, so no tag leads to the block.
+    let send_all = |account| Step::Spend {
+        account,
+        to_own: false,
+        hybrid: true,
+        change: None,
+        tagged: true,
+        together: false,
+    };
+    let old_answer = Sync::ByTag {
+        behind: 0,
+        hides: None,
+        old_answer: true,
+    };
+    let far_behind = Sync::ByTag {
+        behind: LONG as u8 + 1,
+        hides: None,
+        old_answer: false,
+    };
+    let steps = vec![
+        // The server has the first payment but not the block that spends it, and the wallet no
+        // longer knows what was spent there.
+        pay.clone(),
+        send_all(0),
+        Step::Wait,
+        scan(Sync::WithoutPayloads, 100),
+        scan(far_behind, 100),
+        scan(BY_TAG, 100),
+        // The payments after a search continue channels from before it.
+        pay.clone(),
+        scan(BY_TAG, 100),
+        Step::Deliver { bodies: 100 },
+        send(1),
+        scan(Sync::Full, 100),
+        pay.clone(),
+        Step::Restart,
+        scan(BY_TAG, 1),
+        Step::Rewind { blocks: 2, keep: 1 },
+        scan(old_answer, 100),
+        pay,
+        send(0),
+        scan(Sync::WithoutPayloads, 100),
+        scan(BY_TAG, 100),
+        Step::Deliver { bodies: 100 },
+        send(0),
+        scan(Sync::Full, 2),
+        scan(BY_TAG, 100),
+    ];
+    for seed in 0..2 {
+        futures::executor::block_on(check_case(&Case {
+            seed,
+            all_tagged: true,
+            steps: steps.clone(),
+        }));
+    }
 }
 
 /// Pays the hybrid address of the first account at `index`, in a block of its own.

@@ -101,7 +101,8 @@ python3 scripts/dev.py test --config hybrid-kem -p zakura-client-backend \
 ```
 
 `pq_shielded::sequences` does the same for a SQLite wallet and every type of
-payment. A case takes seconds, so use fewer:
+payment. Its wallets also switch between full scans, scans without payloads and
+searches by tag. A case takes seconds, so use fewer:
 
 ```sh
 python3 scripts/dev.py test --config pq-shielded-regtest pq_shielded::sequences --cases 100
@@ -111,7 +112,9 @@ A failure prints the smallest history that still fails and a `cc` line. Proptest
 saves that line under `proptest-regressions/` and replays it first on the next run.
 `dev.py` then also reports that the source changed during the run; the failure above it
 is the result that counts.
-Turn a real bug into a short named test and don't commit the saved file.
+Turn a real bug into a short named test and don't commit the saved file. If the
+fix comes later, mark that test ignored with the reason, and have the random
+histories avoid only what it shows. Remove both with the fix.
 
 ## Feature documentation
 
