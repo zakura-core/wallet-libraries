@@ -1,5 +1,7 @@
 //! Build, approve and prove exactly the inputs and output amounts that were reviewed.
-use super::{hybrid_ironwood::AccountTracker, keystone::CoinKey, *};
+#[cfg(feature = "hybrid-kem")]
+use super::hybrid_ironwood::AccountTracker;
+use super::{keystone::CoinKey, *};
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
     PreQuantumSpendLimit,
@@ -303,7 +305,7 @@ pub(super) fn withdrawal(
     effects.authorize(proof).map_err(|_| MISMATCH)
 }
 
-/// A key switch or payment for a Keystone to approve, see [`draft`]. Dropping it cancels it.
+/// A key switch or payment to approve, see [`draft`]. Dropping it cancels it.
 ///
 /// The device can be the first to tell the wallet the account's new keys, with its approval. The
 /// wallet then has to build the transaction again that the device approved, so every build takes
@@ -366,8 +368,8 @@ impl<A: Copy> Draft<A> {
         )
     }
 
-    /// Builds the transaction with the `keys` of its account.
-    pub(super) fn build(&self, keys: &ViewingKeys) -> Result<Unsigned<A>, Error> {
+    /// Builds the transaction with the `keys` of its account, for [`SpendingKeys::approve`].
+    pub fn build(&self, keys: &ViewingKeys) -> Result<Unsigned<A>, Error> {
         if !self.inputs.belong_to(keys) {
             return Err(Error::Invalid(WRONG_KEYS));
         }
