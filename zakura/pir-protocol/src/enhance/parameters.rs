@@ -457,7 +457,7 @@ impl Manifest {
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SCHEMA_VERSION
             || self.protocol_revision != PROTOCOL_REVISION
-            || self.network != "main"
+            || !matches!(self.network.as_str(), "main" | "test")
             || self.pool != "ironwood"
             || self.generation == 0
             || self.anchor_block_hash.len() != 64
