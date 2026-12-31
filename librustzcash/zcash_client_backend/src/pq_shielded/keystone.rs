@@ -693,16 +693,11 @@ mod tests {
             ]
         );
 
-        let inputs = notes(
-            old,
-            NoteVersion::V3,
-            1,
-            [70_000, 40_000, 0, 0, 0, 0, 0, 0, 0, 0],
-        );
-        let extra = KeyCommitmentExtra::for_key_switch(&inputs[0].nullifier(old));
-        let commitment = KeyCommitment::derive(old, &extra, &ours.secret.trapdoor(&extra));
         // What the device should compute isn't known before it shares its keys.
-        let key_switch = |outputs: [Output; 2], proofs: &[[orchard::Note; 10]]| {
+        let key_switch = |inputs, outputs: [Output; 2], proofs: &[[orchard::Note; 10]]| {
+            let inputs: [_; 10] = notes(old, NoteVersion::V3, 1, inputs);
+            let extra = KeyCommitmentExtra::for_key_switch(&inputs[0].nullifier(old));
+            let commitment = KeyCommitment::derive(old, &extra, &ours.secret.trapdoor(&extra));
             let (open, sealed) = joinsplit(&ours, old, inputs, &outputs);
             let spends = proofs.iter().map(|notes| {
                 let spent = OrchardRecoveryNotes::new(old, *notes).unwrap();
@@ -726,7 +721,7 @@ mod tests {
             output(To::Change, 40_000, empty),
         ];
         assert_eq!(
-            key_switch(pays, &[]),
+            key_switch([70_000, 40_000, 0, 0, 0, 0, 0, 0, 0, 0], pays, &[]),
             [
                 "fade9528340ca8258252e5ab960691ec145c6cc34574d4e1b695f001a6b6b6f8",
                 "df1324f02c5c2e16aa7a3ccfdd9a218afdb32d0a355b3d02fdbcd1f8a52dfb9c"
@@ -735,14 +730,14 @@ mod tests {
         let orchard = [60_000, 30_000, 0, 0, 0, 0, 0, 0, 0, 0];
         let orchard = notes(old, NoteVersion::V2, 21, orchard);
         let keeps = [
-            output(To::Change, 190_000, empty),
+            output(To::Change, 80_000, empty),
             output(To::Padding(theirs), 0, empty),
         ];
         assert_eq!(
-            key_switch(keeps, &[orchard]),
+            key_switch([0; 10], keeps, &[orchard]),
             [
-                "10e3fad58522defb7d16443f79a514b82ee1578100d8bab11b643257379f7add",
-                "1fb2f55bb2fe118ea3d990cd5f2f78f1d117786236db214f52469a9dfc6e3361"
+                "abb95f6ecfb531baf852d2e19badc87edc1a6d35812f82b7afc4f0969f9c62c1",
+                "d08f79967715ca358722cb2fe89b6501f72eccacdc22b9d4c60abaa73fc40f11"
             ]
         );
     }
