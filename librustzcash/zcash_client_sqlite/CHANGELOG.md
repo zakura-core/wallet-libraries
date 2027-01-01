@@ -12,6 +12,14 @@ and this library adheres to Rust's notion of
 - `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
   payments, and scanned those from before a restore in full.
 
+### Fixed
+
+- After a rewind, a scan recognizes the spend of an Ironwood note before it finds the note again.
+
+## [0.3.0-alpha.2] - 2027-01-01
+
+### Added
+
 - `WalletDb` implements `DiscoveryStore`: it remembers which blocks were searched for hybrid payments
   by tag. They still count as unscanned for a wallet that downloads all payloads. A payment or spend
   that shows up late reopens the searched blocks of the same 1,000 heights, so that the block server
@@ -21,21 +29,23 @@ and this library adheres to Rust's notion of
 - `wallet::init::migrations::ids::HYBRID_DISCOVERED_BLOCKS`, the migration that creates the table for
   this.
 
+### Fixed
+
+- A hybrid note that a scan finds long after its spend is marked as spent, also if the wallet
+  recognized the spending payment by another note.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Added
+
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
   payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
   so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
 
 ### Fixed
 
-- After a rewind, a scan recognizes the spend of an Ironwood note before it finds the note again.
-
 - A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
   refused or marked as disputed when the wallet has the whole transaction.
-
-- A hybrid note that a scan finds long after its spend is marked as spent, also if the wallet
-  recognized the spending payment by another note.
-
-## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed
 

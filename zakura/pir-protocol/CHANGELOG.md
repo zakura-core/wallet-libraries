@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2027-01-01
+
 ### Changed
 
 - `enhance::Manifest::validate` accepts the network `test` as well as `main`. Callers must check that
