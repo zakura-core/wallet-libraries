@@ -21,23 +21,18 @@ pub(super) fn includes_nu9(heights: &Range<BlockHeight>, activation: Option<Bloc
     !heights.is_empty() && activation.is_some_and(|height| heights.end > height)
 }
 
-/// Require direct JoinSplits for all NU9 scans and complete coverage for hybrid scans.
-pub fn require_nu9_support(info: &LightdInfo, payloads: bool) -> Result<(), Status> {
+/// Require the NU9 capability covering key switches, JoinSplits and optional payload requests.
+pub fn require_nu9_support(info: &LightdInfo) -> Result<(), Status> {
     if !info.pq_shielded_support {
         return Err(Status::failed_precondition(
             "NU9 sync requires Orchard key-switch spends and direct Ironwood JoinSplits",
-        ));
-    }
-    if payloads && !info.ironwood_join_split_payload_support {
-        return Err(Status::failed_precondition(
-            "Hybrid sync requires Ironwood JoinSplit payloads",
         ));
     }
     Ok(())
 }
 
 pub(super) fn pools(info: &LightdInfo, payloads: bool) -> Result<Vec<i32>, Status> {
-    require_nu9_support(info, payloads)?;
+    require_nu9_support(info)?;
     if !payloads {
         return Ok(vec![]);
     }
@@ -176,27 +171,23 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_nu9_requires_spends_and_only_hybrid_requires_payloads() {
-        // Wire fields 21 and 22 advertise direct JoinSplits and JoinSplit payloads.
-        let flags = [0xa8, 1, 1, 0xb0, 1, 1];
-        for bytes in [&flags[..0], &flags[3..]] {
-            let info = LightdInfo::decode(bytes).unwrap();
-            for payloads in [false, true] {
-                assert_eq!(
-                    pools(&info, payloads).unwrap_err().code(),
-                    Code::FailedPrecondition
-                );
-            }
+    fn nu9_support_allows_both_compact_and_payload_requests() {
+        for payloads in [false, true] {
+            assert_eq!(
+                pools(&LightdInfo::default(), payloads).unwrap_err().code(),
+                Code::FailedPrecondition
+            );
         }
-        let spends = LightdInfo::decode(&flags[..3]).unwrap();
-        assert!(pools(&spends, false).unwrap().is_empty());
-        assert_eq!(
-            pools(&spends, true).unwrap_err().code(),
-            Code::FailedPrecondition
-        );
-        let both = LightdInfo::decode(&flags[..]).unwrap();
-        assert!(pools(&both, false).unwrap().is_empty());
-        assert_eq!(pools(&both, true).unwrap(), [2, 3, 4, 6]);
+        // LightdInfo field 21 covers all NU9 shielded projections.
+        let info = LightdInfo::decode(&[0xa8, 1, 1][..]).unwrap();
+        assert!(pools(&info, false).unwrap().is_empty());
+        assert_eq!(pools(&info, true).unwrap(), [2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn direct_joinsplits_decode_from_compact_transaction_field_fourteen() {
+        let tx = CompactTx::decode(&[0x72, 0][..]).unwrap();
+        assert_eq!(tx.ironwood_join_splits.len(), 1);
     }
 
     fn block(h: u8) -> CompactBlock {

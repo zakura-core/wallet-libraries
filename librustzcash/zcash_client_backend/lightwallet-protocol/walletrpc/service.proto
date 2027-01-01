@@ -16,21 +16,15 @@ enum PoolType {
     // Selects `CompactTx.actions` and `CompactTx.orchardSpendNullifiers`.
     ORCHARD = 3;
     // Selects variant-0 ironwoodActions or variant-1 ironwoodJoinSplits.
-    // Opaque payloads require the separate selector below.
     IRONWOOD = 4;
     // Selects `CompactTx.pqVin` and `CompactTx.pqVout` only.
     // If `LightdInfo.pqCompactSupport` is false, `GetBlockRange` and `GetMempoolTx`
     // MUST return `UNIMPLEMENTED` when the request includes `PQ_TRANSPARENT`.
     // Clients MUST check `pqCompactSupport`.
     PQ_TRANSPARENT = 5;
-    // Selects only the opaquePayload of each Ironwood JoinSplit output.
-    // Preserve record and output order even if IRONWOOD is omitted.
-    // If `LightdInfo.ironwoodJoinSplitPayloadSupport` is false (or payload coverage
-    // is incomplete for served heights), `GetBlockRange` and `GetMempoolTx`
-    // MUST return `UNIMPLEMENTED` when the request includes
-    // `IRONWOOD_OPAQUE_PAYLOADS`. Ignored by `GetBlockRangeNullifiers`.
-    // Clients MUST check `LightdInfo.ironwoodJoinSplitPayloadSupport` and verify
-    // `CompactBlock.ironwoodOpaquePayloadsIncluded` on every returned range block.
+    // Selects `CompactIronwoodOutput.opaquePayload` only.
+    // If `LightdInfo.pqShieldedSupport` is false, `GetBlockRange` and
+    // `GetMempoolTx` MUST return `UNIMPLEMENTED`.
     IRONWOOD_OPAQUE_PAYLOADS = 6;
 }
 
@@ -52,11 +46,8 @@ message BlockID {
 // returned to include only data relevant to the requested pool types. Clients MUST
 // verify server support before setting `poolTypes`, and MUST check
 // `LightdInfo.pqCompactSupport` before naming `PQ_TRANSPARENT` and
-// `LightdInfo.ironwoodJoinSplitPayloadSupport` before naming
+// `LightdInfo.pqShieldedSupport` before naming
 // `IRONWOOD_OPAQUE_PAYLOADS`.
-// For ranges including NU9 or later, clients scanning Orchard or Ironwood
-// MUST check pqShieldedSupport even without payloads. Servers MUST retain
-// transactions matching only through orchardSpendNullifiers or JoinSplits.
 message BlockRange {
     BlockID start = 1;
     BlockID end = 2;
@@ -137,16 +128,7 @@ message LightdInfo {
     string lightwalletProtocolVersion = 18; // version of https://github.com/zcash/lightwallet-protocol served by this server
     bool pqTransparentSupport = 19; // true if address RPCs accept PQ lookup addresses and set `GetAddressUtxosReply.pq`
     bool pqCompactSupport = 20;     // true if compact RPCs populate `CompactTx.pqVin` and `CompactTx.pqVout`
-    // True iff compact RPCs include v7 Orchard key-switch spends and direct
-    // Ironwood JoinSplits for their respective pools. Clients MUST check
-    // this before relying on NU9 shielded data, including nullifier streams.
-    bool pqShieldedSupport = 21;
-    // True iff the server has verified complete coverage for the heights it
-    // serves and can return full 1,690-byte payloads for v7 Ironwood variant-1
-    // JoinSplit outputs, including the range inclusion markers. Clients MUST
-    // check this flag before requesting payloads, even for empty ranges.
-    // Servers MUST set pqShieldedSupport when advertising payload support.
-    bool ironwoodJoinSplitPayloadSupport = 22;
+    bool pqShieldedSupport = 21;    // true if compact RPCs support v7 shielded formats (`orchardSpendNullifiers`, `ironwoodJoinSplits`, `IRONWOOD_OPAQUE_PAYLOADS`)
 }
 
 // TransparentAddressBlockFilter restricts the results of the GRPC methods that
@@ -222,8 +204,6 @@ message GetMempoolTxRequest {
     // relevant to the requested pool types. If no pool types are specified,
     // the server should default to the legacy behavior of returning only data
     // relevant to the shielded (Sapling, Orchard, and Ironwood) pools.
-    // Use the same JoinSplit projections and capability checks as BlockRange.
-    // Retain transactions matching only through Orchard spends or JoinSplits.
     repeated PoolType poolTypes = 3;
 }
 
@@ -296,9 +276,8 @@ service CompactTxStreamer {
     // It includes post-quantum transparent inputs (`pqVin`) and outputs
     // (`pqVout`) when `LightdInfo.pqCompactSupport` is true. Clients MUST
     // check that flag before treating empty PQ fields as complete.
-    // When pqShieldedSupport is true, this includes orchardSpendNullifiers
-    // and ironwoodJoinSplits. Unary GetBlock omits opaque payloads. For those,
-    // callers use `GetBlockRange` with `[IRONWOOD, IRONWOOD_OPAQUE_PAYLOADS]`.
+    // Includes `orchardSpendNullifiers` and `ironwoodJoinSplits` (without
+    // `opaquePayload`) when `LightdInfo.pqShieldedSupport` is true.
     // This differs from `GetBlockRange`, which supports filtering by pool type and
     // defaults to returning only shielded (Sapling, Orchard, and Ironwood)
     // data. Clients that require only data for specific pools should use
@@ -324,22 +303,13 @@ service CompactTxStreamer {
     //
     // If range.start <= range.end, blocks are returned increasing height order;
     // otherwise blocks are returned in decreasing height order.
-    //
-    // For a full Ironwood scan, request both `IRONWOOD` and
-    // `IRONWOOD_OPAQUE_PAYLOADS` after checking `pqShieldedSupport` and
-    // `ironwoodJoinSplitPayloadSupport`. Before advancing the scan position,
-    // clients MUST verify every requested height in order, chain continuity,
-    // the inclusion marker on every block, the bundle variant, each record's
-    // shape and field sizes, one complete payload per JoinSplit output and
-    // successful stream completion. Payload-only results cannot establish
-    // spend coverage or advance the Ironwood scan position on their own.
     rpc GetBlockRange(BlockRange) returns (stream CompactBlock) {}
 
     // Return the same nullifier-only projection as GetBlockNullifiers for
     // each block in the range, restricted to the selected shielded pools.
     // Implementations MUST ignore `PoolType::TRANSPARENT`,
     // `PoolType::PQ_TRANSPARENT`, and `PoolType::IRONWOOD_OPAQUE_PAYLOADS`, even
-    // when `pqCompactSupport` or `ironwoodJoinSplitPayloadSupport` is false.
+    // when `pqCompactSupport` or `pqShieldedSupport` is false.
     //
     // Note: this method is deprecated; use `GetBlockRange` with the
     // appropriate `poolTypes` instead.
