@@ -1499,44 +1499,51 @@ impl PoolBlock {
     /// Reads a block, and ignores all other pools. `None` if a field is missing or has the wrong
     /// length.
     fn read(pool: Pool, height: u32, block: &CompactBlock) -> Option<Self> {
-        let leaves = block
-            .vtx
-            .iter()
-            .flat_map(|tx| {
-                let outputs = match pool {
-                    Pool::Sapling => &tx.outputs[..],
-                    Pool::Orchard | Pool::Ironwood => &[],
-                };
-                let actions = match pool {
-                    Pool::Sapling => &[],
-                    Pool::Orchard => &tx.actions[..],
-                    Pool::Ironwood => &tx.ironwood_actions[..],
-                };
-                let outputs = outputs.iter().map(|output| {
-                    Some(Leaf::sapling(
-                        output.cmu[..].try_into().ok()?,
-                        output.ephemeral_key[..].try_into().ok()?,
-                        output.ciphertext[..].try_into().ok()?,
+        let mut leaves = Vec::new();
+        for tx in &block.vtx {
+            if pool == Pool::Ironwood {
+                let view = tx
+                    .validated_ironwood(crate::proto::ironwood::IronwoodProjection::for_block(
+                        block,
                     ))
-                });
-                let actions = actions.iter().map(move |action| {
-                    let cmx = action.cmx[..].try_into().ok()?;
-                    // The nullifier an action reveals is the rho of the note it creates.
-                    let nullifier = action.nullifier[..].try_into().ok()?;
-                    Some(if pool == Pool::Ironwood {
-                        Leaf::ironwood(cmx, nullifier)
-                    } else {
-                        Leaf::orchard(
-                            cmx,
-                            nullifier,
-                            action.ephemeral_key[..].try_into().ok()?,
-                            action.ciphertext[..].try_into().ok()?,
-                        )
-                    })
-                });
-                outputs.chain(actions)
-            })
-            .collect::<Option<Vec<_>>>()?;
+                    .ok()?;
+                for out in view.outputs() {
+                    leaves.push(Leaf::ironwood(
+                        out.cmx.try_into().ok()?,
+                        out.nullifier.try_into().ok()?,
+                    ));
+                }
+                continue;
+            }
+            let outputs = match pool {
+                Pool::Sapling => &tx.outputs[..],
+                Pool::Orchard | Pool::Ironwood => &[],
+            };
+            let actions = match pool {
+                Pool::Sapling => &[],
+                Pool::Orchard => &tx.actions[..],
+                Pool::Ironwood => &[],
+            };
+            let outputs = outputs.iter().map(|output| {
+                Some(Leaf::sapling(
+                    output.cmu[..].try_into().ok()?,
+                    output.ephemeral_key[..].try_into().ok()?,
+                    output.ciphertext[..].try_into().ok()?,
+                ))
+            });
+            let actions = actions.iter().map(move |action| {
+                let cmx = action.cmx[..].try_into().ok()?;
+                Some(Leaf::orchard(
+                    cmx,
+                    action.nullifier[..].try_into().ok()?,
+                    action.ephemeral_key[..].try_into().ok()?,
+                    action.ciphertext[..].try_into().ok()?,
+                ))
+            });
+            for leaf in outputs.chain(actions) {
+                leaves.push(leaf?);
+            }
+        }
         let sizes = block.chain_metadata.as_ref()?;
         let notes_after = match pool {
             Pool::Sapling => sizes.sapling_commitment_tree_size,

@@ -72,7 +72,8 @@ pub fn apply_public_transaction<D: EnhancementStore>(
         return Err(Mismatch(id));
     }
     let height = context.mined.map(|(height, _)| height);
-    let hybrid = compact.is_some()
+    // A spend-only record preserves history, but no hybrid note has a scanned position yet.
+    let hybrid = compact.is_some_and(CompactTx::has_ironwood_payloads)
         && height.is_some_and(|h| {
             params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
         });

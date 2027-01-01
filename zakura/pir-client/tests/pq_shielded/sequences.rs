@@ -345,7 +345,13 @@ impl Chain {
             .orchard()
             .iter()
             .for_each(|note| assert!(orchard.append(*note)));
-        for action in compact.vtx.iter().flat_map(|tx| &tx.ironwood_actions) {
+        for action in compact.vtx.iter().flat_map(|tx| {
+            tx.validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs()
+        }) {
             assert!(ironwood.append(MerkleHashOrchard::from_cmx(&action.cmx().unwrap())));
         }
         compact.chain_metadata = Some(ChainMetadata {
@@ -402,7 +408,7 @@ impl Chain {
                     let added = [
                         &compact.outputs.len(),
                         &compact.actions.len(),
-                        &compact.ironwood_actions.len(),
+                        &compact.ironwood_output_count(),
                     ];
                     sizes
                         .iter_mut()
@@ -580,7 +586,9 @@ impl App {
                 block
                     .vtx
                     .iter_mut()
-                    .for_each(|tx| tx.ironwood_opaque_payloads.clear());
+                    .flat_map(|tx| &mut tx.ironwood_join_splits)
+                    .flat_map(|r| &mut r.outputs)
+                    .for_each(|o| o.opaque_payload.clear());
             }
         }
         let wanted = self.wanted();

@@ -43,19 +43,22 @@ impl fmt::Debug for TaggedOutput {
 impl TaggedOutput {
     /// The outputs of a transaction whose payloads are known.
     pub(super) fn known(height: BlockHeight, tx: &CompactTx) -> impl Iterator<Item = Self> + '_ {
-        let outputs = tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads);
+        let outputs = tx
+            .validated_ironwood(crate::proto::ironwood::IronwoodProjection::Supplemental)
+            .into_iter()
+            .flat_map(|view| view.outputs());
         outputs
             .enumerate()
-            .filter_map(move |(output_index, (action, payload))| {
+            .filter_map(move |(output_index, action)| {
                 Some(Self {
                     height,
                     tx_index: tx.index,
                     output_index,
-                    nullifier: action.nullifier.as_slice().try_into().ok()?,
-                    cmx: action.cmx.as_slice().try_into().ok()?,
-                    ephemeral_key: action.ephemeral_key.as_slice().try_into().ok()?,
-                    prefix: action.ciphertext.as_slice().try_into().ok()?,
-                    payload: OpaquePayload::from_bytes(payload.clone()).ok()?,
+                    nullifier: action.nullifier.try_into().ok()?,
+                    cmx: action.cmx.try_into().ok()?,
+                    ephemeral_key: action.ephemeral_key.try_into().ok()?,
+                    prefix: action.ciphertext.try_into().ok()?,
+                    payload: OpaquePayload::from_bytes(action.opaque_payload.to_vec()).ok()?,
                 })
             })
     }
@@ -80,7 +83,7 @@ impl TaggedOutput {
         .trial_decrypt_with_key(&self.prefix, ivk, kem, to)
     }
 
-    pub(super) fn is_action(&self, action: &CompactOrchardAction) -> bool {
+    pub(super) fn is_action(&self, action: crate::proto::ironwood::IronwoodOutput<'_>) -> bool {
         action.nullifier == self.nullifier
             && action.cmx == self.cmx
             && action.ephemeral_key == self.ephemeral_key

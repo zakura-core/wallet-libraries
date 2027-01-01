@@ -45,7 +45,15 @@ fn directory_payments(st: &Wallet, height: BlockHeight, keys: &[FullViewingKey])
         let tree = block.chain_metadata.as_ref().unwrap();
         let first = tree.ironwood_commitment_tree_size as usize - keys.len();
         let tx = &block.vtx[0];
-        for (index, (action, key)) in tx.ironwood_actions.iter().zip(keys).enumerate() {
+        for (index, (action, key)) in tx
+            .validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs()
+            .zip(keys)
+            .enumerate()
+        {
             let payment = DirectoryPayment {
                 height: height.into(),
                 block_hash: block.hash().0,
@@ -76,7 +84,13 @@ fn directory_payments(st: &Wallet, height: BlockHeight, keys: &[FullViewingKey])
 fn find_one_time_notes(st: &mut Wallet, account: AccountUuid, paid: &[Paid]) {
     let (mut leaves, mut end) = (vec![], None);
     let read = |block: &CompactBlock| {
-        let actions = block.vtx.iter().flat_map(|tx| &tx.ironwood_actions);
+        let actions = block.vtx.iter().flat_map(|tx| {
+            tx.validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs()
+        });
         leaves.extend(actions.map(|a| <[u8; 32]>::try_from(&a.cmx[..]).unwrap()));
         end = Some(PublicationEnd {
             height: block.height(),

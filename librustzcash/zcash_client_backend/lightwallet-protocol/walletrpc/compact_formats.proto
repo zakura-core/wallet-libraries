@@ -25,9 +25,9 @@ message ChainMetadata {
 //   3. Update your witnesses to generate new spend proofs.
 //   4. Spend UTXOs associated to t-addresses of your wallet.
 //
-// Currently, the `header` field should always be unset (empty). In the future, 
-// the presence or absence of header data may be made dependent on request 
-// parameters, although it is likely that such flexibility will only be provided via 
+// Currently, the `header` field should always be unset (empty). In the future,
+// the presence or absence of header data may be made dependent on request
+// parameters, although it is likely that such flexibility will only be provided via
 // newly-added service methods, not via existing APIs.
 message CompactBlock {
     // Field 1 (`protoVersion`) was removed; see
@@ -41,10 +41,8 @@ message CompactBlock {
     bytes header = 6;                // if present, full header (as returned by the getblock RPC)
     repeated CompactTx vtx = 7;      // zero or more compact transactions from this block
     ChainMetadata chainMetadata = 8; // information about the state of the chain as of this block
-    // MUST be true on every block returned by `GetBlockRange` with
-    // `PoolType.IRONWOOD_OPAQUE_PAYLOADS`, including heights with no matching
-    // outputs. Servers MUST fail the request if coverage is incomplete.
-    // False for all other requests, including nullifier streams.
+    // True on every `GetBlockRange` block when `IRONWOOD_OPAQUE_PAYLOADS` is
+    // requested; false otherwise.
     bool ironwoodOpaquePayloadsIncluded = 9;
 }
 
@@ -55,8 +53,7 @@ message CompactBlock {
 // it can optionally include the minimum necessary data to detect payments to transparent addresses
 // related to your wallet.
 // It can also include post-quantum (PQ) transparent inputs and outputs.
-// For v7 post-quantum shielded operations, it can also carry unpaired Orchard
-// and Ironwood spend nullifiers without paired note commitments.
+// For v7 it also carries Orchard key-switch spends and Ironwood JoinSplits.
 message CompactTx {
     // The index of the transaction within the block.
     uint64 index = 1;
@@ -89,10 +86,7 @@ message CompactTx {
     repeated CompactSaplingOutput outputs = 5;
     repeated CompactOrchardAction actions = 6;
 
-    // For v7 Ironwood variant 1 (Hinoki), one entry per encrypted output
-    // in JoinSplit order, then output order within each JoinSplit. The
-    // nullifier is the input nullifier at the same index in that JoinSplit.
-    // Pairing starts over at each JoinSplit, even for unequal counts.
+    // Ironwood variant 0 only. Variant 1 uses ironwoodJoinSplits.
     repeated CompactOrchardAction ironwoodActions = 9;
 
     // `CompactTxIn` values corresponding to the `vin` entries of the full transaction.
@@ -121,57 +115,33 @@ message CompactTx {
     // evidence that the transaction has no PQ outputs.
     repeated CompactPqTxOut pqVout = 11;
 
-    // Unpaired Orchard spend nullifiers from v7 post-quantum shielded key
-    // switches, in transaction order. Each entry is a 32-byte canonical
-    // Orchard nullifier encoding.
-    //
-    // Unlike `actions`, these spends do not create Orchard note commitments.
-    // Clients MUST mark matching notes spent without appending leaves to the
-    // Orchard note commitment tree. Ordinary Orchard spends appear only in
-    // `actions`.
-    //
-    // Included when `PoolType.ORCHARD` is selected (including default shielded
-    // requests) and in `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`,
-    // `GetBlockRangeNullifiers`, and `GetMempoolTx`, when
-    // `LightdInfo.pqShieldedSupport` is true. Clients MUST check that flag
-    // before treating an empty list as evidence that a transaction has no
-    // unpaired Orchard spends. Pre-NU9 clients that ignore unknown fields
-    // will silently miss these spends.
+    // [32] Unpaired v7 Orchard spend nullifiers (key switches), in transaction
+    // order. Populated when `LightdInfo.pqShieldedSupport` is true; does not
+    // append note commitments.
     repeated bytes orchardSpendNullifiers = 12;
 
-    // Unpaired Ironwood spend nullifiers from v7 post-quantum shielded key
-    // switches and payments, in record order. Each entry is a 32-byte
-    // canonical Ironwood nullifier encoding.
-    //
-    // Within each JoinSplit record, nullifiers paired with encrypted outputs
-    // stay in `ironwoodActions`; remaining inputs without paired outputs
-    // appear here. Clients MUST mark matching notes spent without appending
-    // leaves to the Ironwood note commitment tree.
-    //
-    // Included when `PoolType.IRONWOOD` is selected (including default
-    // shielded requests) and in `GetBlock`, `GetBlockNullifiers`,
-    // `GetBlockRange`, `GetBlockRangeNullifiers`, and `GetMempoolTx`, when
-    // `LightdInfo.pqShieldedSupport` is true. Clients MUST check that flag
-    // before treating an empty list as evidence that a transaction has no
-    // unpaired Ironwood spends. Pre-NU9 clients that ignore unknown fields
-    // will silently miss these spends.
-    repeated bytes ironwoodSpendNullifiers = 13;
+    // Ironwood bundle variant when selected (1 for v7 JoinSplits; 0 otherwise).
+    uint32 ironwoodBundleVariant = 13;
 
-    // When `PoolType.IRONWOOD_OPAQUE_PAYLOADS` is selected, servers MUST
-    // copy one complete payload per v7 Ironwood variant-1 encrypted output
-    // in the order defined for `ironwoodActions`, even when that field is
-    // filtered out. Unpaired spends have no payload. Each entry MUST be
-    // exactly 1,690 bytes. Hybrid payments use a 1,658-byte compact Kemeleon
-    // ciphertext followed by a 32-byte discovery tag.
-    // Empty for all other bundles and when payloads are not selected.
-    repeated bytes ironwoodOpaquePayloads = 14;
+    // v7 Ironwood variant-1 JoinSplits, in transaction order. Populated when
+    // `LightdInfo.pqShieldedSupport` is true.
+    repeated CompactIronwoodJoinSplit ironwoodJoinSplits = 14;
+}
 
-    // When `LightdInfo.ironwoodJoinSplitPayloadSupport` is true, report 1
-    // for Hinoki JoinSplit bundles on `GetBlock` and on `GetBlockRange` or
-    // `GetMempoolTx` requests selecting `IRONWOOD` (including the default
-    // shielded selection) or `IRONWOOD_OPAQUE_PAYLOADS` or both. Zero for
-    // variant 0, absent Ironwood bundles, other selections and nullifier streams.
-    uint32 ironwoodBundleVariant = 15;
+// A compact v7 Ironwood variant-1 JoinSplit record, preserving wire order.
+// `IRONWOOD` populates `nullifiers` and compact `outputs`;
+// `IRONWOOD_OPAQUE_PAYLOADS` populates `outputs[*].opaquePayload` (omitting
+// other fields if `IRONWOOD` is not requested); nullifier RPCs omit `outputs`.
+message CompactIronwoodJoinSplit {
+    repeated bytes nullifiers = 1; // [32] Input note nullifiers.
+    repeated CompactIronwoodOutput outputs = 2;
+}
+
+message CompactIronwoodOutput {
+    bytes cmx = 1;           // [32] Note commitment x-coordinate.
+    bytes ephemeralKey = 2;  // [32] Ephemeral public key.
+    bytes ciphertext = 3;    // [52] First 52 bytes of encCiphertext.
+    bytes opaquePayload = 4; // [1690] Opaque payload when requested; empty otherwise.
 }
 
 // A compact representation of a transparent transaction input.

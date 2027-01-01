@@ -39,16 +39,21 @@ fn outgoing_candidates<A>(
     }
 }
 
+fn eligible_for_pir(tx: &CompactTx) -> bool {
+    tx.validated_ironwood(crate::proto::ironwood::IronwoodProjection::Compact)
+        .is_ok_and(super::is_ironwood_pir_candidate)
+}
+
 #[test]
 fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
     use crate::proto::compact_formats::CompactTx;
     let empty = CompactTx::default();
-    assert!(!super::is_ironwood_pir_candidate(&empty));
+    assert!(!eligible_for_pir(&empty));
     let pure = CompactTx {
         ironwood_actions: vec![Default::default()],
         ..empty
     };
-    assert!(super::is_ironwood_pir_candidate(&pure));
+    assert!(eligible_for_pir(&pure));
     for field in 0..7 {
         let mut mixed = pure.clone();
         match field {
@@ -58,10 +63,41 @@ fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
             3 => mixed.outputs.push(Default::default()),
             4 => mixed.actions.push(Default::default()),
             5 => mixed.orchard_spend_nullifiers.push(vec![0; 32]),
-            6 => mixed.ironwood_spend_nullifiers.push(vec![0; 32]),
+            6 => mixed.ironwood_join_splits.push(Default::default()),
             _ => unreachable!(),
         }
-        assert!(!super::is_ironwood_pir_candidate(&mixed), "field {field}");
+        assert!(!eligible_for_pir(&mixed), "field {field}");
+    }
+}
+
+#[test]
+fn pir_accepts_pure_payments_and_key_switches_but_rejects_mixed_transactions() {
+    use crate::proto::compact_formats::{CompactIronwoodJoinSplit, CompactIronwoodOutput};
+
+    let output = CompactIronwoodOutput {
+        cmx: vec![0; 32],
+        ephemeral_key: vec![0; 32],
+        ciphertext: vec![0; 52],
+        opaque_payload: vec![],
+    };
+    for (inputs, outputs) in [(2, 2), (5, 5), (10, 2)] {
+        let mut tx = CompactTx {
+            ironwood_bundle_variant: 1,
+            ironwood_join_splits: vec![CompactIronwoodJoinSplit {
+                nullifiers: vec![vec![0; 32]; inputs],
+                outputs: vec![output.clone(); outputs],
+            }],
+            ..Default::default()
+        };
+        assert!(eligible_for_pir(&tx));
+        tx.vout.push(Default::default());
+        assert!(!eligible_for_pir(&tx));
+        tx.vout.clear();
+        tx.ironwood_join_splits[0].outputs.clear();
+        let spends = tx
+            .validated_ironwood(crate::proto::ironwood::IronwoodProjection::NullifiersOnly)
+            .unwrap();
+        assert!(!super::is_ironwood_pir_candidate(spends));
     }
 }
 
