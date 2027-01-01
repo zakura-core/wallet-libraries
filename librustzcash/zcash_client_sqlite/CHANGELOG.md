@@ -7,6 +7,11 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Fixed
+
+- Lowering the birthday of an account that has hybrid addresses makes the wallet search the blocks
+  from there on again, by tag or in full.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Added
@@ -34,9 +39,6 @@ and this library adheres to Rust's notion of
   so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.
 
 ### Fixed
-
-- Lowering the birthday of an account that has hybrid addresses makes the wallet search the blocks
-  from there on again, by tag or in full.
 
 - A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
   refused or marked as disputed when the wallet has the whole transaction.
