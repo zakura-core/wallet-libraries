@@ -458,7 +458,7 @@ the same when it saves the payment. It never asks a server while it builds one.
 | Tags | Which |
 | --- | --- |
 | First payments | All issued external addresses and those with index 0 to `n + 9`, where `n` is one more than the highest index that has received a hybrid payment, with any tag, or 0 if none has |
-| Each channel | The next 20 counters after the highest one seen, plus up to 20 skipped counters |
+| Each channel | The next 20 counters after the highest one seen, the last 5 up to that one even if they were seen, plus up to 20 skipped counters |
 | Change | The next 20 counters after the highest one seen, plus up to 20 skipped counters |
 
 Before it has seen any counter, that is 1 to 20 for a channel and 0 to 19 for change. A wallet must
@@ -478,7 +478,12 @@ For each output:
 Keep skipped counters separately for each channel and for change. When a payment advances the
 highest counter, add the counters it skipped in increasing order. Drop the oldest whenever the
 list exceeds 20. A payment that fills a gap removes just that counter. Never add a dropped counter
-back. For example, after channel payments 20 and 40, watch 19, 21 through 39 and 41 through 60.
+back. For example, after channel payments 20 and 40, watch 19 and 21 through 60.
+
+A channel keeps its last 5 counters because a sender can use one twice: two wallets with the same
+seed don't always know of each other's payments. Anyone can copy a tag that is on the chain, but the
+copy fails step 2 and changes nothing. Change keeps none. Each would be one more query for every
+wallet, and an account that knows the spent notes finds the change anyway.
 
 An address can have many channels, one or more for each sender.
 
@@ -604,14 +609,14 @@ Rust code.
   count them.
 - A later payment that is mined before the first one needs a full scan, since its recipient did not
   know the channel yet. A full scan also finds late payments whose skipped counters were dropped,
-  and payments that used a counter twice or too far ahead.
+  payments that used a counter too far ahead, and those that used one again after 5 later ones.
 - A tag scan that starts at a height can miss payments in older channels and change with a high
   counter. A wallet needs a full scan from there.
 - This scheme shares its viewing key with ordinary payments. If a careless sender encrypts to a
   hybrid address with ECDH alone, the wallet receives the payment and can't warn that the note
   lacks the second secret, unless it remembers which addresses it gave out as hybrid.
 - Anyone with an address can open many channels to it with small payments. Each adds 20 tags to
-  watch for, plus at most 20 more for skipped counters. For a wallet that finds payments by tag,
+  watch for, plus at most 5 for used and 20 for skipped counters. For a wallet that finds payments by tag,
   each of those is one more query.
 - The Kemeleon code here takes variable time.
 

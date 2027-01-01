@@ -23,6 +23,10 @@ use super::{
 pub const ADDRESS_WINDOW: usize = 10;
 /// Channel and change counters only require additional tag lookups.
 const COUNTER_WINDOW: u64 = 20;
+/// How many of the last counters of a channel a recipient watches even after it has seen them. Two
+/// wallets with the same seed can use a counter twice. Change has no such counters: an account reads
+/// all of a transaction that spends its notes, and each counter is one more query.
+const USED_WINDOW: u64 = 5;
 
 /// Tracks the next counter after the highest one observed.
 #[derive(Clone, PartialEq)]
@@ -49,6 +53,15 @@ impl Counters {
         self.next + COUNTER_WINDOW
     }
 
+    /// The first counter that a recipient watches whether or not it has seen it.
+    fn window_start(&self) -> u64 {
+        match self.sequence {
+            Sequence::Channel => self.next.saturating_sub(USED_WINDOW),
+            Sequence::Change => self.next,
+        }
+        .max(self.sequence.start())
+    }
+
     fn tag(&self, network: &Network, counter: u64, cmx: &[u8; 32]) -> Tag {
         self.sequence
             .tag(&network.genesis, &self.secret, counter, cmx)
@@ -71,7 +84,8 @@ impl Counters {
     }
 }
 
-/// A receiver watches the next 20 counters and up to 20 skipped ones per sequence.
+/// A receiver watches the next 20 counters and up to 20 skipped ones per sequence, and in a channel
+/// also the last 5.
 #[derive(Clone)]
 struct WatchedCounters {
     counters: Counters,
@@ -103,9 +117,11 @@ impl WatchedCounters {
         entry: impl Fn(u64) -> T,
     ) {
         let counters = &mut self.counters;
-        expected.remove(&counters.lookup(network, counter));
         if counter < counters.next {
             self.gaps.retain(|&gap| gap != counter);
+            if counter < counters.window_start() {
+                expected.remove(&counters.lookup(network, counter));
+            }
             return;
         }
 
@@ -117,8 +133,11 @@ impl WatchedCounters {
             }
             self.gaps.push_back(gap);
         }
-        let first = counters.window_end();
+        let (start, first) = (counters.window_start(), counters.window_end());
         counters.advance(counter);
+        for n in (start..counters.window_start()).filter(|n| !self.gaps.contains(n)) {
+            expected.remove(&counters.lookup(network, n));
+        }
         for n in first..counters.window_end() {
             expected.insert(counters.lookup(network, n), entry(n));
         }
@@ -418,7 +437,8 @@ impl AccountTracker {
     /// Also fetch every transaction whose nullifiers spend a note of this account.
     /// A payment without change can have no matching tag. Pass transactions selected
     /// by either rule to [`Self::read_tagged`] in chain order.
-    /// Each channel and the change sequence retain at most 20 skipped counters.
+    /// Each channel and the change sequence retain at most 20 skipped counters. A channel also
+    /// keeps its last 5, in case a sender uses one twice.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
     }
@@ -639,7 +659,7 @@ impl IncomingTracker {
     }
 
     /// Whether to download a transaction for this external tag.
-    /// Each channel retains up to 20 skipped counters. Use [`Self::read`] on all
+    /// Each channel retains its last 5 counters and up to 20 skipped ones. Use [`Self::read`] on all
     /// transactions to recover payments whose counters have been dropped.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.expected.contains_key(&lookup(tag))
@@ -802,7 +822,8 @@ mod tests {
     #[test]
     fn repeated_jumps_keep_the_lookup_table_bounded() {
         let network = Network::TESTNET;
-        for sequence in [Sequence::Channel, Sequence::Change] {
+        // A channel also keeps the counter that it has just seen.
+        for (sequence, used) in [(Sequence::Channel, 1), (Sequence::Change, 0)] {
             let mut expected = HashMap::new();
             let mut watched = WatchedCounters::new(
                 Counters::new(sequence, [7; 32]),
@@ -813,7 +834,31 @@ mod tests {
             for step in 1..=100 {
                 let last = watched.counters.window_end() - 1;
                 watched.consume(&network, last, &mut expected, |n| n);
-                assert_eq!(expected.len(), if step == 1 { 39 } else { 40 });
+                assert_eq!(expected.len(), if step == 1 { 39 } else { 40 } + used);
+            }
+        }
+    }
+
+    #[test]
+    fn a_channel_keeps_its_last_five_counters() {
+        let network = Network::TESTNET;
+        for (sequence, kept) in [(Sequence::Channel, 5), (Sequence::Change, 0)] {
+            let mut expected = HashMap::new();
+            let counters = Counters::new(sequence, [7; 32]);
+            let first = counters.next;
+            let mut watched = WatchedCounters::new(counters, &network, &mut expected, |n| n);
+            // The third counter comes last. Each one comes twice, which changes nothing.
+            for n in [0, 1, 3, 4, 5, 6, 7, 8, 9, 2] {
+                for _ in 0..2 {
+                    watched.consume(&network, first + n, &mut expected, |n| n);
+                }
+                let next = watched.counters.next;
+                let start = next.saturating_sub(kept).max(first);
+                let skipped = (n > 2).then_some(first + 2);
+                let wanted: HashSet<_> = (start..next + 20).chain(skipped).collect();
+                let actual: HashSet<_> = expected.values().copied().collect();
+                assert_eq!(actual, wanted, "after {n}");
+                assert_eq!(expected.len(), wanted.len());
             }
         }
     }

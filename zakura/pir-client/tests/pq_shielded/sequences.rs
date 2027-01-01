@@ -440,12 +440,18 @@ enum Tag {
 struct Counters {
     next: u64,
     skipped: Vec<u64>,
+    /// How many of the last ones it also looks for again.
+    used: u64,
 }
 
 impl Counters {
-    fn new(next: u64) -> Self {
+    fn new(next: u64, used: u64) -> Self {
         let skipped = vec![];
-        Self { next, skipped }
+        Self {
+            next,
+            skipped,
+            used,
+        }
     }
 
     /// Returns whether the wallet looks for `counter`, and then goes on from there.
@@ -456,7 +462,7 @@ impl Counters {
         if counter < self.next {
             let before = self.skipped.len();
             self.skipped.retain(|skipped| *skipped != counter);
-            return self.skipped.len() < before;
+            return self.skipped.len() < before || counter + self.used >= self.next;
         }
         self.skipped.extend(self.next..counter);
         let extra = self.skipped.len().saturating_sub(COUNTERS as usize);
@@ -696,7 +702,7 @@ fn within_reach_of_tags<'a>(
 ) -> BTreeSet<CoinId> {
     let mut found = BTreeSet::new();
     let mut known = addresses.unwrap_or_default();
-    let mut change = [(); 2].map(|()| Counters::new(0));
+    let mut change = [(); 2].map(|()| Counters::new(0, 0));
     let mut channels = HashMap::new();
     for (id, coin) in txs.flat_map(Tx::ids) {
         let is_found = match coin.tag {
@@ -710,7 +716,7 @@ fn within_reach_of_tags<'a>(
                 let in_reach = address < known[coin.account] + WINDOW
                     || (addresses.is_none() && address < coin.issued);
                 if in_reach {
-                    channels.insert(secret, Counters::new(1));
+                    channels.insert(secret, Counters::new(1, 5));
                 }
                 in_reach
             }
@@ -2622,7 +2628,6 @@ fn a_balance_stays_when_the_mode_changes() {
 /// Two wallets with one seed each pay the same address and don't know of each other's payment, so
 /// both payments have the same tag number.
 #[test]
-#[ignore = "a search by tag stops looking for a number once it has found a payment with it"]
 fn a_search_finds_both_payments_with_the_same_tag_number() {
     let mut world = World::new(0, false);
     world.has_modes = true;
