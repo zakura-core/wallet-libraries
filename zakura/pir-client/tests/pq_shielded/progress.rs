@@ -435,44 +435,6 @@ fn an_address_that_the_server_was_not_asked_for_makes_the_answer_useless() {
 }
 
 #[test]
-fn recording_payments_in_successive_batches_keeps_the_same_search_current() {
-    let (mut st, first, height, start) = paid_wallet();
-    let account = st.test_account().unwrap().id();
-    st.wallet_mut()
-        .db_mut()
-        .retain_hybrid_addresses(account, 1)
-        .unwrap();
-    let between = st.latest_cached_block().unwrap().chain_state().clone();
-    let second = repeat(&st, &first, 1);
-    let (next, _) = st.generate_next_block_from_tx(1, &second);
-    st.wallet_mut().update_chain_tip(next).unwrap();
-    let by_tag = answer(resume(&st), &blocks(&st, height, 2).0);
-    assert_eq!(found(&by_tag), [height, next]);
-    assert!(queue(&mut st, &by_tag));
-    let earlier = st
-        .wallet()
-        .db()
-        .discovered_transactions(height)
-        .unwrap()
-        .revision;
-    for (at, prior) in [(height, start), (next, between)] {
-        let ordinary = ordinary_blocks(&st, at, 1);
-        assert!(search(&mut st, &by_tag, &ordinary, &prior));
-        let db = st.wallet().db();
-        assert_eq!(
-            db.discovered_transactions(height).unwrap().revision,
-            earlier
-        );
-        assert_ne!(
-            db.discovered_transactions(at + 1).unwrap().revision,
-            earlier
-        );
-    }
-    assert_eq!(first_undiscovered(&st), next + 1);
-    assert_eq!(receipt_count(&st, &second), 2);
-}
-
-#[test]
 fn a_full_scan_that_reveals_an_earlier_channel_invalidates_an_outstanding_search() {
     let (mut st, first, height, start) = paid_wallet();
     let account = st.test_account().unwrap().id();
@@ -592,7 +554,7 @@ fn a_spend_that_shows_up_late_reopens_a_searched_block() {
     assert_eq!(first_undiscovered(&st), tip + 1);
     let saved = st.wallet().db().discovered_transactions(tip + 1).unwrap();
     assert_eq!(
-        saved.transactions.iter().map(|tx| tx.0).collect::<Vec<_>>(),
+        saved.iter().map(|tx| tx.0).collect::<Vec<_>>(),
         [first, tip]
     );
 }

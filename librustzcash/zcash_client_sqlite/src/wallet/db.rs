@@ -623,11 +623,6 @@ pub(super) const INDEX_HYBRID_DISCOVERED_AWAITS: &str = "
 CREATE INDEX idx_hybrid_discovered_blocks_awaits ON hybrid_discovered_blocks (
     awaits_height ASC
 ) WHERE awaits_height IS NOT NULL";
-/// Revisions are local identifiers, independent across wallets and retained across rewinds.
-pub(super) const TABLE_HYBRID_HISTORY_REVISIONS: &str = "CREATE TABLE hybrid_history_revisions (
-                height INTEGER PRIMARY KEY,
-                revision BLOB NOT NULL DEFAULT (randomblob(16))
-            )";
 pub(super) const TABLE_HYBRID_COMPACT: &str = "CREATE TABLE hybrid_compact_transactions (
                 txid BLOB PRIMARY KEY NOT NULL,
                 height INTEGER NOT NULL REFERENCES blocks(height) ON DELETE CASCADE,

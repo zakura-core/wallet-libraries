@@ -2141,17 +2141,6 @@ pub trait HybridHistory: HybridAddressStore {
     ) -> Result<Vec<(crate::proto::compact_formats::CompactTx, bool)>, Self::Error>;
 }
 
-/// The inputs for rebuilding payment tags, read together from one wallet snapshot.
-#[cfg(feature = "orchard")]
-pub struct DiscoveryHistory {
-    /// An opaque revision for the history strictly below the search start. It must change
-    /// when that history changes, including corrections and removals. No revision is needed
-    /// for a prefix that has never held a payment.
-    pub revision: Option<[u8; 16]>,
-    /// The wallet's compact transactions in chain order.
-    pub transactions: Vec<(BlockHeight, crate::proto::compact_formats::CompactTx)>,
-}
-
 /// Storage for a wallet that finds its hybrid payments by their tags, without the payloads of
 /// others. See [`DiscoveryAnswer`] for the steps.
 ///
@@ -2166,11 +2155,15 @@ pub trait DiscoveryStore: WalletWrite {
     fn first_undiscovered_block(&self) -> Result<Option<BlockHeight>, <Self as WalletRead>::Error>;
 
     /// The transactions with hybrid outputs of the wallet in the blocks below `end`, in chain
-    /// order, and the revision of that history. Payloads that the wallet does not know are empty.
+    /// order. Payloads that the wallet does not know are empty.
+    #[allow(clippy::type_complexity)]
     fn discovered_transactions(
         &self,
         end: BlockHeight,
-    ) -> Result<DiscoveryHistory, <Self as WalletRead>::Error>;
+    ) -> Result<
+        Vec<(BlockHeight, crate::proto::compact_formats::CompactTx)>,
+        <Self as WalletRead>::Error,
+    >;
 
     /// Queues the scanned blocks that `answer` is about, except those that were searched before
     /// and in which it has nothing new. Returns `false`, and queues nothing, if the answer does not

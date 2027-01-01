@@ -1893,13 +1893,14 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
     fn discovered_transactions(
         &self,
         end: BlockHeight,
-    ) -> Result<data_api::DiscoveryHistory, SqliteClientError> {
-        wallet::transparent_ledger::with_read_snapshot(self.conn.borrow(), |conn| {
-            Ok(data_api::DiscoveryHistory {
-                revision: wallet::hybrid_discovery::history_revision(conn, end)?,
-                transactions: wallet::hybrid_discovery::discovered_transactions(conn, end)?,
-            })
-        })
+    ) -> Result<
+        Vec<(
+            BlockHeight,
+            zcash_client_backend::proto::compact_formats::CompactTx,
+        )>,
+        SqliteClientError,
+    > {
+        wallet::hybrid_discovery::discovered_transactions(self.conn.borrow(), end)
     }
 
     fn queue_discovery(
@@ -1907,8 +1908,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         answer: &zcash_client_backend::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
     ) -> Result<bool, SqliteClientError> {
         self.transactionally(|wdb| {
-            let revision = wallet::hybrid_discovery::history_revision(wdb.conn.0, answer.first())?;
-            let current = answer.is_current(wdb, answer.first(), revision)?;
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, answer.first(), &earlier)?;
             if current {
                 wallet::hybrid_discovery::queue(wdb.conn.0, &wdb.params, answer)?;
             }
@@ -1926,8 +1928,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         };
         self.transactionally(|wdb| {
             // The blocks can have shown addresses that the server was asked for from there on.
-            let revision = wallet::hybrid_discovery::history_revision(wdb.conn.0, answer.first())?;
-            let current = answer.is_current(wdb, last.height + 1, revision)?;
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, last.height + 1, &earlier)?;
             if current {
                 wallet::hybrid_discovery::store_progress(wdb.conn.0, answer, blocks)?;
             }

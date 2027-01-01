@@ -15,10 +15,8 @@ and this library adheres to Rust's notion of
   does not learn which one it is.
 - Restoring more than the first ten addresses reopens both full scans and tag searches of blocks
   that could hold a payment, even when the backup arrives in several steps.
-- `wallet::init::migrations::ids::HYBRID_DISCOVERED_BLOCKS` creates the search records and the
-  revisions of earlier payment history. A wallet checks one revision instead of loading earlier
-  payments for each batch. Development databases made with the earlier draft migration must
-  be recreated.
+- `wallet::init::migrations::ids::HYBRID_DISCOVERED_BLOCKS`, the migration that creates the table for
+  this.
 
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
   payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
