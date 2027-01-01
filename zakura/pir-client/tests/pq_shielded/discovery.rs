@@ -29,10 +29,10 @@ use zcash_client_backend::{
 use zcash_keys::hybrid::delivery::{Candidate, tags::channel_secret};
 use zcash_primitives::transaction::Transaction;
 
-const ORIGIN: &str = "https://pir.test";
+pub(super) const ORIGIN: &str = "https://pir.test";
 
 /// An output in the bytes that a server has of it.
-type Slot = Vec<u8>;
+pub(super) type Slot = Vec<u8>;
 
 fn tag(slot: &Slot) -> &[u8] {
     &slot[PAYLOAD_BYTES - 32..PAYLOAD_BYTES]
@@ -50,7 +50,7 @@ struct Served {
 }
 
 /// What a server publishes. It fills tables as wallet-pir's `ironwood-shared` does.
-struct Server {
+pub(super) struct Server {
     parameters: Parameters,
     files: BTreeMap<String, Vec<u8>>,
     tables: BTreeMap<String, Served>,
@@ -66,7 +66,7 @@ fn chunk(genesis: &str, id: usize, spans: &serde_json::Value) -> Vec<u8> {
 
 impl Server {
     /// Indexes these ranges of blocks, each with its outputs in the order of the chain.
-    fn new(
+    pub(super) fn new(
         genesis: [u8; 32],
         anchor_hash: [u8; 32],
         ranges: &[(RangeInclusive<u32>, Vec<Slot>)],
@@ -266,7 +266,7 @@ impl Server {
 type Tamper = fn(&str, &mut Vec<u8>);
 
 /// The network between a wallet and its server.
-struct Host {
+pub(super) struct Host {
     server: RefCell<Server>,
     /// Every route asked for, with the length of what the wallet sent.
     requests: RefCell<Vec<(String, usize)>>,
@@ -281,10 +281,10 @@ struct Host {
 
 /// Why a request failed.
 #[derive(Debug)]
-struct Unreachable;
+pub(super) struct Unreachable;
 
 impl Host {
-    fn new(server: Server) -> Self {
+    pub(super) fn new(server: Server) -> Self {
         Self {
             server: server.into(),
             requests: RefCell::default(),
@@ -359,7 +359,7 @@ fn counts<const N: usize>(kinds: [(&str, usize); N]) -> BTreeMap<String, usize> 
 }
 
 /// What a server indexes of a block.
-fn slots(block: &CompactBlock) -> Vec<Slot> {
+pub(super) fn slots(block: &CompactBlock) -> Vec<Slot> {
     let outputs = block.vtx.iter().flat_map(|tx| {
         let outputs = tx
             .validated_ironwood(
