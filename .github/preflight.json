@@ -42,6 +42,7 @@
         "librustzcash/zcash_client_backend/src/data_api.rs",
         "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood/history.rs",
         "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood/progress.rs",
+        "librustzcash/zcash_client_sqlite/src/lib.rs",
         "librustzcash/zcash_client_sqlite/src/wallet/hybrid_discovery.rs",
         "zakura/pir-client/tests/pq_shielded/progress.rs"
       ],
