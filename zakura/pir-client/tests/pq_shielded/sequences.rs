@@ -63,6 +63,8 @@ const SECTION: u64 = 1 << 16;
 /// How many blocks can hold payments from before NU9.
 const LEGACY_BLOCKS: u32 = 8;
 const NU9: u32 = ACTIVATION + LEGACY_BLOCKS;
+/// A wallet keeps the nullifiers of fewer blocks than this below those that it has read.
+const LONG: u32 = 110;
 /// How many addresses past the last paid one a wallet watches.
 const WINDOW: u32 = 10;
 /// A wallet gives up on a transaction that left the chain after at most this many blocks.
@@ -1897,5 +1899,38 @@ fn a_spend_read_again_with_payloads_is_still_known() {
     app.scan_blocks(chain, tip..tip + 1, true);
     app.scan_blocks(chain, NU9..tip, true);
     assert!(app.up_to_date(chain) && app.has_all_payloads());
+    app.check(chain, tip);
+}
+
+/// A payment can spend an ordinary note, which the wallet found without payloads, and a hybrid one,
+/// which it finds long after it read the payment. It must then see that both are spent.
+#[test]
+fn a_hybrid_note_found_long_after_its_spend_is_spent() {
+    let mut world = World::new(0, false);
+    let to = |account, hybrid, value| (To::new(account, 0, hybrid), Scope::External, value);
+    world.pay_ironwood(vec![], 2, [to(0, false, 50_000), to(0, true, 50_000)]);
+    world.mine();
+    let spends = world.unspent(0, Kind::Ironwood);
+    assert_eq!(spends.len(), 2);
+    let paid = world.chain.height();
+    // Nothing comes back to the wallet.
+    world.pay_ironwood(spends, 0, [to(2, true, 50_000), to(2, true, 49_200)]);
+    world.mine();
+    world.mine_through(paid + LONG);
+
+    let tip = world.chain.height();
+    let World {
+        chain,
+        app,
+        scan_rng,
+        ..
+    } = &mut world;
+    app.scan(chain, Order::OldestFirst, false, 1_000, scan_rng);
+    app.turn_on_payloads();
+    // Reading the spend along with the note would show it.
+    app.scan_blocks(chain, NU9..paid + 1, true);
+    app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
+    assert!(app.up_to_date(chain) && app.has_all_payloads());
+    app.receive_records(chain);
     app.check(chain, tip);
 }

@@ -18,6 +18,9 @@ and this library adheres to Rust's notion of
 - A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
   refused or marked as disputed when the wallet has the whole transaction.
 
+- A hybrid note that a scan finds long after its spend is marked as spent, also if the wallet
+  recognized the spending payment by another note.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed
