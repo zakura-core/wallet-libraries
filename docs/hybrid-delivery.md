@@ -504,8 +504,9 @@ the ordinary blocks would otherwise learn where the payments are.
 
 Sometimes a block that was already searched must be read once more, because it has a payment or a
 spend that the wallet could not see before. Read it together with the other searched blocks of the
-same 1,000 heights. The server of the blocks then learns in which of these ranges the wallet has
-something, but not in which block.
+same 1,000 heights. Do this for every stored block queued for another search, even when the
+answer is empty. Otherwise the extra requests could reveal that the answer contained a payment.
+The block server can still observe which ranges the wallet reads again.
 
 Every scan checks at least the first ten addresses. When a backup increases the saved count
 beyond ten, reopen both full scans and tag searches of blocks that could contain payments.

@@ -191,6 +191,11 @@ fn a_block_without_its_payment_is_not_recorded() {
 
 #[test]
 fn a_retry_includes_earlier_searched_blocks_without_losing_their_progress() {
+    retry_with_previous_block(true);
+    retry_with_previous_block(false);
+}
+
+fn retry_with_previous_block(found: bool) {
     let mut st = wallet();
     store_switched_key(&mut st);
     st.generate_and_scan_empty_blocks(3);
@@ -205,14 +210,19 @@ fn a_retry_includes_earlier_searched_blocks_without_losing_their_progress() {
     assert_eq!(u32::from(before) / 1_000, u32::from(height) / 1_000);
     st.wallet_mut().update_chain_tip(height).unwrap();
     scan_without_payloads(&mut st, height, 1, &previous);
-    let retry = answer(resume(&st), &blocks(&st, height, 1).0);
+    let block = blocks(&st, height, 1);
+    let retry = if found {
+        answer(resume(&st), &block.0)
+    } else {
+        resume(&st).answered((height, block.0[0].hash()), [])
+    };
     assert_eq!(retry.first(), height);
     assert!(queue(&mut st, &retry));
     assert_eq!(queued(&st), [before..height + 1]);
     assert_eq!(first_undiscovered(&st), height);
     let ordinary = ordinary_blocks(&st, before, 2);
     assert!(search(&mut st, &retry, &ordinary, &prior));
-    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(receipt_count(&st, &tx), if found { 2 } else { 1 });
     assert_eq!(first_undiscovered(&st), height + 1);
 }
 

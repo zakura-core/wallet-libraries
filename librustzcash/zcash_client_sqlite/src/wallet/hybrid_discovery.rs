@@ -155,25 +155,26 @@ pub(crate) fn queue<P: consensus::Parameters>(
         )?
         .query_map(range, |row| row.get(0))?
         .collect::<Result<BTreeSet<u32>, _>>()?;
-    let mut padded = BTreeSet::new();
+    // Pad every stored block due for another read. Otherwise the extra requests
+    // alone would reveal whether the answer contained a payment in that block.
+    let mut padded: BTreeSet<_> = heights.iter().map(|&h| around(h.into())).collect();
     let outputs = answer.payloads().outputs();
     for output in outputs.filter(|output| (first..=last).contains(&output.height)) {
         // A payment in a block that was searched before can belong to a channel that is new.
-        // A missing payment can itself be the reason the block has no discovery record.
-        // Pad that retry too, even when the block is already in the queue.
-        let [start, end] = around(output.height);
-        if !padded.contains(&start)
+        let bucket = around(output.height);
+        if !padded.contains(&bucket)
             && block_is_stored(conn, output.height)?
             && !is_stored(conn, output)?
         {
-            padded.insert(start);
-            // Also include earlier searched blocks if the retry begins at the missing payment.
-            let mut stored = conn.prepare_cached(
-                "SELECT height FROM hybrid_discovered_blocks WHERE height BETWEEN ?1 AND ?2",
-            )?;
-            for height in stored.query_map([start, end], |row| row.get(0))? {
-                heights.insert(height?);
-            }
+            padded.insert(bucket);
+        }
+    }
+    let mut stored = conn.prepare_cached(
+        "SELECT height FROM hybrid_discovered_blocks WHERE height BETWEEN ?1 AND ?2",
+    )?;
+    for bucket in padded {
+        for height in stored.query_map(bucket, |row| row.get(0))? {
+            heights.insert(height?);
         }
     }
     for queued in runs(&heights.into_iter().collect::<Vec<_>>()) {
