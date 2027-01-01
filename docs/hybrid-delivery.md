@@ -591,7 +591,9 @@ Rust code.
 
 ## Known limits
 
-- A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
+- A server can hide a payment by withholding its tag or changing it. Only a full scan finds it. If it
+  was the first payment of a channel, the wallet also misses the later ones, even if a server returns
+  them.
 - A tag scan does not find a payment to an address that was given out without the discovery flag, nor
   change from a time when the wallet did not tag it. The wallet can't know that it misses them, unless
   it downloads their transaction for another note that it received or spent there.
