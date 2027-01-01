@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2027-01-01
+
 ### Added
 
 - `discovery`, behind the `discovery` feature: finds a wallet's hybrid payments by their tags

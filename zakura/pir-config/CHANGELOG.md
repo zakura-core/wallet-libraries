@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0-alpha.2 - 2027-01-01
+
+- Use PIR protocol 0.3.0-alpha.2.
+
 ## 0.3.0-alpha.1 - 2026-12-31
 
 - Use the 0.3.0-alpha.1 PIR protocol and clarify how clients append product routes to each server URL.

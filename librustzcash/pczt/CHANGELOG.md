@@ -7,6 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2027-01-01
+
+### Changed
+
+- Use Common 8.0.0-alpha.12 for transaction assembly.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Changed
 
 - `v3::IronwoodPayment::check_scripts` also verifies the scripts of PQ transparent coins, including
@@ -15,8 +23,6 @@ and this library adheres to Rust's notion of
 ### Removed
 
 - `v3::IronwoodPayment::verify_vault_signatures`. `check_scripts` does the same.
-
-## [0.3.0-alpha.1] - 2026-12-31
 
 ### Changed
 
