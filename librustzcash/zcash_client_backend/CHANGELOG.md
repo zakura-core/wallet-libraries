@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2027-01-01
+
 ### Fixed
 
 - A tag search must restart if an earlier scan reveals a payment channel while the search is
@@ -15,34 +17,19 @@ and this library adheres to Rust's notion of
 - Pure Ironwood key switches remain eligible for private enhancement. Compact block scans
   reject heights outside the wallet's supported range before caching the block.
 
-- `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
-  conflicts.
-
 ### Changed
 
+- NU9 sync reads [direct Ironwood JoinSplits](https://github.com/zcashlabs/lightwallet-protocol/pull/6)
+  in `CompactTx::ironwood_join_splits`. Use `ironwood_outputs()` for leaves and
+  `ironwood_nullifiers()` for spends. Each output carries its own optional payload.
+  Replace servers and wallets using the previous unreleased flat encoding together.
+  Rebuild compact caches and rescan NU9 blocks stored in that encoding.
+
 - `CompactTx::validated_ironwood` returns the checked view for iterating Ironwood outputs, counting leaves, and identifying payments. Select `IronwoodProjection` explicitly for compact blocks, full payloads, nullifiers, or locally supplemented scans.
-
-- A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
-  instead of 20 in two. The number of proofs is public, so a second one showed that the account held
-  more than 10. More notes take more transactions, which `plan_key_switches` lists, and so do those
-  of each one-time address. `largest_key_switch_payment` is lower for such accounts.
-
-- `pq_shielded::Request::IronwoodPayment` takes a list of payments: one address of any kind, or up
-  to `PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
 
 - `pq_shielded::Request::IronwoodPayment` also takes `Spendable::Checked` notes, so a wallet that
   skips blocks can pay one shielded address from its switched key. `largest_payment` now takes the
   network parameters and a `Spendable`, as `largest_key_switch_payment` does.
-
-- `pq_shielded::Error::InsufficientFunds` replaces the `Invalid` errors for an amount that the notes
-  which can be spent now don't cover.
-
-- `pq_shielded::plan_shielding` takes the `CoinSigner`, and `Shielding::propose` an optional payment
-  to someone else's shielded address. Shielded coins become one note of change instead of two notes
-  at a receiving address. PQ transparent coins of one key share a signature where that shields more.
-
-- Keystone requests and replies have version 16, so devices need new firmware.
-  `Draft::read_keystone_approval` also returns the scripts of the coins.
 
 ### Added
 
@@ -56,12 +43,41 @@ and this library adheres to Rust's notion of
 - `TagDiscovery::address_lookups` identifies first payments to look for in earlier blocks when
   the wallet starts watching more addresses.
 
+- `InputSource::select_unspent_switched_ironwood_notes`.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Fixed
+
+- `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
+  conflicts.
+
+### Changed
+
+- A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
+  instead of 20 in two. The number of proofs is public, so a second one showed that the account held
+  more than 10. More notes take more transactions, which `plan_key_switches` lists, and so do those
+  of each one-time address. `largest_key_switch_payment` is lower for such accounts.
+
+- `pq_shielded::Request::IronwoodPayment` takes a list of payments: one address of any kind, or up
+  to `PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
+
+- `pq_shielded::Error::InsufficientFunds` replaces the `Invalid` errors for an amount that the notes
+  which can be spent now don't cover.
+
+- `pq_shielded::plan_shielding` takes the `CoinSigner`, and `Shielding::propose` an optional payment
+  to someone else's shielded address. Shielded coins become one note of change instead of two notes
+  at a receiving address. PQ transparent coins of one key share a signature where that shields more.
+
+- Keystone requests and replies have version 16, so devices need new firmware.
+  `Draft::read_keystone_approval` also returns the scripts of the coins.
+
+### Added
+
 - `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
   elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
   in them and does not mark the block as fully scanned. A store replaces such payloads with
   `take_payloads` once it has the transaction.
-
-- `InputSource::select_unspent_switched_ironwood_notes`.
 
 - `pq_shielded` pays a transparent or PQ transparent address from switched notes, with
   `propose_payment` or `Request::IronwoodPayment`. That makes the amount public.
@@ -79,8 +95,6 @@ and this library adheres to Rust's notion of
 
 - `pq_shielded::propose_mixed` and `Request::MixedPayment`. Use `Shielding` for coins and
   `Request::IronwoodPayment` for notes. One transaction can't spend both.
-
-## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed
 
@@ -223,12 +237,6 @@ and this library adheres to Rust's notion of
   recovery methods can reuse the same completed path.
 
 ### Changed
-
-- NU9 sync reads [direct Ironwood JoinSplits](https://github.com/zcashlabs/lightwallet-protocol/pull/6)
-  in `CompactTx::ironwood_join_splits`. Use `ironwood_outputs()` for leaves and
-  `ironwood_nullifiers()` for spends. Each output carries its own optional payload.
-  Replace servers and wallets using the previous unreleased flat encoding together.
-  Rebuild compact caches and rescan NU9 blocks stored in that encoding.
 
 - Experimental typecode 5 addresses now default to full scanning. Reissue older addresses
   and use `with_pir_discovery(true)` to request discovery tags without changing keys.

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2027-01-01
+
+### Changed
+
+- Use Common 8.0.0-alpha.12.
+
 ## [0.3.0-alpha.1] - 2026-12-31
 
 ### Changed
