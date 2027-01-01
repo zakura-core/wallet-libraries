@@ -59,6 +59,10 @@
       "name": "hybrid-payment-scanning",
       "paths": [
         "librustzcash/zcash_client_backend/src/data_api/chain.rs",
+        "librustzcash/zcash_client_backend/src/data_api/enhance_pir.rs",
+        "librustzcash/zcash_client_backend/src/data_api/enhance_pir/storage.rs",
+        "librustzcash/zcash_client_sqlite/src/wallet/enhance_pir.rs",
+        "zakura/pir-client/tests/pq_shielded/hybrid.rs",
         "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood.rs"
       ],
       "argv": [
