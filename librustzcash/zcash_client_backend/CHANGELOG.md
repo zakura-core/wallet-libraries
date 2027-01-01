@@ -14,6 +14,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletRead::unplaced_hybrid_transactions` returns the saved transactions with a hybrid note that
+  the wallet has not seen in a block. Scans add their payloads to the blocks that lack them. By
+  default there are none.
+
 - `pq_shielded::hybrid_ironwood::WalletHistory::restore_for_discovery` lets a wallet that finds its
   payments by tag send without a full scan of every block. Its addresses request tags and its change
   has them. Set `AccountBirthday::recover_until` when restoring such a wallet, since it needs a full

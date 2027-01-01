@@ -6,7 +6,7 @@
 //!
 //! Use [`AccountTracker`] for both directions or [`IncomingTracker`] for external receipts.
 //! Restore the issued range before replaying transactions in chain order.
-use std::{fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use orchard::keys::{OutgoingViewingKey, PreparedIncomingViewingKey, Scope};
@@ -157,7 +157,10 @@ pub use build::create_with_before_store;
 pub use build::{create, draft, store};
 mod enhance;
 use crate::proto::ironwood::{IronwoodProjection, ValidatedIronwood};
-use crate::{DecryptedOutput, TransferType, proto::compact_formats::CompactTx};
+use crate::{
+    DecryptedOutput, TransferType,
+    proto::compact_formats::{CompactBlock, CompactTx},
+};
 pub use enhance::{EnhancementError, apply_public_transaction, decrypt_saved, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
 
@@ -172,6 +175,25 @@ pub fn take_payloads(compact: &mut CompactTx, transaction: &Transaction) {
     {
         *slot = output.payload.as_bytes().to_vec();
     }
+}
+
+/// Puts the payloads of the transactions in `known` into a block. If it came without payloads, the
+/// others stay unknown.
+pub(crate) fn add_payloads(block: &mut CompactBlock, known: &HashMap<TxId, Transaction>) {
+    for tx in &mut block.vtx {
+        if let Some(transaction) = known_transaction(tx, known) {
+            take_payloads(tx, transaction);
+        }
+    }
+}
+
+/// The transaction in `known` that `compact` says it summarizes.
+pub(crate) fn known_transaction<'a>(
+    compact: &CompactTx,
+    known: &'a HashMap<TxId, Transaction>,
+) -> Option<&'a Transaction> {
+    let id = <[u8; 32]>::try_from(&compact.txid[..]).ok()?;
+    known.get(&TxId::from_bytes(id))
 }
 
 #[cfg(any(test, feature = "hybrid-kem"))]

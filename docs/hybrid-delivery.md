@@ -540,6 +540,11 @@ spend that the wallet could not see before. Read it together with the other sear
 same 1,000 heights. The server of the blocks then learns in which of these ranges the wallet has
 something, but not in which block.
 
+A whole transaction that the wallet downloads can also show a note that no tag leads to, such as
+change from before a restore. The wallet knows its value then, but not its place in the note
+commitment tree, so it can't spend the note. Read its block again in the same way, with the payloads
+of the saved transaction in place. This also shows whether the note was spent since.
+
 A new block that the wallet read before the search reached it is different: it is read once more
 whether or not it has a payment, so this tells the server nothing. Do not read the blocks around it
 again. This happens for almost every new block, and would repeat up to 1,000 blocks each time.
@@ -588,7 +593,8 @@ Rust code.
 
 - A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
 - A tag scan does not find a payment to an address that was given out without the discovery flag, nor
-  change from a time when the wallet did not tag it. The wallet can't know that it misses them.
+  change from a time when the wallet did not tag it. The wallet can't know that it misses them, unless
+  it downloads their transaction for another note that it received or spent there.
 - A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its
   payments.
 - A PIR server learns how many queries a wallet makes and for which spans. A second round for a span

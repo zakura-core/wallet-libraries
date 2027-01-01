@@ -1,6 +1,9 @@
 //! The blocks that were searched for hybrid payments by their tags, apart from those that were
 //! scanned in full.
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::RangeInclusive,
+};
 
 use prost::Message as _;
 use rusqlite::{OptionalExtension as _, params};
@@ -9,9 +12,13 @@ use zcash_client_backend::{
     pq_shielded::hybrid_ironwood::{ADDRESS_WINDOW, BlockLink, DiscoveryAnswer, TaggedOutput},
     proto::{compact_formats::CompactTx, ironwood::IronwoodProjection},
 };
-use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
+use zcash_primitives::transaction::Transaction;
+use zcash_protocol::{
+    TxId,
+    consensus::{self, BlockHeight, NetworkUpgrade},
+};
 
-use super::{one_time_ivk::queue_rescan, scanning::runs};
+use super::{one_time_ivk::queue_rescan, parse_tx, scanning::runs};
 use crate::{AccountUuid, error::SqliteClientError};
 
 /// How many blocks are read again for one. Which ones only depends on the height, so the block
@@ -85,6 +92,72 @@ pub(crate) fn forget_from_birthday(
         )?;
     }
     Ok(())
+}
+
+/// Whether the wallet has a hybrid note of transaction `t`, but not its place in the note
+/// commitment tree, which only a scan of its block shows.
+const UNPLACED: &str = "EXISTS (SELECT 1 FROM ironwood_received_notes n
+     WHERE n.transaction_id = t.id_tx AND n.switched_recipient IS NOT NULL
+     AND n.commitment_tree_position IS NULL)";
+
+/// Whether a saved transaction has a hybrid note without a known place.
+pub(crate) fn is_unplaced(
+    conn: &rusqlite::Connection,
+    txid: TxId,
+) -> Result<bool, SqliteClientError> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM transactions t WHERE t.txid = ?1 AND {UNPLACED})"
+        ))?
+        .query_row([txid.as_ref()], |row| row.get(0))?)
+}
+
+/// See `WalletRead::unplaced_hybrid_transactions`.
+pub(crate) fn unplaced_transactions<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    range: RangeInclusive<BlockHeight>,
+) -> Result<HashMap<TxId, Transaction>, SqliteClientError> {
+    let mut saved = conn.prepare_cached(&format!(
+        "SELECT t.txid, t.raw FROM transactions t
+         WHERE t.raw IS NOT NULL AND {UNPLACED} AND (
+             t.mined_height BETWEEN ?1 AND ?2
+             OR (t.mined_height IS NULL AND IFNULL(t.expiry_height, 0) = 0)
+             OR (t.mined_height IS NULL AND t.expiry_height >= ?1))"
+    ))?;
+    let range = [*range.start(), *range.end()];
+    let rows = saved.query_and_then(range.map(u32::from), |row| {
+        let raw: Vec<u8> = row.get(1)?;
+        let (_, tx) = parse_tx(params, &raw, Some(range[0]), None)?;
+        Ok((TxId::from_bytes(row.get(0)?), tx))
+    })?;
+    rows.collect()
+}
+
+/// Reads the block of a transaction again, and the scanned blocks around it, if the transaction has
+/// a hybrid note without a known place. The scan adds the payloads of the saved transaction. It then
+/// also finds out whether the note was spent.
+pub(crate) fn reread_unplaced<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+    txid: TxId,
+) -> Result<(), SqliteClientError> {
+    let height: Option<u32> = conn
+        .prepare_cached(&format!(
+            "SELECT b.height FROM transactions t JOIN blocks b ON b.height = t.mined_height
+             WHERE t.txid = ?1 AND t.raw IS NOT NULL AND {UNPLACED}"
+        ))?
+        .query_row([txid.as_ref()], |row| row.get(0))
+        .optional()?;
+    let Some((height, first)) = height.zip(first_hybrid_block(conn, params)?) else {
+        return Ok(());
+    };
+    let [start, end] = around(height.into());
+    let heights = conn
+        .prepare_cached("SELECT height FROM blocks WHERE height BETWEEN ?1 AND ?2 ORDER BY height")?
+        .query_map([start.max(first.into()), end], |row| row.get(0))?
+        .collect::<Result<Vec<u32>, _>>()?;
+    runs(&heights).try_for_each(|range| queue_rescan(conn, range))
 }
 
 /// The first block that some account's hybrid payments could be in.

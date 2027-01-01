@@ -2259,6 +2259,14 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         Ok(spends)
     }
 
+    #[cfg(feature = "orchard")]
+    fn unplaced_hybrid_transactions(
+        &self,
+        range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<TxId, Transaction>, Self::Error> {
+        wallet::hybrid_discovery::unplaced_transactions(self.conn.borrow(), &self.params, range)
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         let sent_memo = wallet::get_sent_memo(self.conn.borrow(), note_id)?;
         if sent_memo.is_some() {
@@ -4331,9 +4339,12 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             )?;
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, _, _, tx) in &compact {
-            if tx.has_ironwood_payloads() {
-                self.read_saved_transaction(*txid, *height)?;
+        for (txid, height, ..) in &compact {
+            // The scan above had the chance to place the notes that were known before.
+            let unplaced = wallet::hybrid_discovery::is_unplaced(self.conn.0, *txid)?;
+            self.read_saved_transaction(*txid, *height)?;
+            if !unplaced {
+                wallet::hybrid_discovery::reread_unplaced(self.conn.0, &self.params, *txid)?;
             }
         }
         #[cfg(feature = "orchard")]
@@ -4725,6 +4736,8 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             chain_tip,
             d_tx,
         )?;
+        #[cfg(feature = "orchard")]
+        wallet::hybrid_discovery::reread_unplaced(self.conn.0, &self.params, txid)?;
         // A memo enhancement retrieved after its block may name a refund key.
         #[cfg(feature = "orchard")]
         wallet::one_time_ivk::restore::recovery::accept_mined_memos(

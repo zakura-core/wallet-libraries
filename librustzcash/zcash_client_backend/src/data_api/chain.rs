@@ -159,9 +159,13 @@ use sapling::note_encryption::Zip212Enforcement;
 use subtle::ConditionallySelectable;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::{block::BlockHash, transaction::components::sapling::zip212_enforcement};
-#[cfg(feature = "orchard")]
-use zcash_protocol::consensus::NetworkUpgrade;
 use zcash_protocol::consensus::{self, BlockHeight};
+#[cfg(feature = "orchard")]
+use {
+    crate::pq_shielded::hybrid_ironwood::{add_payloads, known_transaction},
+    zcash_primitives::transaction::Transaction,
+    zcash_protocol::{TxId, consensus::NetworkUpgrade},
+};
 
 use crate::{
     data_api::{ScannedBlock, WalletWrite},
@@ -645,6 +649,8 @@ where
 {
     assert_eq!(from_height, from_state.block_height + 1);
 
+    let block_source = &KnownPayloadSource::new(block_source, &*data_db, from_height, limit)
+        .map_err(Error::Wallet)?;
     let scanning_keys = account_keys_for_range(params, &*data_db, from_height, limit)
         .map_err(Error::Wallet)?
         .into_scanning_keys();
@@ -712,6 +718,8 @@ where
     DbT: WalletRead,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
+    let block_source = &KnownPayloadSource::new(block_source, data_db, from_height, limit)
+        .map_err(Error::Wallet)?;
     let account_keys =
         account_keys_for_range(params, data_db, from_height, limit).map_err(Error::Wallet)?;
     let encoded_keys = account_keys.encode(params);
@@ -783,6 +791,8 @@ where
 {
     assert_eq!(from_height, from_state.block_height + 1);
 
+    let block_source = &KnownPayloadSource::new(block_source, &*data_db, from_height, limit)
+        .map_err(Error::Wallet)?;
     let current_keys =
         account_keys_for_range(params, &*data_db, from_height, limit).map_err(Error::Wallet)?;
     let scan_pass = if decryption.from_height == from_height
@@ -933,6 +943,69 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
 #[cfg(feature = "orchard")]
 fn has_payloads(block: &CompactBlock) -> bool {
     block.ironwood_opaque_payloads_included || block.vtx.iter().any(|tx| tx.has_ironwood_payloads())
+}
+
+/// A block source that adds the payloads of transactions that the wallet already has. See
+/// [`WalletRead::unplaced_hybrid_transactions`].
+struct KnownPayloadSource<'a, S> {
+    source: &'a S,
+    #[cfg(feature = "orchard")]
+    known: HashMap<TxId, Transaction>,
+}
+
+impl<'a, S> KnownPayloadSource<'a, S> {
+    /// Reads at most `limit` blocks of `source` from `from_height`.
+    fn new<DbT: WalletRead>(
+        source: &'a S,
+        _data_db: &DbT,
+        _from_height: BlockHeight,
+        _limit: usize,
+    ) -> Result<Self, DbT::Error> {
+        Ok(Self {
+            source,
+            #[cfg(feature = "orchard")]
+            known: _data_db
+                .unplaced_hybrid_transactions(_from_height..=last(_from_height, _limit))?,
+        })
+    }
+}
+
+impl<S: BlockSource> BlockSource for KnownPayloadSource<'_, S> {
+    type Error = S::Error;
+
+    #[cfg_attr(not(feature = "orchard"), allow(unused_mut))]
+    fn with_blocks<F, WalletErrT>(
+        &self,
+        from_height: Option<BlockHeight>,
+        limit: Option<usize>,
+        mut with_block: F,
+    ) -> Result<(), Error<WalletErrT, Self::Error>>
+    where
+        F: FnMut(&CompactBlock) -> Result<(), Error<WalletErrT, Self::Error>>,
+    {
+        #[cfg(feature = "orchard")]
+        if !self.known.is_empty() {
+            return self.source.with_blocks(from_height, limit, |block| {
+                let mut txs = block.vtx.iter();
+                if txs.any(|tx| known_transaction(tx, &self.known).is_some()) {
+                    let mut block = block.clone();
+                    add_payloads(&mut block, &self.known);
+                    with_block(&block)
+                } else {
+                    with_block(block)
+                }
+            });
+        }
+        self.source.with_blocks(from_height, limit, with_block)
+    }
+}
+
+/// The last of at most `limit` blocks from `from_height`.
+#[cfg(feature = "orchard")]
+fn last(from_height: BlockHeight, limit: usize) -> BlockHeight {
+    u32::from(from_height)
+        .saturating_add(u32::try_from(limit.saturating_sub(1)).unwrap_or(u32::MAX))
+        .into()
 }
 
 /// What the trial decryption of a block depends on besides the viewing keys.
@@ -1151,13 +1224,9 @@ where
     // Recover it by ID on a repeat scan even if we no longer track the input.
     #[cfg(feature = "orchard")]
     let mut known_spends = match hybrid.tip {
-        Some((tip, _)) if tip >= from_height && !hybrid.keys.is_empty() => {
-            let last = u32::from(from_height)
-                .saturating_add(u32::try_from(limit.saturating_sub(1)).unwrap_or(u32::MAX));
-            data_db
-                .known_ironwood_spends(from_height..=tip.min(last.into()))
-                .map_err(Error::Wallet)?
-        }
+        Some((tip, _)) if tip >= from_height && !hybrid.keys.is_empty() => data_db
+            .known_ironwood_spends(from_height..=tip.min(last(from_height, limit)))
+            .map_err(Error::Wallet)?,
         _ => HashMap::new(),
     };
     #[cfg(feature = "orchard")]
