@@ -10,9 +10,9 @@ and this library adheres to Rust's notion of
 ### Changed
 
 - A hybrid address that asks senders for discovery tags has the provisional prefix `zpir` in place
-  of a flag inside a `zu` address, and every hybrid receiver is one byte shorter. Issue all
-  experimental hybrid addresses again, including those without the flag. Keystone firmware must
-  read the new addresses before a device can pay one.
+  of a flag inside a `zu` address. A `zu` address is one byte shorter. A `zpir` address keeps a byte
+  of flags, which must be zero. Issue all experimental hybrid addresses again. Keystone firmware
+  must read the new addresses before a device can pay one.
 - `pq_shielded::hybrid_ironwood::WalletHistory::issue_address` no longer takes an index. Each call
   gives out a new address at the next unused index, so an address with a request for tags and one
   without never share an index, which would link them. Keep the address to show it again, and issue

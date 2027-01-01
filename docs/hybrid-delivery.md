@@ -177,12 +177,11 @@ Payers get addresses of the external scope. Change goes to the internal address 
 
 Use a Revision 2 [Unified Address](https://zips.z.cash/zip-0316) with
 one receiver and no metadata. Wallets that issue or pay it must enable the `hybrid-kem` feature
-(`PQHybridIronwood`, provisional receiver typecode `0x05`). This assignment is temporary. The receiver data is exactly the raw bytes
-above. The typecode and length use CompactSize, so the inline item starts with
-`05 FD 4C 06`. Use ZIP 316 padding, F4Jumble and Bech32m with one of the prefixes below.
+(`PQHybridIronwood`, provisional receiver typecode `0x05`). This assignment is temporary. Use ZIP 316
+padding, F4Jumble and Bech32m with one of the prefixes below.
 
 The prefix tells the sender what to write in the 32-byte tag field of the payload. Both kinds of
-address hold the same receiver.
+address hold the same receiver, and its scheme means the same in both.
 
 | Address | Mainnet | Testnet | Regtest | Tag field |
 | --- | --- | --- | --- | --- |
@@ -192,6 +191,23 @@ address hold the same receiver.
 The PIR discovery prefix is provisional: ZIP 316 does not define it yet. An address with this prefix
 holds one receiver of typecode `0x05` and nothing else. Reject it with any other receiver or with
 metadata. A reader that does not know the prefix rejects the address, so it can't pay without the tag.
+
+The item data of a shielded-only address is exactly `raw`. The item data of a PIR discovery address
+has one more byte after the scheme:
+
+```text
+shielded-only: diversifier (11) || pk_d (32) || scheme (1) || scheme_data
+PIR discovery: diversifier (11) || pk_d (32) || scheme (1) || flags (1) || scheme_data
+```
+
+The typecode and length use CompactSize. So the inline item starts with `05 FD 4C 06` in a
+shielded-only address, and with `05 FD 4D 06` in a PIR discovery address, where it has 1,613 bytes.
+
+`flags` is for later changes to how the sender makes the tag. None is defined, so it must be `0x00`,
+and then the tag rules below apply. Reject an address with any other value, also if its scheme is
+unknown: a sender that ignored a flag could write a tag that the recipient can't find. The scheme
+says only how the sender obtains the encapsulation key. It never changes the tag rules. The flags
+are not part of `raw`, so no hash or derivation in this document covers them.
 
 Set the prefix with `receiver.with_pir_discovery(true)`. The raw bytes do not say which kind the
 address is, so software that takes an address apart must keep its prefix. If the prefix is lost, the
@@ -210,8 +226,8 @@ Only `0x00` is defined. It carries the complete ML-KEM-1024 public key starting
 at offset 44. The outer length determines the scheme data length. There is no
 inner length field.
 
-An earlier layout had a byte of flags at offset 44 and a length of 1,613 bytes. Its addresses are
-not payable. Reissue them. The viewing key format is unchanged.
+Two earlier layouts are not payable. One had a byte of flags in shielded-only addresses. The other
+had none in PIR discovery addresses. Reissue those addresses. The viewing key format is unchanged.
 
 A reader must require the 43-byte Ironwood component and the scheme. For any unknown scheme, preserve the entire receiver verbatim, including
 the identifier and all remaining bytes, even when there are none. Re-encoding
@@ -226,8 +242,8 @@ untagged encoding is payable. Its first key byte may now look like an unknown
 identifier, so it may survive as opaque data. Reissue those addresses.
 
 Reject a different network, prefix family, revision or typecode. Reject metadata
-and companion receivers, including an ordinary Orchard receiver. The scheme and the prefix select the
-derivation, discovery and note encryption rules described here.
+and companion receivers, including an ordinary Orchard receiver. The scheme selects the derivation
+and note encryption rules described here. The prefix and the flags select the discovery rules.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
 a hybrid address with ECDH alone. It must also refuse every internal address of its own account,
@@ -611,7 +627,8 @@ Rust code.
   97-byte item payload and `uivk_text_sha256` hashes the canonical Testnet UIVK.
   `index_le` is the 11-byte ZIP 32 index in little-endian hexadecimal.
   `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the
-  shielded-only address text, `pir_text_sha256` is the hash of the PIR discovery address text, and
+  shielded-only address text, `pir_text_sha256` is the hash of the PIR discovery address text, which
+  has the byte of flags, and
   `ek_digest` is `D`.
 - `unknown_schemes` uses the first account's first external receiver. Replace
   the identifier with `scheme` and retain the first `data_len` key bytes.

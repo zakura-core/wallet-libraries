@@ -31,7 +31,10 @@ def sha256(*parts):
 
 
 def unified_address(receiver, pir_discovery=False):
-    return unified_item(b"zpirtest" if pir_discovery else b"zutest", receiver)
+    if not pir_discovery:
+        return unified_item(b"zutest", receiver)
+    # Only this kind of address has a byte of flags, after the scheme. None is defined.
+    return unified_item(b"zpirtest", receiver[:44] + b"\0" + receiver[44:])
 
 
 def unified_item(prefix, payload):

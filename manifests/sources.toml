@@ -230,6 +230,14 @@ forbidden = [
   "pairing",
 ]
 
+# Cargo ignores dependency workspaces' patches. Put the temporary Common
+# revision on direct dependencies so external applications inherit it too.
+# It gives PIR discovery addresses a byte of flags:
+# https://github.com/zakura-core/common/pull/1519
+[common_git]
+git = "https://github.com/zakura-core/common.git"
+rev = "b88d236ac6e79b4d7a405f95720f539b8351026f"
+
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.
 [facade_common]
