@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use prost::Message as _;
 use rusqlite::{OptionalExtension as _, params};
 use zcash_client_backend::{
+    data_api::RESTORE_SCAN_MARGIN,
     pq_shielded::hybrid_ironwood::{ADDRESS_WINDOW, BlockLink, DiscoveryAnswer, TaggedOutput},
     proto::{compact_formats::CompactTx, ironwood::IronwoodProjection},
 };
@@ -129,6 +130,56 @@ pub(crate) fn first_undiscovered_block<P: consensus::Parameters>(
         next = next + 1;
     }
     Ok(Some(next))
+}
+
+/// See `HybridHistory::hybrid_discovery_coverage`. The wallet must have scanned every block to `tip`.
+pub(crate) fn knows_sent(
+    conn: &rusqlite::Connection,
+    account: AccountUuid,
+    first: BlockHeight,
+    tip: BlockHeight,
+) -> Result<bool, SqliteClientError> {
+    const SCANNED: &str = "EXISTS (SELECT 1 FROM hybrid_scanned_blocks h
+         WHERE h.height = b.height AND h.block_hash = b.hash)";
+    const SEARCHED: &str = "EXISTS (SELECT 1 FROM hybrid_discovered_blocks d
+         WHERE d.height = b.height AND d.block_hash = b.hash AND d.awaits_height IS NULL)";
+    let restored: Option<u32> = conn.query_row(
+        "SELECT recover_until_height FROM accounts WHERE uuid = ?1",
+        [account.0],
+        |row| row.get(0),
+    )?;
+    if let Some(restored) = restored {
+        if restored > u32::from(tip).saturating_add(1) {
+            return Ok(false);
+        }
+        let unknown: bool = conn
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM blocks b
+                 WHERE b.height >= ?1 AND b.height < ?2 AND NOT {SCANNED})"
+            ))?
+            .query_row(
+                [
+                    u32::from(first),
+                    restored.saturating_add(RESTORE_SCAN_MARGIN),
+                ],
+                |row| row.get(0),
+            )?;
+        if unknown {
+            return Ok(false);
+        }
+    }
+    let unread: bool = conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM accounts a
+                 JOIN ironwood_received_notes n ON n.account_id = a.id
+                 JOIN ironwood_received_note_spends s ON s.ironwood_received_note_id = n.id
+                 JOIN transactions t ON t.id_tx = s.transaction_id
+                 JOIN blocks b ON b.height = t.block
+                 WHERE a.uuid = ?1 AND b.height >= ?2 AND NOT {SCANNED} AND NOT {SEARCHED})"
+        ))?
+        .query_row(params![account.0, u32::from(first)], |row| row.get(0))?;
+    Ok(!unread)
 }
 
 /// See `DiscoveryStore::discovered_transactions`.

@@ -1585,7 +1585,7 @@ use zcash_client_backend::{
     },
     recovery::{RecoveryTreeRead as _, RecoveryTreeWrite as _},
 };
-fn store_tree(st: &mut Wallet) -> TreeState {
+pub(super) fn store_tree(st: &mut Wallet) -> TreeState {
     let first = ACTIVATION + 3;
     let height = st.wallet().chain_height().unwrap().unwrap().into();
     let mut tree = RecoveryFrontier::new(Pool::Ironwood);
@@ -2023,7 +2023,7 @@ fn scan_next(st: &mut Wallet, generate: impl FnOnce(&mut Wallet)) {
 
 /// Receives a new note of this value, and proposes to pay 0.001 ZEC to `to` from the account's
 /// largest notes.
-fn fund_and_propose(
+pub(super) fn fund_and_propose(
     st: &mut Wallet,
     to: &Address,
     amount: u64,

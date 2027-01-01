@@ -7,7 +7,14 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
+  payments, and scanned those from before a restore in full.
+
 ### Fixed
+
+- After a rewind, a scan recognizes the spend of an Ironwood note before it finds the note again.
 
 - Lowering the birthday of an account that has hybrid addresses makes the wallet search the blocks
   from there on again, by tag or in full.
