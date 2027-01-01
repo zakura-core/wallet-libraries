@@ -347,7 +347,9 @@ pub(crate) fn scanned_from(
 /// Retrieves the set of nullifiers for "potentially spendable" notes that the wallet is tracking.
 ///
 /// "Potentially spendable" means:
-/// - The transaction in which the note was created has been observed as mined.
+/// - The transaction in which the note was created has been observed as mined. This does not matter
+///   for Ironwood: after a rewind, a scan without hybrid payloads sees the spend of a note but not
+///   the note.
 /// - For Ironwood, the wallet has not yet linked the note to the transaction that the
 ///   scanner recorded as spending its nullifier on this chain.
 ///   For other pools, no spending transaction has been reported mined or has zero expiry.
@@ -374,8 +376,7 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
             "SELECT a.uuid, rn.nf
              FROM ironwood_received_notes rn
              JOIN accounts a ON a.id = rn.account_id
-             JOIN transactions tx ON tx.id_tx = rn.transaction_id
-             WHERE rn.nf IS NOT NULL AND tx.mined_height IS NOT NULL
+             WHERE rn.nf IS NOT NULL
              AND NOT EXISTS (
                  SELECT 1 FROM ironwood_spend_journal_nullifiers n
                  JOIN ironwood_spend_journal j USING (block_height, tx_index)

@@ -8,8 +8,18 @@ use zcash_primitives::block::BlockHash;
 
 /// The sender and recipient channels reconstructed by sync. Discard this snapshot on rewind.
 pub struct WalletHistory<A> {
-    accounts: Vec<(A, AccountTracker, bool)>,
+    accounts: Vec<AccountHistory<A>>,
     tip: Option<(BlockHeight, BlockHash)>,
+    by_tag: bool,
+}
+
+struct AccountHistory<A> {
+    id: A,
+    tracker: AccountTracker,
+    /// Whether the wallet has everything that the sending counters depend on.
+    complete: bool,
+    /// What a wallet that searches by tag had saved, to tell later whether it has more.
+    read: Vec<(CompactTx, bool)>,
 }
 
 impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
@@ -20,6 +30,32 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
         network: Network,
         birthday: BlockHeight,
     ) -> Result<Self, Error<D::Error>> {
+        Self::replay(db, network, birthday, false)
+    }
+
+    /// The same for a wallet that relies on [`DiscoverySession`] to find its payments. Its
+    /// addresses ask senders for tags, and its change has them.
+    ///
+    /// The account can send under the conditions of
+    /// [`HybridHistory::hybrid_discovery_coverage`], which do not need a full scan of every block.
+    /// Set [`AccountBirthday::recover_until`] when restoring a wallet, or it does not know that it
+    /// may have sent something before.
+    ///
+    /// [`AccountBirthday::recover_until`]: crate::data_api::AccountBirthday::recover_until
+    pub fn restore_for_discovery<D: HybridHistory<AccountId = A>>(
+        db: &D,
+        network: Network,
+        birthday: BlockHeight,
+    ) -> Result<Self, Error<D::Error>> {
+        Self::replay(db, network, birthday, true)
+    }
+
+    fn replay<D: HybridHistory<AccountId = A>>(
+        db: &D,
+        network: Network,
+        birthday: BlockHeight,
+        by_tag: bool,
+    ) -> Result<Self, Error<D::Error>> {
         let tip = db.get_max_height_hash().map_err(Error::Wallet)?;
         let mut accounts = vec![];
         let counts = db.hybrid_address_counts().map_err(Error::Wallet)?;
@@ -29,34 +65,75 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
             }
             let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk));
             tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
-            let mut complete = db.hybrid_coverage(account).map_err(Error::Wallet)?;
-            for (compact, funded) in db.hybrid_transactions(account).map_err(Error::Wallet)? {
+            let mut complete = Self::coverage(db, account, by_tag).map_err(Error::Wallet)?;
+            let mut read = db.hybrid_transactions(account).map_err(Error::Wallet)?;
+            for (compact, funded) in &read {
                 let Some(tx) = db.get_transaction(compact.txid()).map_err(Error::Wallet)? else {
                     // A missing receipt memo has no effect on outgoing counters.
-                    complete &= !funded;
+                    complete &= !*funded;
                     continue;
                 };
-                if !is_compact_form(&compact, &tx) {
+                if !is_compact_form(compact, &tx) {
                     return Err(Error::Invalid(
                         "Stored transaction disagrees with its block",
                     ));
                 }
                 tracker.read(&tx);
             }
-            accounts.push((account, tracker, complete));
+            if !by_tag {
+                read = vec![];
+            }
+            accounts.push(AccountHistory {
+                id: account,
+                tracker,
+                complete,
+                read,
+            });
         }
         if db.get_max_height_hash().map_err(Error::Wallet)? != tip {
             return Err(Error::Invalid("Chain changed during replay"));
         }
-        Ok(Self { accounts, tip })
+        Ok(Self {
+            accounts,
+            tip,
+            by_tag,
+        })
+    }
+
+    fn coverage<D: HybridHistory<AccountId = A>>(
+        db: &D,
+        id: A,
+        by_tag: bool,
+    ) -> Result<bool, D::Error> {
+        if by_tag {
+            db.hybrid_discovery_coverage(id)
+        } else {
+            db.hybrid_coverage(id)
+        }
+    }
+
+    /// Whether the wallet still knows the same transactions of this account below the same tip.
+    /// After a full scan it always does. A search by tag can add older ones without a new block.
+    #[cfg(feature = "hybrid-kem")]
+    pub(super) fn is_current<D: HybridHistory<AccountId = A>>(
+        &self,
+        db: &D,
+        id: A,
+    ) -> Result<bool, D::Error> {
+        let Some(account) = self.account(id).filter(|_| self.by_tag) else {
+            return Ok(true);
+        };
+        Ok(Self::coverage(db, id, true)? == account.complete
+            && db.hybrid_transactions(id)? == account.read)
+    }
+
+    fn account(&self, id: A) -> Option<&AccountHistory<A>> {
+        self.accounts.iter().find(|account| account.id == id)
     }
 
     /// Account history for the current local snapshot.
     pub fn tracker(&self, id: A) -> Option<&AccountTracker> {
-        self.accounts
-            .iter()
-            .find(|(a, _, _)| *a == id)
-            .map(|(_, tracker, _)| tracker)
+        self.account(id).map(|account| &account.tracker)
     }
 
     /// Last scanned block observed during replay.
@@ -66,12 +143,18 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
 
     /// Whether this account has all the messages needed for sending.
     pub fn sender_ready(&self, id: A) -> bool {
-        self.accounts
-            .iter()
-            .any(|(a, _, complete)| *a == id && *complete)
+        self.account(id).is_some_and(|account| account.complete)
+    }
+
+    /// Whether the wallet relies on tags, so that its own change needs them too.
+    #[cfg(feature = "hybrid-kem")]
+    pub(super) fn by_tag(&self) -> bool {
+        self.by_tag
     }
 
     /// Persist the issued range before returning the receiver to the caller.
+    ///
+    /// The address asks senders for tags only in a history from [`Self::restore_for_discovery`].
     pub fn issue_address<D: HybridAddressStore<AccountId = A>>(
         &self,
         db: &mut D,
@@ -94,7 +177,8 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
             .ok_or(Error::Invalid("Address index too large"))?;
         db.reserve_hybrid_addresses(account, count)
             .map_err(Error::Wallet)?;
-        Ok(tracker.viewing_key().receiver_at(index, Scope::External))
+        let address = tracker.viewing_key().receiver_at(index, Scope::External);
+        Ok(address.with_pir_discovery(self.by_tag))
     }
 }
 
