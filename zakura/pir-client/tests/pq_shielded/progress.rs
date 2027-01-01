@@ -409,6 +409,49 @@ fn an_address_that_the_server_was_not_asked_for_makes_the_answer_useless() {
 }
 
 #[test]
+fn a_full_scan_that_reveals_an_earlier_channel_invalidates_an_outstanding_search() {
+    let (mut st, first, height, start) = paid_wallet();
+    let account = st.test_account().unwrap().id();
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 1)
+        .unwrap();
+
+    // The first search missed the payment that opens the channel.
+    let hash = blocks(&st, height, 1).0[0].hash();
+    let hidden = resume(&st).answered((height, hash), []);
+    let ordinary = ordinary_blocks(&st, height, 1);
+    assert!(search(&mut st, &hidden, &ordinary, &start));
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let second = repeat(&st, &first, 1);
+    let (next, _) = st.generate_next_block_from_tx(1, &second);
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    let new = blocks(&st, next, 1);
+    let stale = answer(resume(&st), &new.0);
+    assert_eq!(stale.first(), next);
+    assert!(found(&stale).is_empty());
+    assert!(queue(&mut st, &stale));
+
+    // The same block now reveals the channel, with no reorg or newly issued address.
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet().db();
+    assert_eq!(db.get_block_hash(height).unwrap(), Some(hash));
+    assert_eq!(db.hybrid_address_count(account).unwrap(), 1);
+    let ordinary = ordinary_blocks(&st, next, 1);
+    assert!(!search(&mut st, &stale, &ordinary, &prior));
+    assert_eq!(first_undiscovered(&st), next);
+    assert!(!queue(&mut st, &stale));
+    assert!(queued(&st).is_empty());
+
+    let fresh = answer(resume(&st), &new.0);
+    assert_eq!(found(&fresh), [next]);
+    assert!(queue(&mut st, &fresh));
+    assert!(search(&mut st, &fresh, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &second), 2);
+    assert_eq!(first_undiscovered(&st), next + 1);
+}
+
+#[test]
 fn an_answer_from_before_a_reorg_is_useless() {
     let mut st = wallet();
     store_switched_key(&mut st);

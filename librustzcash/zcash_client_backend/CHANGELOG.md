@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A tag search must restart if an earlier scan reveals a payment channel while the search is
+  in progress, even when the chain and issued addresses stay the same.
+
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 

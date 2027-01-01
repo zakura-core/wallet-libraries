@@ -491,6 +491,9 @@ search starts after them. A block counts as searched only if all of these hold:
 
 - The block before the first one that the wallet asked for is still in its chain. Another one there
   can have other payments, and with them other tags.
+- The known outputs before the search still match those used to choose the tags. Even on the
+  same chain, a full scan can reveal a channel that the search missed. Check again when queuing
+  and recording the search. If the earlier outputs changed, start a fresh search.
 - The server answered for every listed tag, with the keys and issued addresses that the wallet has
   when it records the block. If it got more since it asked, it must ask again.
 - The wallet has the block with every payment that the server found in it.

@@ -1908,7 +1908,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         answer: &zcash_client_backend::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
     ) -> Result<bool, SqliteClientError> {
         self.transactionally(|wdb| {
-            let current = answer.is_current(wdb, answer.first())?;
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, answer.first(), &earlier)?;
             if current {
                 wallet::hybrid_discovery::queue(wdb.conn.0, &wdb.params, answer)?;
             }
@@ -1926,7 +1928,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         };
         self.transactionally(|wdb| {
             // The blocks can have shown addresses that the server was asked for from there on.
-            let current = answer.is_current(wdb, last.height + 1)?;
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, last.height + 1, &earlier)?;
             if current {
                 wallet::hybrid_discovery::store_progress(wdb.conn.0, answer, blocks)?;
             }
