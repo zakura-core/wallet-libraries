@@ -20,7 +20,7 @@ use crate::transparent::engine::{
     ScriptOrigin, StaticChain, StaticScripts, SyncError, WalletStore, WorkLimits,
 };
 use transparent::address::TransparentAddress;
-use zakura_pir_protocol::transparent::filter::ShardMap;
+use zakura_pir_protocol::transparent::filter::{ShardMap, filter_hash};
 use zcash_protocol::consensus::NetworkType;
 
 use crate::transparent::convert::address_script;
@@ -79,9 +79,11 @@ pub struct Discovery {
 /// terminal [`Anchor`], after only the map was fetched (with
 /// `covered_through` set to `last.end_height` when `floor > last.end_height`,
 /// or `0` when `floor <= last.end_height < min_tip` because no shard was
-/// scanned). A stale-revision refusal during the pass also returns
+/// scanned). The newest shard's filter is read first and held, so a block
+/// published during the pass does not stop it. A block published before that
+/// read, or a stale-revision refusal during the pass, also returns
 /// [`Outcome::Behind`] without refreshing the map, so every read stays bound
-/// to [`Discovery::anchor`].
+/// to [`Discovery::anchor`]. A later discovery starts from the new map.
 ///
 /// A pass the private budget stops after confirming a candidate is followed
 /// by one over the candidates not yet confirmed, from the same map and with the
@@ -179,15 +181,34 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
     let range = floor..=target.height;
     let mut found = BTreeSet::new();
     let mut remaining: Vec<usize> = (0..scripts.len()).collect();
-    let mut previous: Option<MemoryStore> = None;
+    // Every pass needs the newest filter and would read it last. Its URL names
+    // only the shard, so the next block replaces it: hold the one `map` names.
+    let (newest, _) = filters.filter(last.shard_id).map_err(failure)?;
+    if filter_hash(&newest).to_display_hex() != last.filter_hash {
+        return Ok(Discovery {
+            active: Vec::new(),
+            progress: Progress {
+                covered_through: 0,
+                outcome: Outcome::Behind,
+            },
+            anchor: target,
+        });
+    }
+    let mut previous = MemoryStore::new();
+    previous
+        .put_filter(
+            &last.manifest_digest,
+            &last.filter_hash,
+            last.sealed,
+            &newest,
+        )
+        .map_err(failure)?;
     loop {
         // Each pass starts from a fresh store, so only the remaining candidates
         // are planned, but keeps the filters earlier passes downloaded: they
         // are public and the same for every candidate.
         let mut store = MemoryStore::new();
-        if let Some(previous) = &previous {
-            carry_filters(previous, &mut store, &map).map_err(failure)?;
-        }
+        carry_filters(&previous, &mut store, &map).map_err(failure)?;
         let mut candidates = StaticScripts(
             remaining
                 .iter()
@@ -290,7 +311,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             // heavily used address spending it on its own history: ask about
             // the rest. Each such pass removes a candidate, so there are at
             // most as many passes as candidates.
-            Outcome::More if !confirmed.is_empty() => previous = Some(store),
+            Outcome::More if !confirmed.is_empty() => previous = store,
             _ => {
                 return Ok(Discovery {
                     active: found.into_iter().collect(),
