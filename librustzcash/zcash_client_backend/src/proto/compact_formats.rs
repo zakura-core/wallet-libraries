@@ -252,7 +252,4 @@ pub struct CompactOrchardAction {
     /// \[52\] The first 52 bytes of the encCiphertext field
     #[prost(bytes = "vec", tag = "4")]
     pub ciphertext: ::prost::alloc::vec::Vec<u8>,
-    /// Local acceleration hint for legacy actions.
-    #[prost(bytes = "vec", tag = "5")]
-    pub ephemeral_key_shifted: ::prost::alloc::vec::Vec<u8>,
 }
