@@ -71,7 +71,7 @@ fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
 }
 
 #[test]
-fn pir_accepts_direct_payments_but_excludes_key_switches() {
+fn pir_accepts_pure_payments_and_key_switches_but_rejects_mixed_transactions() {
     use crate::proto::compact_formats::{CompactIronwoodJoinSplit, CompactIronwoodOutput};
 
     let output = CompactIronwoodOutput {
@@ -80,8 +80,8 @@ fn pir_accepts_direct_payments_but_excludes_key_switches() {
         ciphertext: vec![0; 52],
         opaque_payload: vec![],
     };
-    for (inputs, outputs, eligible) in [(2, 2, true), (5, 5, true), (10, 2, false)] {
-        let tx = CompactTx {
+    for (inputs, outputs) in [(2, 2), (5, 5), (10, 2)] {
+        let mut tx = CompactTx {
             ironwood_bundle_variant: 1,
             ironwood_join_splits: vec![CompactIronwoodJoinSplit {
                 nullifiers: vec![vec![0; 32]; inputs],
@@ -89,7 +89,15 @@ fn pir_accepts_direct_payments_but_excludes_key_switches() {
             }],
             ..Default::default()
         };
-        assert_eq!(eligible_for_pir(&tx), eligible);
+        assert!(eligible_for_pir(&tx));
+        tx.vout.push(Default::default());
+        assert!(!eligible_for_pir(&tx));
+        tx.vout.clear();
+        tx.ironwood_join_splits[0].outputs.clear();
+        let spends = tx
+            .validated_ironwood(crate::proto::ironwood::IronwoodProjection::NullifiersOnly)
+            .unwrap();
+        assert!(!super::is_ironwood_pir_candidate(spends));
     }
 }
 

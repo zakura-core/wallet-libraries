@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Pure Ironwood key switches remain eligible for private enhancement. Compact block scans
+  reject heights outside the wallet's supported range before caching the block.
+
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
