@@ -152,6 +152,7 @@ pub use build::create_with_before_store;
 #[cfg_attr(docsrs, doc(cfg(feature = "hybrid-kem")))]
 pub use build::{create, draft, store};
 mod enhance;
+use crate::proto::ironwood::{IronwoodProjection, ValidatedIronwood};
 use crate::{DecryptedOutput, TransferType, proto::compact_formats::CompactTx};
 pub use enhance::{EnhancementError, apply_public_transaction, decrypt_saved, enhance_public};
 use zcash_note_encryption::COMPACT_NOTE_SIZE;
@@ -169,9 +170,9 @@ pub fn take_payloads(compact: &mut CompactTx, transaction: &Transaction) {
     }
 }
 
-fn has_payloads_of(compact: &CompactTx, transaction: &Transaction) -> bool {
-    compact
-        .ironwood_outputs()
+#[cfg(feature = "hybrid-kem")]
+fn has_payloads_of(view: ValidatedIronwood<'_>, transaction: &Transaction) -> bool {
+    view.outputs()
         .zip(tracker::outputs(transaction))
         .all(|(known, (_, output))| {
             known.opaque_payload.is_empty() || known.opaque_payload == output.payload.as_bytes()
@@ -183,12 +184,18 @@ fn has_payloads_of(compact: &CompactTx, transaction: &Transaction) -> bool {
 /// that `compact` lacks or has with other contents, which a server can have supplied, is no reason
 /// to doubt the transaction.
 fn is_compact_form(compact: &CompactTx, transaction: &Transaction) -> bool {
+    compact
+        .validated_ironwood(IronwoodProjection::Supplemental)
+        .is_ok_and(|view| matches_transaction(view, transaction))
+}
+
+fn matches_transaction(view: ValidatedIronwood<'_>, transaction: &Transaction) -> bool {
+    let compact = view.transaction();
     let Some(bundle) = transaction.ironwood_joinsplits() else {
         return false;
     };
     if compact.txid != transaction.txid().as_ref()
         || compact.ironwood_bundle_variant != 1
-        || compact.validate_ironwood_scan(false).is_err()
         || compact.ironwood_join_splits.len() != bundle.joinsplits().len()
     {
         return false;

@@ -2,6 +2,7 @@
 use super::SyncOptions;
 use crate::proto::{
     compact_formats::CompactBlock,
+    ironwood::IronwoodProjection,
     service::{LightdInfo, PoolType},
 };
 use futures_util::{TryStream, TryStreamExt};
@@ -52,28 +53,18 @@ pub(super) fn pools(info: &LightdInfo, payloads: bool) -> Result<Vec<i32>, Statu
 /// Payload-only replies cannot be used as scan blocks.
 pub fn validate_projection(
     block: &CompactBlock,
-    payloads: bool,
-    nullifiers_only: bool,
+    projection: IronwoodProjection,
 ) -> Result<(), Status> {
-    if payloads && !nullifiers_only {
-        return validate(block);
+    if projection == IronwoodProjection::Supplemental {
+        return Err(Status::invalid_argument(
+            "Supplemental payloads are local only",
+        ));
     }
-    if payloads || block.ironwood_opaque_payloads_included {
-        return Err(Status::data_loss("Unexpected Ironwood payload marker"));
-    }
-    for tx in &block.vtx {
-        tx.validate_ironwood(false, nullifiers_only)
-            .map_err(|_| Status::data_loss("Invalid Ironwood projection"))?;
-    }
-    Ok(())
-}
-
-/// Validate the coverage marker, transaction ordering and Ironwood payloads of one compact block.
-/// Callers streaming ranges must also check heights, continuity and successful stream completion.
-pub fn validate(block: &CompactBlock) -> Result<(), Status> {
-    if !block.ironwood_opaque_payloads_included {
+    if block.ironwood_opaque_payloads_included
+        != (projection == IronwoodProjection::CompactWithPayloads)
+    {
         return Err(Status::data_loss(
-            "Missing Ironwood payload coverage marker",
+            "Incorrect Ironwood payload coverage marker",
         ));
     }
     if block.header.is_empty() {
@@ -95,11 +86,16 @@ pub fn validate(block: &CompactBlock) -> Result<(), Status> {
             return Err(Status::data_loss("Invalid compact transaction order or ID"));
         }
         previous = Some(tx.index);
-        if tx.validate_ironwood(true, false).is_err() {
-            return Err(Status::data_loss("Incomplete Ironwood JoinSplit payloads"));
+        if tx.validated_ironwood(projection).is_err() {
+            return Err(Status::data_loss("Invalid Ironwood projection"));
         }
     }
     Ok(())
+}
+
+/// Validate a complete payload block. Callers must also check range continuity and stream completion.
+pub fn validate(block: &CompactBlock) -> Result<(), Status> {
+    validate_projection(block, IronwoodProjection::CompactWithPayloads)
 }
 
 pub(super) async fn receive(
@@ -115,7 +111,7 @@ pub(super) async fn receive(
                         tx.ironwood_payloads_mut().for_each(Vec::clear);
                     }
                 }
-                validate_projection(&block, block.ironwood_opaque_payloads_included, false)?;
+                validate_projection(&block, IronwoodProjection::for_block(&block))?;
                 Ok(block)
             })
             .try_collect()
@@ -310,26 +306,94 @@ mod tests {
     fn require_one_full_payload_per_joinsplit_output_only() {
         let mut legacy = tx();
         legacy.ironwood_bundle_variant = 0;
-        assert!(legacy.validate_ironwood(true, false).is_err());
+        assert!(
+            legacy
+                .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+                .is_err()
+        );
         legacy.ironwood_join_splits.clear();
-        assert!(legacy.validate_ironwood(true, false).is_ok());
+        assert!(
+            legacy
+                .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+                .is_ok()
+        );
         for size in [0, 1689, 1691, 1952] {
             let mut malformed = tx();
             malformed.ironwood_join_splits[0].outputs[1]
                 .opaque_payload
                 .resize(size, 0);
-            assert!(malformed.validate_ironwood(true, false).is_err());
+            assert!(
+                malformed
+                    .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+                    .is_err()
+            );
         }
         let mut malformed = tx();
         malformed.ironwood_bundle_variant = 2;
-        assert!(malformed.validate_ironwood(true, false).is_err());
+        assert!(
+            malformed
+                .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+                .is_err()
+        );
         for count in [0, 1, 3] {
             let mut malformed = tx();
             malformed.ironwood_join_splits[0]
                 .outputs
                 .resize(count, Default::default());
-            assert!(malformed.validate_ironwood(true, false).is_err());
+            assert!(
+                malformed
+                    .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+                    .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn every_wire_projection_checks_the_block_and_transaction_order() {
+        use IronwoodProjection::*;
+        for mode in [Compact, CompactWithPayloads, NullifiersOnly] {
+            let mut b = block(1);
+            b.ironwood_opaque_payloads_included = mode == CompactWithPayloads;
+            b.vtx.push(CompactTx {
+                txid: vec![1; 32],
+                ..Default::default()
+            });
+            assert!(validate_projection(&b, mode).is_ok());
+            assert!(validate_projection(&b, Supplemental).is_err());
+            b.hash.pop();
+            assert!(validate_projection(&b, mode).is_err());
+            b.hash.push(1);
+            b.vtx.push(CompactTx {
+                txid: vec![2; 32],
+                ..Default::default()
+            });
+            assert!(validate_projection(&b, mode).is_err());
+            b.vtx[1].index = 1;
+            assert!(validate_projection(&b, mode).is_ok());
+            b.vtx[1].txid = vec![1; 32];
+            assert!(validate_projection(&b, mode).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_local_scan_accepts_partial_payloads() {
+        use IronwoodProjection::*;
+        let mut payment = tx();
+        payment.ironwood_join_splits[0].outputs[0]
+            .opaque_payload
+            .clear();
+        for mode in [Compact, CompactWithPayloads, NullifiersOnly] {
+            assert!(payment.validated_ironwood(mode).is_err());
+        }
+        let view = payment.validated_ironwood(Supplemental).unwrap();
+        assert!(view.is_payment());
+        assert_eq!(view.output_count(), view.outputs().count());
+        assert_eq!(
+            view.outputs()
+                .filter(|o| !o.opaque_payload.is_empty())
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -345,17 +409,17 @@ mod tests {
         larger.outputs.resize(5, larger.outputs[0].clone());
         payment.ironwood_join_splits.push(larger);
         block.vtx.push(payment);
-        assert!(validate_projection(&block, false, false).is_ok());
+        assert!(validate_projection(&block, IronwoodProjection::Compact).is_ok());
         assert_eq!(block.vtx[0].ironwood_output_count(), 7);
         block.vtx[0].ironwood_actions.push(Default::default());
-        assert!(validate_projection(&block, false, false).is_err());
+        assert!(validate_projection(&block, IronwoodProjection::Compact).is_err());
         block.vtx[0].ironwood_actions.clear();
         block.vtx[0].ironwood_join_splits[1].outputs[4]
             .ciphertext
             .pop();
-        assert!(validate_projection(&block, false, false).is_err());
+        assert!(validate_projection(&block, IronwoodProjection::Compact).is_err());
         block.vtx[0].ironwood_join_splits.clear();
-        assert!(validate_projection(&block, false, false).is_err());
+        assert!(validate_projection(&block, IronwoodProjection::Compact).is_err());
     }
 
     #[test]
@@ -366,25 +430,42 @@ mod tests {
         let mut second = record.clone();
         second.nullifiers = (11..=20).map(|i| vec![i; 32]).collect();
         full.ironwood_join_splits.push(second);
-        assert!(full.validate_ironwood(true, false).is_ok());
-        assert_eq!(full.ironwood_output_count(), 4);
+        let view = full
+            .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+            .unwrap();
+        assert!(!view.is_payment());
+        assert_eq!(view.output_count(), 4);
         assert_eq!(
-            full.ironwood_outputs()
-                .map(|o| o.nullifier[0])
-                .collect::<Vec<_>>(),
+            view.outputs().map(|o| o.nullifier[0]).collect::<Vec<_>>(),
             [1, 2, 11, 12]
         );
-        assert!(full.ironwood_nullifiers().map(|nf| nf[0]).eq(1..=20));
-        assert!(full.validate_ironwood(false, true).is_err());
+        assert!(view.nullifiers().map(|nf| nf[0]).eq(1..=20));
+        assert!(
+            full.validated_ironwood(IronwoodProjection::NullifiersOnly)
+                .is_err()
+        );
         let mut mixed = full.clone();
         mixed.ironwood_join_splits[0].nullifiers.truncate(2);
-        assert!(mixed.validate_ironwood(true, false).is_err());
+        assert!(
+            mixed
+                .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+                .is_err()
+        );
         for r in &mut full.ironwood_join_splits {
             r.outputs.clear();
         }
-        assert!(full.validate_ironwood(false, true).is_ok());
-        assert!(full.validate_ironwood(false, false).is_err());
+        assert!(
+            full.validated_ironwood(IronwoodProjection::NullifiersOnly)
+                .is_ok()
+        );
+        assert!(
+            full.validated_ironwood(IronwoodProjection::Compact)
+                .is_err()
+        );
         full.ironwood_join_splits[1].nullifiers[9].fill(255);
-        assert!(full.validate_ironwood(false, true).is_err());
+        assert!(
+            full.validated_ironwood(IronwoodProjection::NullifiersOnly)
+                .is_err()
+        );
     }
 }

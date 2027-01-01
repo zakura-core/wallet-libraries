@@ -17,6 +17,104 @@ pub struct IronwoodOutput<'a> {
     pub opaque_payload: &'a [u8],
 }
 
+/// The fields required for one Ironwood projection.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum IronwoodProjection {
+    /// A wire scan with no payloads.
+    Compact,
+    /// A wire scan with a payload on every JoinSplit output.
+    CompactWithPayloads,
+    /// Only spends are requested. JoinSplit outputs are absent.
+    NullifiersOnly,
+    /// A local scan may know individual payloads without claiming coverage.
+    Supplemental,
+}
+
+impl IronwoodProjection {
+    fn accepts_payload(self, len: usize) -> bool {
+        const PAYLOAD_LEN: usize = 1_690;
+        match self {
+            Self::Compact | Self::NullifiersOnly => len == 0,
+            Self::CompactWithPayloads => len == PAYLOAD_LEN,
+            Self::Supplemental => matches!(len, 0 | PAYLOAD_LEN),
+        }
+    }
+
+    /// Projection for a wire block that includes compact outputs.
+    pub fn for_block(block: &super::compact_formats::CompactBlock) -> Self {
+        if block.ironwood_opaque_payloads_included {
+            Self::CompactWithPayloads
+        } else {
+            Self::Compact
+        }
+    }
+
+    /// Local blocks without a coverage marker may have supplemental payloads.
+    pub(crate) fn for_scan(block: &super::compact_formats::CompactBlock) -> Self {
+        if block.ironwood_opaque_payloads_included {
+            Self::CompactWithPayloads
+        } else {
+            Self::Supplemental
+        }
+    }
+}
+
+/// A borrowed view whose record shapes and payloads match the requested projection.
+#[derive(Copy, Clone)]
+pub struct ValidatedIronwood<'a> {
+    tx: &'a CompactTx,
+    payment: bool,
+}
+
+impl<'a> ValidatedIronwood<'a> {
+    /// The transaction containing these records.
+    pub fn transaction(self) -> &'a CompactTx {
+        self.tx
+    }
+
+    /// A payment with paired spends and outputs, excluding key switches.
+    pub fn is_payment(self) -> bool {
+        self.payment
+    }
+
+    /// Number of leaves represented in this projection.
+    pub fn output_count(self) -> usize {
+        self.tx.ironwood_output_count()
+    }
+
+    /// All spends, including unpaired key-switch inputs.
+    pub fn nullifiers(self) -> impl Iterator<Item = &'a [u8]> {
+        self.tx.ironwood_nullifiers()
+    }
+
+    /// Iterate validated compact outputs. Pairing restarts at the first input of each
+    /// JoinSplit, even after a ten-input key switch that created only two leaves.
+    pub fn outputs(self) -> impl Iterator<Item = IronwoodOutput<'a>> {
+        self.tx
+            .ironwood_actions
+            .iter()
+            .map(|a| IronwoodOutput {
+                nullifier: &a.nullifier,
+                cmx: &a.cmx,
+                ephemeral_key: &a.ephemeral_key,
+                ciphertext: &a.ciphertext,
+                opaque_payload: &[],
+            })
+            .chain(self.tx.ironwood_join_splits.iter().flat_map(|r| {
+                r.outputs
+                    .iter()
+                    .zip(&r.nullifiers)
+                    .map(|(o, nf)| IronwoodOutput {
+                        nullifier: nf,
+                        cmx: &o.cmx,
+                        ephemeral_key: &o.ephemeral_key,
+                        ciphertext: &o.ciphertext,
+                        opaque_payload: &o.opaque_payload,
+                    })
+            }))
+    }
+}
+
 impl CompactTx {
     /// Number of Ironwood leaves appended by this transaction.
     pub fn ironwood_output_count(&self) -> usize {
@@ -40,32 +138,6 @@ impl CompactTx {
             )
     }
 
-    /// Iterate validated compact outputs. Pairing restarts at the first input of each
-    /// JoinSplit, even after a ten-input key switch that created only two leaves.
-    pub fn ironwood_outputs(&self) -> impl Iterator<Item = IronwoodOutput<'_>> {
-        self.ironwood_actions
-            .iter()
-            .map(|a| IronwoodOutput {
-                nullifier: &a.nullifier,
-                cmx: &a.cmx,
-                ephemeral_key: &a.ephemeral_key,
-                ciphertext: &a.ciphertext,
-                opaque_payload: &[],
-            })
-            .chain(self.ironwood_join_splits.iter().flat_map(|r| {
-                r.outputs
-                    .iter()
-                    .zip(&r.nullifiers)
-                    .map(|(o, nf)| IronwoodOutput {
-                        nullifier: nf,
-                        cmx: &o.cmx,
-                        ephemeral_key: &o.ephemeral_key,
-                        ciphertext: &o.ciphertext,
-                        opaque_payload: &o.opaque_payload,
-                    })
-            }))
-    }
-
     /// Mutable payload slots in transaction output order, including unknown slots.
     pub fn ironwood_payloads_mut(&mut self) -> impl Iterator<Item = &mut Vec<u8>> {
         self.ironwood_join_splits
@@ -74,35 +146,19 @@ impl CompactTx {
             .map(|out| &mut out.opaque_payload)
     }
 
-    /// Check the Ironwood fields before using a compact scan or nullifier response.
-    /// Reject mixed encodings, incomplete projections and invalid record dimensions.
-    pub fn validate_ironwood(
+    /// Validate before pairing outputs with spends. The borrow keeps records unchanged.
+    pub fn validated_ironwood(
         &self,
-        payloads: bool,
-        nullifiers_only: bool,
-    ) -> Result<(), CompactFormatError> {
-        if nullifiers_only && payloads {
-            return Err(CompactFormatError::InvalidValue);
-        }
-        self.validate_records(nullifiers_only, |len| {
-            len == if payloads { 1690 } else { 0 }
-        })
-    }
-
-    /// Local scans can also include individually fetched payloads without claiming full coverage.
-    pub(crate) fn validate_ironwood_scan(&self, complete: bool) -> Result<(), CompactFormatError> {
-        self.validate_records(false, |len| len == 1690 || (!complete && len == 0))
-    }
-
-    fn validate_records(
-        &self,
-        nullifiers_only: bool,
-        valid_payload: impl Fn(usize) -> bool,
-    ) -> Result<(), CompactFormatError> {
+        projection: IronwoodProjection,
+    ) -> Result<ValidatedIronwood<'_>, CompactFormatError> {
         use CompactFormatError::InvalidValue;
+        use IronwoodProjection::*;
         if self.ironwood_bundle_variant == 0 {
             return if self.ironwood_join_splits.is_empty() {
-                Ok(())
+                Ok(ValidatedIronwood {
+                    tx: self,
+                    payment: !self.ironwood_actions.is_empty() && projection != NullifiersOnly,
+                })
             } else {
                 Err(InvalidValue)
             };
@@ -116,7 +172,7 @@ impl CompactTx {
         let mut switch = None;
         for record in &self.ironwood_join_splits {
             let inputs = record.nullifiers.len();
-            let outputs = if nullifiers_only {
+            let outputs = if projection == NullifiersOnly {
                 if !record.outputs.is_empty() {
                     return Err(InvalidValue);
                 }
@@ -139,14 +195,17 @@ impl CompactTx {
             for out in &record.outputs {
                 if out.cmx.len() != 32
                     || out.ephemeral_key.len() != 32
-                    || out.ciphertext.len() != 52
-                    || !valid_payload(out.opaque_payload.len())
+                    || out.ciphertext.len() != zcash_note_encryption::COMPACT_NOTE_SIZE
+                    || !projection.accepts_payload(out.opaque_payload.len())
                 {
                     return Err(InvalidValue);
                 }
             }
         }
-        Ok(())
+        Ok(ValidatedIronwood {
+            tx: self,
+            payment: switch == Some(false) && projection != NullifiersOnly,
+        })
     }
 }
 

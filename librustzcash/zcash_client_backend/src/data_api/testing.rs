@@ -548,13 +548,21 @@ impl CachedBlock {
         });
 
         #[cfg(feature = "orchard")]
-        let ironwood_final_tree = cb.vtx.iter().flat_map(|tx| tx.ironwood_outputs()).fold(
-            self.chain_state.final_ironwood_tree().clone(),
-            |mut acc, c_act| {
-                acc.append(MerkleHashOrchard::from_cmx(&c_act.cmx().unwrap()));
-                acc
-            },
-        );
+        let ironwood_final_tree = cb
+            .vtx
+            .iter()
+            .flat_map(|tx| {
+                tx.validated_ironwood(crate::proto::ironwood::IronwoodProjection::Supplemental)
+                    .unwrap()
+                    .outputs()
+            })
+            .fold(
+                self.chain_state.final_ironwood_tree().clone(),
+                |mut acc, c_act| {
+                    acc.append(MerkleHashOrchard::from_cmx(&c_act.cmx().unwrap()));
+                    acc
+                },
+            );
         #[cfg(feature = "orchard")]
         let ironwood_end_size = ironwood_final_tree.tree_size() as u32;
         #[cfg(not(feature = "orchard"))]

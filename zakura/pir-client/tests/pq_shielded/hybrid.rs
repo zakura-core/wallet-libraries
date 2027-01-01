@@ -1133,7 +1133,12 @@ async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction()
 /// The outputs of a block with their payloads, as a server returns them.
 fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
     let outputs = block.vtx.iter().flat_map(|tx| {
-        let actions = tx.ironwood_outputs();
+        let actions = tx
+            .validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs();
         actions.enumerate().map(|(n, action)| TaggedOutput {
             height: block.height(),
             tx_index: tx.index,
@@ -1177,7 +1182,13 @@ fn supplemental_payloads_give_a_scan_the_notes_but_not_the_coverage_of_a_full_on
     let known = |st: &Wallet| {
         let history = st.wallet().db().hybrid_transactions(account).unwrap();
         let known = history.into_iter().map(|(tx, funded)| {
-            let payloads = tx.ironwood_outputs().map(|o| o.opaque_payload);
+            let payloads = tx
+                .validated_ironwood(
+                    zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+                )
+                .unwrap()
+                .outputs()
+                .map(|o| o.opaque_payload);
             let known: Vec<_> = payloads.map(|payload| !payload.is_empty()).collect();
             (tx.txid(), funded, known)
         });
@@ -1582,7 +1593,13 @@ fn store_tree(st: &mut Wallet) -> TreeState {
     for height in first..=height {
         let block = blocks_at(st, height);
         let first_position = leaves.len() as u32;
-        for action in block.vtx.iter().flat_map(|tx| tx.ironwood_outputs()) {
+        for action in block.vtx.iter().flat_map(|tx| {
+            tx.validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs()
+        }) {
             let leaf = Leaf::ironwood(
                 action.cmx[..].try_into().unwrap(),
                 action.nullifier[..].try_into().unwrap(),
@@ -2332,7 +2349,11 @@ async fn a_sender_restored_from_its_seed_continues_with_the_same_recipient() {
         let received = tracker.read_tagged(tx).received;
         for output in &received {
             let payload = block.vtx[0]
-                .ironwood_outputs()
+                .validated_ironwood(
+                    zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+                )
+                .unwrap()
+                .outputs()
                 .nth(output.index)
                 .unwrap()
                 .opaque_payload;

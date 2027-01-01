@@ -361,7 +361,12 @@ fn counts<const N: usize>(kinds: [(&str, usize); N]) -> BTreeMap<String, usize> 
 /// What a server indexes of a block.
 fn slots(block: &CompactBlock) -> Vec<Slot> {
     let outputs = block.vtx.iter().flat_map(|tx| {
-        let outputs = tx.ironwood_outputs();
+        let outputs = tx
+            .validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs();
         (0u32..).zip(outputs).map(|(n, action)| {
             let at = [block.height().into(), tx.index as u32, n];
             let slot = [

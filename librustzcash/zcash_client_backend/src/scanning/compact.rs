@@ -33,6 +33,23 @@ use {
 use {crate::scan::DecryptedOutput, std::collections::HashMap, zcash_protocol::TxId};
 
 #[cfg(feature = "orchard")]
+fn scan_ironwood<'a>(
+    block: &CompactBlock,
+    tx: &'a CompactTx,
+) -> Result<crate::proto::ironwood::ValidatedIronwood<'a>, ScanError> {
+    tx.validated_ironwood(crate::proto::ironwood::IronwoodProjection::for_scan(block))
+        .map_err(|_| ScanError::EncodingInvalid {
+            at_height: block.height(),
+            txid: tx.txid(),
+            pool_type: ShieldedPool::Ironwood,
+            index: tx
+                .ironwood_nullifiers()
+                .position(|nf| crate::proto::orchard_nullifier(nf).is_err())
+                .unwrap_or(0),
+        })
+}
+
+#[cfg(feature = "orchard")]
 impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>, (), (), ()> {
     /// Advance each address window in output order before the usual spend and position pass.
     ///
@@ -56,9 +73,7 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 pool_type: ShieldedPool::Ironwood,
                 index,
             };
-            tx.validate_ironwood_scan(block.ironwood_opaque_payloads_included)
-                .map_err(|_| invalid(0))?;
-            for (index, action) in tx.ironwood_outputs().enumerate() {
+            for (index, action) in scan_ironwood(block, tx)?.outputs().enumerate() {
                 if action.opaque_payload.is_empty() {
                     continue;
                 }
@@ -292,7 +307,8 @@ where
                 block_hash,
                 txid,
                 IronwoodDomain::for_compact_action,
-                tx.ironwood_outputs()
+                scan_ironwood(block, tx)?
+                    .outputs()
                     .enumerate()
                     .map(|(i, action)| {
                         CompactAction::try_from(action).map_err(|_| ScanError::EncodingInvalid {
@@ -441,9 +457,11 @@ where
         };
 
         #[cfg(feature = "orchard")]
+        let ironwood = scan_ironwood(block, tx)?;
+        #[cfg(feature = "orchard")]
         let (ironwood_spends, ironwood_spend_nfs) = {
-            let ironwood_spend_nfs = tx
-                .ironwood_nullifiers()
+            let ironwood_spend_nfs = ironwood
+                .nullifiers()
                 .enumerate()
                 .map(|(index, bytes)| {
                     crate::proto::orchard_nullifier(bytes).map_err(|_| ScanError::EncodingInvalid {
@@ -454,13 +472,6 @@ where
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            tx.validate_ironwood_scan(block.ironwood_opaque_payloads_included)
-                .map_err(|_| ScanError::EncodingInvalid {
-                    at_height: cur_height,
-                    txid,
-                    pool_type: ShieldedPool::Ironwood,
-                    index: 0,
-                })?;
             let (ironwood_spends, ironwood_unlinked_nullifiers) = find_spent(
                 &ironwood_spend_nfs,
                 &nullifiers.ironwood,
@@ -485,7 +496,7 @@ where
         // Explicit non-Ironwood fields require LWD. Empty transparent lists are
         // only provisional: PIR shape flags may reveal an omitted bundle.
         // The compact source must include every shielded pool, not filter to Ironwood.
-        let ironwood_pir_eligible = is_ironwood_pir_candidate(tx);
+        let ironwood_pir_eligible = is_ironwood_pir_candidate(ironwood);
         let (sapling_outputs, mut sapling_nc) = find_received(
             cur_height,
             pos_tracker.compact_tx_contains_last_sapling_outputs_in_block(tx),
@@ -571,7 +582,8 @@ where
             |output_idx| pos_tracker.ironwood_note_position(output_idx),
             &scanning_keys.ironwood,
             &spent_from_accounts,
-            &tx.ironwood_outputs()
+            &ironwood
+                .outputs()
                 .enumerate()
                 .map(|(i, action)| {
                     let action = CompactAction::try_from(action).map_err(|_| {
@@ -620,7 +632,8 @@ where
                 .filter(|output| output.is_change())
                 .map(|output| output.index())
                 .collect::<HashSet<_>>();
-            tx.ironwood_outputs()
+            ironwood
+                .outputs()
                 .enumerate()
                 .filter(|(index, _)| !change_indices.contains(index))
                 .map(|(index, raw)| {

@@ -43,7 +43,10 @@ impl fmt::Debug for TaggedOutput {
 impl TaggedOutput {
     /// The outputs of a transaction whose payloads are known.
     pub(super) fn known(height: BlockHeight, tx: &CompactTx) -> impl Iterator<Item = Self> + '_ {
-        let outputs = tx.ironwood_outputs();
+        let outputs = tx
+            .validated_ironwood(crate::proto::ironwood::IronwoodProjection::Supplemental)
+            .into_iter()
+            .flat_map(|view| view.outputs());
         outputs
             .enumerate()
             .filter_map(move |(output_index, action)| {

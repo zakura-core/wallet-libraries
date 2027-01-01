@@ -64,13 +64,17 @@ impl SupplementalPayloads {
         if height == self.anchor.0 && block.hash() != self.anchor.1 {
             return Err(SupplementalPayloadError::WrongChain { height });
         }
+        let projection = crate::proto::ironwood::IronwoodProjection::for_scan(&block);
         let joinsplits = |tx: &&mut CompactTx| tx.ironwood_bundle_variant == 1;
         for output in self.outputs.get(&height).into_iter().flatten() {
             let mut txs = block.vtx.iter_mut().filter(joinsplits);
             let slot = txs
                 .find(|tx| tx.index == output.tx_index)
                 .filter(|tx| {
-                    let action = tx.ironwood_outputs().nth(output.output_index);
+                    let action = tx
+                        .validated_ironwood(projection)
+                        .ok()
+                        .and_then(|view| view.outputs().nth(output.output_index));
                     action.is_some_and(|action| output.is_action(action))
                 })
                 .and_then(|tx| tx.ironwood_payloads_mut().nth(output.output_index))

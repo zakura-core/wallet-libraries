@@ -3944,8 +3944,11 @@ fn keep_known_payloads(
     };
     let saved = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*saved)
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+    let view = saved
+        .validated_ironwood(zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental)
+        .map_err(|_| SqliteClientError::CorruptedData("Invalid stored Ironwood records".into()))?;
     let slots = tx.ironwood_payloads_mut();
-    for (slot, known) in slots.zip(saved.ironwood_outputs()) {
+    for (slot, known) in slots.zip(view.outputs()) {
         if !known.opaque_payload.is_empty() {
             *slot = known.opaque_payload.to_vec();
         }

@@ -39,16 +39,21 @@ fn outgoing_candidates<A>(
     }
 }
 
+fn eligible_for_pir(tx: &CompactTx) -> bool {
+    tx.validated_ironwood(crate::proto::ironwood::IronwoodProjection::Compact)
+        .is_ok_and(super::is_ironwood_pir_candidate)
+}
+
 #[test]
 fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
     use crate::proto::compact_formats::CompactTx;
     let empty = CompactTx::default();
-    assert!(!super::is_ironwood_pir_candidate(&empty));
+    assert!(!eligible_for_pir(&empty));
     let pure = CompactTx {
         ironwood_actions: vec![Default::default()],
         ..empty
     };
-    assert!(super::is_ironwood_pir_candidate(&pure));
+    assert!(eligible_for_pir(&pure));
     for field in 0..7 {
         let mut mixed = pure.clone();
         match field {
@@ -61,7 +66,7 @@ fn pir_candidate_rejects_other_pools_and_unpaired_spends() {
             6 => mixed.ironwood_join_splits.push(Default::default()),
             _ => unreachable!(),
         }
-        assert!(!super::is_ironwood_pir_candidate(&mixed), "field {field}");
+        assert!(!eligible_for_pir(&mixed), "field {field}");
     }
 }
 
@@ -84,7 +89,7 @@ fn pir_accepts_direct_payments_but_excludes_key_switches() {
             }],
             ..Default::default()
         };
-        assert_eq!(super::is_ironwood_pir_candidate(&tx), eligible);
+        assert_eq!(eligible_for_pir(&tx), eligible);
     }
 }
 
