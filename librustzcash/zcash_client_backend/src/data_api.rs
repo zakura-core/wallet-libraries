@@ -2144,6 +2144,19 @@ pub trait HybridAddressStore: WalletRead {
     ) -> Result<(), Self::Error> {
         self.retain_hybrid_addresses(account, count)
     }
+
+    /// Remember that the address at `index` is given out as a PIR discovery address or as a
+    /// shielded-only one. Returns `false`, and changes nothing, if it was already given out as the
+    /// other kind. Both kinds hold the same keys, so whoever sees both can link them.
+    ///
+    /// The store knows only the addresses that it saw here. It can't know the kind of one that was
+    /// given out before it kept this record, or by another copy of the wallet.
+    fn claim_hybrid_address(
+        &mut self,
+        account: Self::AccountId,
+        index: u32,
+        pir_discovery: bool,
+    ) -> Result<bool, Self::Error>;
 }
 
 /// How many blocks from an account's `recover_until` height on a restored wallet must still scan in

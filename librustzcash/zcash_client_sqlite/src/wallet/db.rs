@@ -604,6 +604,14 @@ pub(super) const TABLE_SWITCHED_IRONWOOD_KEYS: &str = "CREATE TABLE switched_iro
                 fvk BLOB NOT NULL CHECK (length(fvk) = 96),
                 hybrid_address_count INTEGER NOT NULL DEFAULT 0 CHECK (hybrid_address_count BETWEEN 0 AND 4294967295), viewing_keys BLOB
             )";
+/// The hybrid addresses that the wallet gave out, and whether each asks senders for discovery tags.
+/// One index must not be given out as both kinds, because the keys would link them.
+pub(super) const TABLE_HYBRID_ISSUED: &str = "CREATE TABLE hybrid_issued_addresses (
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                address_index INTEGER NOT NULL CHECK (address_index BETWEEN 0 AND 4294967294),
+                pir_discovery INTEGER NOT NULL CHECK (pir_discovery IN (0, 1)),
+                PRIMARY KEY (account_id, address_index)
+            )";
 pub(super) const TABLE_HYBRID_SCANNED: &str = "CREATE TABLE hybrid_scanned_blocks (
                 height INTEGER PRIMARY KEY REFERENCES blocks(height) ON DELETE CASCADE,
                 block_hash BLOB NOT NULL

@@ -155,6 +155,8 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
     /// Persist the issued range before returning the receiver to the caller.
     ///
     /// The address asks senders for tags only in a history from [`Self::restore_for_discovery`].
+    /// Refuses an index that the wallet already issued as the other kind of address, because
+    /// whoever sees both can link them. After a change of kind, issue a new index.
     pub fn issue_address<D: HybridAddressStore<AccountId = A>>(
         &self,
         db: &mut D,
@@ -175,6 +177,14 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
         let count = index
             .checked_add(1)
             .ok_or(Error::Invalid("Address index too large"))?;
+        if !db
+            .claim_hybrid_address(account, index, self.by_tag)
+            .map_err(Error::Wallet)?
+        {
+            return Err(Error::Invalid(
+                "This address was already issued as the other kind",
+            ));
+        }
         db.reserve_hybrid_addresses(account, count)
             .map_err(Error::Wallet)?;
         let address = tracker.viewing_key().receiver_at(index, Scope::External);

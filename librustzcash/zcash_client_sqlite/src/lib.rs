@@ -1797,6 +1797,23 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
     ) -> Result<(), Self::Error> {
         self.save_hybrid_addresses(account, count, false)
     }
+
+    fn claim_hybrid_address(
+        &mut self,
+        account: AccountUuid,
+        index: u32,
+        pir_discovery: bool,
+    ) -> Result<bool, Self::Error> {
+        // An existing row keeps its kind, and the query returns that kind.
+        Ok(self.conn.borrow().query_row(
+            "INSERT INTO hybrid_issued_addresses (account_id, address_index, pir_discovery)
+             VALUES ((SELECT id FROM accounts WHERE uuid = ?1), ?2, ?3)
+             ON CONFLICT (account_id, address_index) DO UPDATE SET pir_discovery = pir_discovery
+             RETURNING pir_discovery = ?3",
+            rusqlite::params![account.0, index, pir_discovery],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 #[cfg(feature = "orchard")]

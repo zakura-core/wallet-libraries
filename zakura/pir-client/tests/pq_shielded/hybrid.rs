@@ -979,6 +979,32 @@ fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
     assert_eq!(db.hybrid_address_count(account).unwrap(), 14);
 }
 
+/// Both kinds of address at one index have the same keys, so whoever sees both can link them.
+#[test]
+fn an_index_is_issued_as_one_kind_of_address_only() {
+    let mut st = ready_wallet();
+    let network = st.network().network_type();
+    let account = st.test_account().unwrap().id();
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    let scanning = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    let by_tag = WalletHistory::restore_for_discovery(db, NETWORK, birthday).unwrap();
+
+    let plain = scanning.issue_address(db, account, 3).unwrap();
+    assert!(plain.encode(network).starts_with("zu"));
+    let count = db.hybrid_address_count(account).unwrap();
+    assert!(by_tag.issue_address(db, account, 3).is_err());
+    assert_eq!(db.hybrid_address_count(account).unwrap(), count);
+
+    let tagged = by_tag.issue_address(db, account, 4).unwrap();
+    assert!(tagged.encode(network).starts_with("zpir"));
+    assert!(scanning.issue_address(db, account, 4).is_err());
+
+    // The user can look at each address again, also after the refusals.
+    assert_eq!(scanning.issue_address(db, account, 3).unwrap(), plain);
+    assert_eq!(by_tag.issue_address(db, account, 4).unwrap(), tagged);
+}
+
 #[test]
 fn tip_first_spend_without_change_needs_replay_before_sending() {
     use zcash_client_backend::data_api::{HybridHistory, wallet::decrypt_and_store_transaction};

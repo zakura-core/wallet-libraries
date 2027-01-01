@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletDb` remembers whether it gave out each hybrid address with or without a request for
+  discovery tags. `wallet::init::migrations::ids::HYBRID_ISSUED_ADDRESSES` is the migration that
+  creates the table for this.
 - `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
   payments, and scanned those from before a restore in full.
 

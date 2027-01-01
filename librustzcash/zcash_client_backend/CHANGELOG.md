@@ -9,6 +9,13 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- A hybrid address that asks senders for discovery tags has the provisional prefix `zpir` in place
+  of a flag inside a `zu` address, and every hybrid receiver is one byte shorter. Issue all
+  experimental hybrid addresses again, including those without the flag. Keystone firmware must
+  read the new addresses before a device can pay one.
+- `data_api::HybridAddressStore` requires `claim_hybrid_address`. With it, `WalletHistory::issue_address`
+  refuses to give out one index both with and without a request for tags, since the two addresses can
+  be linked. After a change of the setting, issue a new index.
 - `data_api::HybridPayment::store` also requires `HybridHistory` of the store, and so do the
   functions that create a hybrid payment.
 - Hybrid trackers keep looking for the last two counters of each channel, so a search by tag finds

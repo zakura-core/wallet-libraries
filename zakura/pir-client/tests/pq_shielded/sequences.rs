@@ -123,6 +123,8 @@ struct To {
     account: usize,
     /// Where in the range of addresses that the wallet can find.
     address: u8,
+    /// The index of an address that the user copied, in place of `address`.
+    copied: Option<u32>,
     hybrid: bool,
     /// Whether a hybrid output has a tag that a wallet can search for.
     tagged: bool,
@@ -134,6 +136,7 @@ impl To {
         Self {
             account,
             address,
+            copied: None,
             hybrid,
             tagged: true,
             damage: false,
@@ -286,6 +289,7 @@ fn cases() -> impl Strategy<Value = Case> {
             .prop_map(|(account, address, hybrid, tagged, damage)| To {
                 account,
                 address,
+                copied: None,
                 hybrid,
                 tagged,
                 damage,
@@ -989,8 +993,8 @@ impl App {
         found
     }
 
-    /// The form of the first hybrid address of `account` that the user copies in this mode, as
-    /// someone else reads it.
+    /// The hybrid address of `account` that the user copies in this mode, as someone else reads it.
+    /// The two kinds of address have an index each.
     fn copy_address(&mut self, account: usize) -> Address {
         let (id, by_tag) = (self.accounts[account], self.mode.asks_for_tags());
         let network = self.st.network().network_type();
@@ -1001,7 +1005,9 @@ impl App {
         } else {
             WalletHistory::restore(db, NETWORK, birthday)
         };
-        let address = history.unwrap().issue_address(db, id, 0).unwrap();
+        let address = (history.unwrap())
+            .issue_address(db, id, by_tag.into())
+            .unwrap();
         let text = address.encode(network);
         assert_eq!(address.pir_discovery(), by_tag);
         let read = Address::parse(network, &text).unwrap();
@@ -1880,7 +1886,7 @@ impl World {
             let index = match scope {
                 Scope::External if to.account < 2 => {
                     let known = self.issued[to.account].max(paid[to.account] + WINDOW);
-                    u32::from(to.address) * known / 256
+                    (to.copied).unwrap_or(u32::from(to.address) * known / 256)
                 }
                 _ => 0,
             };
@@ -2203,6 +2209,7 @@ impl World {
                     let (account, address) = &self.copied[usize::from(pick) % self.copied.len()];
                     let to = To {
                         tagged: address.pir_discovery() && !*ignores,
+                        copied: Some(address.pir_discovery().into()),
                         ..To::new(*account, 0, true)
                     };
                     (to, Scope::External)
@@ -2238,10 +2245,10 @@ impl World {
 
     fn copy_address(&mut self, account: usize) {
         let address = self.app.copy_address(account);
-        // Both forms have the same keys.
-        let scanning = self.views[account].receiver_at(0u32, Scope::External);
-        assert!(address.clone().with_pir_discovery(false) == scanning);
-        self.issued[account] = self.issued[account].max(1);
+        let index = u32::from(address.pir_discovery());
+        let same_keys = self.views[account].receiver_at(index, Scope::External);
+        assert!(address.clone().with_pir_discovery(false) == same_keys);
+        self.issued[account] = self.issued[account].max(index + 1);
         self.copied.push((account, address));
     }
 
