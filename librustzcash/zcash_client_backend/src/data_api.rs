@@ -2558,6 +2558,16 @@ pub trait WalletRead {
         Ok(HashMap::new())
     }
 
+    /// Previously received switched notes without a tree position or saved transaction.
+    /// The scanner can place them again when their compact outputs reappear after a rewind.
+    #[cfg(feature = "orchard")]
+    fn unplaced_hybrid_notes(
+        &self,
+        _range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<UnplacedHybridNotes<Self::AccountId>, Self::Error> {
+        Ok(HashMap::new())
+    }
+
     /// The saved transactions that may be mined in these blocks and have a hybrid note whose place in
     /// the note commitment tree is unknown, since the wallet read them without their block. A scan
     /// uses their payloads, so that it finds the note in a block that comes without payloads.
@@ -3125,6 +3135,11 @@ pub struct ScannedBlockCommitments {
     #[cfg(feature = "orchard")]
     pub ironwood: Vec<(orchard::tree::MerkleHashOrchard, Retention<BlockHeight>)>,
 }
+
+/// Saved notes by transaction and output index, with the owning account and key scope.
+#[cfg(feature = "orchard")]
+pub type UnplacedHybridNotes<A> =
+    HashMap<TxId, HashMap<usize, (A, zip32::Scope, orchard::note::Note)>>;
 
 /// Inputs to recheck and address progress to commit with a compact scan.
 #[cfg(feature = "orchard")]

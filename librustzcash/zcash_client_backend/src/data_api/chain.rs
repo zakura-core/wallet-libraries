@@ -1230,6 +1230,14 @@ where
         _ => HashMap::new(),
     };
     #[cfg(feature = "orchard")]
+    let unplaced = if hybrid.keys.is_empty() {
+        HashMap::new()
+    } else {
+        data_db
+            .unplaced_hybrid_notes(from_height..=last(from_height, limit))
+            .map_err(Error::Wallet)?
+    };
+    #[cfg(feature = "orchard")]
     let mut windows = None;
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
         data_db
@@ -1275,7 +1283,13 @@ where
             #[cfg(feature = "orchard")]
             let mut single;
             #[cfg(feature = "orchard")]
-            let active = if has_payloads(block) {
+            let active = if has_payloads(block)
+                || (!unplaced.is_empty()
+                    && block
+                        .vtx
+                        .iter()
+                        .any(|tx| tx.txid.len() == 32 && unplaced.contains_key(&tx.txid())))
+            {
                 let batch = if let Some(batch) = runners.as_mut() {
                     batch
                 } else {
@@ -1307,7 +1321,7 @@ where
                         .collect::<Vec<_>>()
                 });
                 batch
-                    .trial_payloads(block, windows, &mut hybrid.discovered)
+                    .trial_payloads(block, windows, &mut hybrid.discovered, &unplaced)
                     .map_err(Error::Scan)?;
                 Some(batch)
             } else {

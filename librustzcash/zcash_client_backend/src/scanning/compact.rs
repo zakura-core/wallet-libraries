@@ -59,6 +59,7 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
         block: &CompactBlock,
         windows: &mut [(A, crate::pq_shielded::hybrid_ironwood::Trials)],
         discovered: &mut HashMap<A, u32>,
+        unplaced: &crate::data_api::UnplacedHybridNotes<A>,
     ) -> Result<(), ScanError> {
         use orchard::{bundle::opaque_payloads::OpaquePayload, note::Rho};
         use zcash_keys::hybrid::delivery::CompactCandidate;
@@ -74,6 +75,28 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 index,
             };
             for (index, action) in scan_ironwood(block, tx)?.outputs().enumerate() {
+                // A rewind clears positions even when the same payment is mined again.
+                // Match the saved note against this output before letting the usual scan
+                // assign its new position and track spends. This reveals no new addresses.
+                if action.opaque_payload.is_empty()
+                    && let Some(&(account, scope, note)) =
+                        unplaced.get(&txid).and_then(|notes| notes.get(&index))
+                    && windows.iter().any(|(id, _)| *id == account)
+                    && action.cmx().map_err(|_| invalid(index))?
+                        == orchard::note::ExtractedNoteCommitment::from(note.commitment())
+                    && Rho::from_nf_old(action.nf().map_err(|_| invalid(index))?) == note.rho()
+                {
+                    self.delivered.entry(txid).or_default().insert(
+                        index,
+                        DecryptedOutput {
+                            ivk_tag: (account, scope, true),
+                            recipient: note.recipient(),
+                            note,
+                            memo: (),
+                        },
+                    );
+                    continue;
+                }
                 if action.opaque_payload.is_empty() {
                     continue;
                 }

@@ -832,10 +832,8 @@ async fn accounts_imported_after_a_switch_get_their_payments_and_the_others_keep
     import_after_switches(110, false).await;
 }
 
-/// The note comes back with the next full scan. Until then, the balance lacks it.
+/// The wallet must place the old note again even without its full transaction or a tag.
 #[tokio::test]
-#[ignore = "an import rolls back the newest blocks, and a search by tag can't find a payment \
-            without a tag in them again if the wallet did not save its transaction"]
 async fn an_import_while_searching_by_tag_keeps_a_new_payment_without_a_tag() {
     import_after_switches(0, false).await;
 }
@@ -909,4 +907,41 @@ async fn import_after_switches(blocks_on_top: usize, saves: bool) {
     assert_eq!(held(&st, old), [10_000, 20_000]);
     assert_eq!(held(&st, second), [30_000, 40_000]);
     assert_eq!(held(&st, third), [50_000, 60_000]);
+}
+
+#[test]
+fn a_rescan_only_places_saved_notes_that_match_the_compact_outputs() {
+    let mut st = wallet();
+    st.generate_and_scan_empty_blocks(3);
+    let start = st.latest_cached_block().unwrap().chain_state().clone();
+    let height = start.block_height() + 1;
+    let old = add_account(&mut st, 1, &start);
+    mine_payment(
+        &mut st,
+        1,
+        [
+            (1, 10_000, Delivery::Untagged),
+            (1, 20_000, Delivery::Untagged),
+        ],
+    );
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(held(&st, old), [10_000, 20_000]);
+
+    add_account(&mut st, 2, &start);
+    assert!(held(&st, old).is_empty());
+    // Keep the transaction ID but replace the first commitment. Only the second note matches.
+    let mut source = ordinary_blocks(&st, height, 1);
+    let outputs = &mut source.0[0].vtx[0].ironwood_join_splits[0].outputs;
+    outputs[0].cmx = outputs[1].cmx.clone();
+    let params = *st.network();
+    chain::scan_cached_blocks(
+        &params,
+        &source,
+        st.wallet_mut().db_mut(),
+        height,
+        &start,
+        1,
+    )
+    .unwrap();
+    assert_eq!(held(&st, old), [20_000]);
 }
