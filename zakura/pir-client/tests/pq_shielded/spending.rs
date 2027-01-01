@@ -365,3 +365,69 @@ fn change_of_a_payment_that_was_not_mined_yet_can_be_spent_after_a_search_by_tag
         create(db, &network, &spending, &next, &tree, &history).unwrap();
     }
 }
+
+/// A wallet can send a payment while it relies on searches by tag, and go back to full scans before
+/// that is mined.
+#[test]
+fn change_of_a_tagged_payment_that_is_mined_after_a_switch_to_scanning_can_be_spent() {
+    let mut st = funded(TestDbFactory::default());
+    let network = *st.network();
+    let spending = keys(&st);
+    let account = st.test_account().unwrap().id();
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    let to = recipient(&st);
+    let stranger = ViewingKey::new(stranger(&st).payment_viewing_key().unwrap());
+    let mut paid = AccountTracker::new(NETWORK, stranger);
+    // Whether the recipient finds the payment by its tag, and whether that opens a new channel.
+    let mut delivered = |tx: &Transaction| {
+        let first = tags::first_tag(NETWORK.genesis(), &to);
+        let mut outputs = tx.ironwood_joinsplits().unwrap().outputs();
+        let opens = outputs.any(|output| tags::tag(output.payload) == first);
+        (paid.read_tagged(tx).received.len(), opens)
+    };
+
+    // The wallet searches by tag and sends its only money.
+    let proposal = fund_and_propose(&mut st, 500_000);
+    let (searched, prior) = empty_block(&mut st);
+    search_last(&mut st, 1, &prior);
+    let tree = store_tree(&mut st);
+    let by_tag = history(&st);
+    let db = st.wallet_mut().db_mut();
+    let id = create(db, &network, &spending, &proposal, &tree, &by_tag).unwrap();
+    let sent = db.get_transaction(id).unwrap().unwrap();
+    assert_eq!(delivered(&sent), (1, true));
+
+    // Back to full scans. It reads the block again that it only searched.
+    let full_history =
+        |st: &Wallet| WalletHistory::restore(st.wallet().db(), NETWORK, birthday).unwrap();
+    assert!(!full_history(&st).sender_ready(account));
+    st.wallet_mut().queue_blocks_without_payloads().unwrap();
+    let mut full = blocks(&st, searched, 1);
+    full.0[0].ironwood_opaque_payloads_included = true;
+    let db = st.wallet_mut().db_mut();
+    chain::scan_cached_blocks(&network, &full, db, searched, &prior, 1).unwrap();
+    assert!(full_history(&st).sender_ready(account));
+    assert_eq!(change_places(&st), [None]);
+
+    // The payment is mined only now.
+    let (height, _) = st.generate_next_block_from_tx(1, &sent);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    st.scan_cached_blocks(height, 1);
+    let places = change_places(&st);
+    assert!(matches!(places[..], [Some(_)]), "{places:?}");
+    let pending = st.wallet().get_unmined_ironwood_spends(account).unwrap();
+    assert!(pending.is_empty());
+
+    // The wallet has no other money left, so that this spends the change.
+    let address = to.encode(network.network_type()).parse().unwrap();
+    let payment = pq_shielded::Payment::without_memo(address, Zatoshis::const_from_u64(100_000));
+    let request = Request::IronwoodPayment(vec![payment]);
+    let next = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+    let tree = store_tree(&mut st);
+    let history = full_history(&st);
+    let db = st.wallet_mut().db_mut();
+    let id = create(db, &network, &spending, &next, &tree, &history).unwrap();
+    let next = db.get_transaction(id).unwrap().unwrap();
+    // It continues the channel, so it has the next counter.
+    assert_eq!(delivered(&next), (1, false));
+}
