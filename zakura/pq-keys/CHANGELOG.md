@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Changed
 
 - Use standard Bonsai 0.5.0-alpha.2 for PQ transparent keys and signatures.

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Added
 
 - Publishers can check remaining single-table capacity before accepting a block.

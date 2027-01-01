@@ -6022,6 +6022,31 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             &self.params,
             account,
             height,
+            false,
+        )
+    }
+
+    /// Returns only notes received by the account's switched Ironwood key by
+    /// `height` and unspent at that height, in commitment tree order.
+    ///
+    /// Use [`WalletRead::get_switched_ironwood_keys`] for the corresponding viewing
+    /// key. Like [`Self::get_unspent_ironwood_notes_at_historical_height`], this
+    /// does not check witness availability or apply transaction construction filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a note cannot be reconstructed.
+    pub fn get_unspent_switched_ironwood_notes_at_historical_height(
+        &self,
+        account: AccountUuid,
+        height: BlockHeight,
+    ) -> Result<Vec<ReceivedNote<ReceivedNoteId, orchard::note::Note>>, SqliteClientError> {
+        wallet::orchard::get_unspent_ironwood_notes_at_historical_height(
+            self.conn.borrow(),
+            &self.params,
+            account,
+            height,
+            true,
         )
     }
 

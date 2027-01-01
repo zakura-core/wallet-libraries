@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Changed
 
 - Share recovery tree hashing, frontiers and section files with indexers through Common.

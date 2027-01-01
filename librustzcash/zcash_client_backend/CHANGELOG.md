@@ -12,6 +12,61 @@ and this library adheres to Rust's notion of
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
+### Changed
+
+- A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
+  instead of 20 in two. The number of proofs is public, so a second one showed that the account held
+  more than 10. More notes take more transactions, which `plan_key_switches` lists, and so do those
+  of each one-time address. `largest_key_switch_payment` is lower for such accounts.
+
+- `pq_shielded::Request::IronwoodPayment` takes a list of payments: one address of any kind, or up
+  to `PAYMENT_RECIPIENTS` shielded ones from up to 5 notes.
+
+- `pq_shielded::Error::InsufficientFunds` replaces the `Invalid` errors for an amount that the notes
+  which can be spent now don't cover.
+
+- `pq_shielded::plan_shielding` takes the `CoinSigner`, and `Shielding::propose` an optional payment
+  to someone else's shielded address. Shielded coins become one note of change instead of two notes
+  at a receiving address. PQ transparent coins of one key share a signature where that shields more.
+
+- Keystone requests and replies have version 16, so devices need new firmware.
+  `Draft::read_keystone_approval` also returns the scripts of the coins.
+
+### Added
+
+- `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
+  and `DiscoveryAnswer` records which blocks were searched. They need a store with
+  `data_api::DiscoveryStore`, which other wallets don't have to implement.
+
+- `TagDiscovery::address_lookups` identifies first payments to look for in earlier blocks when
+  the wallet starts watching more addresses.
+
+- `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
+  elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
+  in them and does not mark the block as fully scanned. A store replaces such payloads with
+  `take_payloads` once it has the transaction.
+
+- `pq_shielded` pays a transparent or PQ transparent address from switched notes, with
+  `propose_payment` or `Request::IronwoodPayment`. That makes the amount public.
+
+- `pq_shielded::Proposal::with_change_memo` leaves the account a memo with its change.
+
+- A Keystone signs for the transparent and PQ transparent coins that a transaction shields.
+  `pq_shielded::hybrid_ironwood::{draft, store}` let it approve a payment to a hybrid address. The
+  request has the key of each note, since the device has no ML-KEM. It can't tell whether the
+  recipient can read the note.
+
+- `pq_shielded::Draft::build`, and `Proven::transaction` to check the coins that it spends.
+
+### Removed
+
+- `pq_shielded::propose_mixed` and `Request::MixedPayment`. Use `Shielding` for coins and
+  `Request::IronwoodPayment` for notes. One transaction can't spend both.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Fixed
+
 - `HybridAddressStore::retain_hybrid_addresses` must queue again the scanned blocks above the lowest
   unread one when it raises the count. Custom stores must do the same.
 
@@ -31,15 +86,6 @@ and this library adheres to Rust's notion of
 - Hybrid scans reject key changes during decryption and finish queued rescans before returning.
 
 ### Added
-
-- `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
-  and `DiscoveryAnswer` records which blocks were searched. They need a store with
-  `data_api::DiscoveryStore`, which other wallets don't have to implement.
-
-- `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
-  elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
-  in them and does not mark the block as fully scanned. A store replaces such payloads with
-  `take_payloads` once it has the transaction.
 
 - `pq_shielded::hybrid_ironwood::TagDiscovery` lists the tags that a wallet expects and reads the
   outputs that a tag server returns for them, so that a wallet can find payments that request a tag
@@ -167,7 +213,7 @@ and this library adheres to Rust's notion of
 - Public enhancement now tries hybrid recovery only when an account cannot read an Ironwood JoinSplit output with its ordinary keys.
 
 - `data_api::ll::TxMeta` returns the nullifiers of spent notes by value.
-- Use Common 8.0.0-alpha.6. The standard fee rule now takes `IronwoodFeeInputs`
+- Use Common 8.0.0-alpha.10. The standard fee rule now takes `IronwoodFeeInputs`
   so fees account for opaque payloads as well as the number of actions.
 
 ## [0.2.0-rc.14] - 2026-12-22

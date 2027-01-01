@@ -216,6 +216,7 @@ impl OutgoingTracker {
 
 /// Temporary counters for one destination. Only a mined transaction updates history.
 #[cfg(any(test, feature = "hybrid-kem"))]
+#[derive(Clone, PartialEq)]
 pub(super) struct OutputTags {
     network: Network,
     counters: Option<Counters>,
@@ -223,6 +224,7 @@ pub(super) struct OutputTags {
 
 #[cfg(any(test, feature = "hybrid-kem"))]
 impl OutputTags {
+    /// Encrypts `note` and `memo` to `to` with the next tag. Also returns the key of both.
     pub(super) fn encrypt(
         &mut self,
         key: &ViewingKey,
@@ -230,7 +232,7 @@ impl OutputTags {
         memo: &Memo,
         to: &Address,
         rng: &mut impl CryptoRng,
-    ) -> Result<(JoinSplitOutput, OpaquePayload), EncryptionError> {
+    ) -> Result<(JoinSplitOutput, OpaquePayload, NoteKey), EncryptionError> {
         let tag = match &self.counters {
             _ if !to.pir_discovery() => [0; 32], // Common replaces this with fresh random bytes.
             Some(counters) => counters.tag(&self.network, counters.next, &commitment(note)),
@@ -245,7 +247,7 @@ impl OutputTags {
             rng,
         )?;
         if !to.pir_discovery() {
-            return Ok((output, payload));
+            return Ok((output, payload, note_key));
         }
         match &mut self.counters {
             Some(counters) => counters.advance(counters.next),
@@ -253,7 +255,7 @@ impl OutputTags {
                 self.counters = Some(Counters::new(Sequence::Channel, channel_secret(&note_key)))
             }
         }
-        Ok((output, payload))
+        Ok((output, payload, note_key))
     }
 }
 
@@ -419,6 +421,13 @@ impl AccountTracker {
     /// Each channel and the change sequence retain at most 20 skipped counters.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
+    }
+
+    pub(super) fn address_lookups(&self) -> impl Iterator<Item = Lookup> + '_ {
+        self.incoming
+            .external
+            .iter()
+            .map(|receiver| lookup(&receiver.first_tag))
     }
 
     /// The halves of tags to look up for this account: every one that [`Self::watches`] accepts.
