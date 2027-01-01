@@ -147,7 +147,7 @@ last, also if the app issues one later: a restore can find many addresses, and w
 newest blocks as many times. Watch-list positions are local to a wallet and never enter the
 key schedule. Channel and change counters remain 64-bit integers.
 
-Use `WalletScanner::issue_address` to save the highest issued index plus one in the
+Use `WalletHistory::issue_address` to save the highest issued index plus one in the
 wallet before sharing the address. A payment at index 9 opens index 10, but a
 rollback can erase that payment. The saved count survives and the scanner loads
 it on restart. Back it up separately from the seed. On a fresh database, call
@@ -507,8 +507,10 @@ spend that the wallet could not see before. Read it together with the other sear
 same 1,000 heights. The server of the blocks then learns in which of these ranges the wallet has
 something, but not in which block.
 
-If the number of issued addresses goes up by more than the ten that the wallet watches ahead, for
-example from a backup, no block counts as searched any more.
+Every scan checks at least the first ten addresses. When a backup increases the saved count
+beyond ten, reopen both full scans and tag searches of blocks that could contain payments.
+This applies even if the backup arrives in small increments. Issuing a fresh address locally
+keeps completed history because nobody could have paid it before it was shared.
 
 ### When the chain rolls back
 

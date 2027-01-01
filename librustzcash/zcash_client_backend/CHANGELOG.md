@@ -34,6 +34,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `HybridAddressStore::reserve_hybrid_addresses` saves newly issued addresses separately from
+  restoring a backup. Its default calls `retain_hybrid_addresses`.
+
 - `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
   and `DiscoveryAnswer` records which blocks were searched. They need a store with
   `data_api::DiscoveryStore`, which other wallets don't have to implement.

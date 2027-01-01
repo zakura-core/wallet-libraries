@@ -11,7 +11,7 @@ use zcash_client_backend::{
 use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
 
 use super::{one_time_ivk::queue_rescan, scanning::runs};
-use crate::{AccountUuid, error::SqliteClientError};
+use crate::error::SqliteClientError;
 
 /// How many blocks are read again for one. Which ones only depends on the height, so the block
 /// server learns in which of these ranges the wallet has something, but not in which block.
@@ -23,20 +23,32 @@ fn around(height: BlockHeight) -> [u32; 2] {
     [first, first.saturating_add(REREAD_BLOCKS - 1)]
 }
 
-/// Forgets which blocks were searched if the wallet is about to have `count` addresses and did not
-/// ask for all of them.
-pub(crate) fn forget_if_unwatched(
+/// All scans tried the first window. Beyond it, the previous issued count says nothing
+/// about which addresses an older scan tried, especially when a backup arrives in parts.
+pub(crate) fn reopen_restored_addresses(
     conn: &rusqlite::Connection,
-    account: AccountUuid,
     count: u32,
 ) -> Result<(), SqliteClientError> {
-    conn.execute(
-        "DELETE FROM hybrid_discovered_blocks WHERE EXISTS (
-             SELECT 1 FROM switched_ironwood_keys k JOIN accounts a ON a.id = k.account_id
-             WHERE a.uuid = ?1 AND k.hybrid_address_count + ?2 < ?3)",
-        params![account.0, ADDRESS_WINDOW as u32, count],
-    )?;
-    Ok(())
+    if count <= ADDRESS_WINDOW as u32 {
+        return Ok(());
+    }
+    // A block known to contain no Ironwood actions cannot hold a missed payment.
+    let heights = conn
+        .prepare_cached(
+            "SELECT height FROM blocks WHERE ironwood_action_count IS NOT 0 AND height IN (
+                 SELECT height FROM hybrid_scanned_blocks
+                 UNION SELECT height FROM hybrid_discovered_blocks
+             ) ORDER BY height",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<u32>, _>>()?;
+    runs(&heights).try_for_each(|range| {
+        super::scanning::queue_hybrid_rescan(
+            conn,
+            range,
+            zcash_client_backend::data_api::scanning::ScanPriority::Historic,
+        )
+    })
 }
 
 /// Reopens the block at `height`, which was searched, and the other searched blocks around it.
@@ -143,28 +155,37 @@ pub(crate) fn queue<P: consensus::Parameters>(
         )?
         .query_map(range, |row| row.get(0))?
         .collect::<Result<BTreeSet<u32>, _>>()?;
+    let mut padded = BTreeSet::new();
     let outputs = answer.payloads().outputs();
     for output in outputs.filter(|output| (first..=last).contains(&output.height)) {
         // A payment in a block that was searched before can belong to a channel that is new.
-        if !heights.contains(&output.height.into())
+        // A missing payment can itself be the reason the block has no discovery record.
+        // Pad that retry too, even when the block is already in the queue.
+        let [start, end] = around(output.height);
+        if !padded.contains(&start)
             && block_is_stored(conn, output.height)?
             && !is_stored(conn, output)?
         {
-            let [start, end] = around(output.height);
-            let near = [start.max(range[0]), end.min(range[1])];
-            let mut stored =
-                conn.prepare_cached("SELECT height FROM blocks WHERE height BETWEEN ?1 AND ?2")?;
-            for height in stored.query_map(near, |row| row.get(0))? {
+            padded.insert(start);
+            // Also include earlier searched blocks if the retry begins at the missing payment.
+            let mut stored = conn.prepare_cached(
+                "SELECT height FROM hybrid_discovered_blocks WHERE height BETWEEN ?1 AND ?2",
+            )?;
+            for height in stored.query_map([start, end], |row| row.get(0))? {
                 heights.insert(height?);
             }
         }
     }
-    for range in runs(&heights.into_iter().collect::<Vec<_>>()) {
+    for queued in runs(&heights.into_iter().collect::<Vec<_>>()) {
+        // Blocks outside this answer are cover traffic. Keep their progress.
         conn.execute(
             "DELETE FROM hybrid_discovered_blocks WHERE height >= ?1 AND height < ?2",
-            [u32::from(range.start), u32::from(range.end)],
+            [
+                u32::from(queued.start).max(range[0]),
+                u32::from(queued.end).min(range[1].saturating_add(1)),
+            ],
         )?;
-        queue_rescan(conn, range)?;
+        queue_rescan(conn, queued)?;
     }
     // The rest of an earlier answer that the wallet did not finish. This one covers it too, but
     // takes over only if the wallet can't reach the end of the earlier one any more. The blocks

@@ -154,8 +154,9 @@ fn a_search_that_reaches_blocks_with_a_full_scan_reads_them_again() {
 
 #[test]
 fn a_block_without_its_payment_is_not_recorded() {
-    let (mut st, _, height, prior) = paid_wallet();
+    let (mut st, tx, height, prior) = paid_wallet();
     let (last, _) = empty_block(&mut st);
+    assert_eq!(u32::from(height) / 1_000, u32::from(last) / 1_000);
     let by_tag = answer(resume(&st), &blocks(&st, height, 2).0);
     // The app forgot to pass the payloads to the scan.
     scan_without_payloads(&mut st, height, 2, &prior);
@@ -164,7 +165,8 @@ fn a_block_without_its_payment_is_not_recorded() {
     assert!(by_tag.record(db, &ordinary, height, 2).unwrap());
     assert_eq!(first_undiscovered(&st), height);
     assert!(queue(&mut st, &by_tag));
-    assert_eq!(queued(&st), [height..height + 1]);
+    // A retry of just the first block would tell the server where the payment is.
+    assert_eq!(queued(&st), [height..last + 1]);
 
     // Nor is a block that the wallet has not read, or has another one of.
     let link = BlockLink {
@@ -182,6 +184,36 @@ fn a_block_without_its_payment_is_not_recorded() {
             .unwrap()
     );
     assert_eq!(first_undiscovered(&st), height);
+    assert!(search(&mut st, &by_tag, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_undiscovered(&st), last + 1);
+}
+
+#[test]
+fn a_retry_includes_earlier_searched_blocks_without_losing_their_progress() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let (before, prior) = empty_block(&mut st);
+    let first = answer(resume(&st), &blocks(&st, before, 1).0);
+    let ordinary = ordinary_blocks(&st, before, 1);
+    assert!(search(&mut st, &first, &ordinary, &prior));
+
+    let previous = st.latest_cached_block().unwrap().chain_state().clone();
+    let (tx, _) = payment_pair(&st, 0);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    assert_eq!(u32::from(before) / 1_000, u32::from(height) / 1_000);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    scan_without_payloads(&mut st, height, 1, &previous);
+    let retry = answer(resume(&st), &blocks(&st, height, 1).0);
+    assert_eq!(retry.first(), height);
+    assert!(queue(&mut st, &retry));
+    assert_eq!(queued(&st), [before..height + 1]);
+    assert_eq!(first_undiscovered(&st), height);
+    let ordinary = ordinary_blocks(&st, before, 2);
+    assert!(search(&mut st, &retry, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_undiscovered(&st), height + 1);
 }
 
 #[test]
@@ -484,6 +516,20 @@ fn a_late_spend_does_not_tell_the_block_server_which_block_has_it() {
 
 #[test]
 fn addresses_from_a_backup_are_searched_for_from_the_start() {
+    restore_addresses(false, &[10, 31]);
+}
+
+#[test]
+fn restoring_a_backup_in_small_steps_reopens_the_original_search() {
+    restore_addresses(false, &[10, 20, 30, 31]);
+}
+
+#[test]
+fn restoring_a_backup_after_a_full_scan_reopens_history_for_tag_search() {
+    restore_addresses(true, &[31]);
+}
+
+fn restore_addresses(full_scan: bool, counts: &[u32]) {
     let mut st = wallet();
     store_switched_key(&mut st);
     st.generate_and_scan_empty_blocks(3);
@@ -495,23 +541,37 @@ fn addresses_from_a_backup_are_searched_for_from_the_start() {
     let ordinary = ordinary_blocks(&st, height, 1);
     let nothing = answer(resume(&st), &blocks(&st, height, 1).0);
     assert!(found(&nothing).is_empty());
-    assert!(search(&mut st, &nothing, &ordinary, &prior));
+    if full_scan {
+        st.scan_cached_blocks(height, 1);
+        assert!(st.wallet().db().hybrid_coverage(account).unwrap());
+    } else {
+        assert!(search(&mut st, &nothing, &ordinary, &prior));
+    }
     assert_eq!(first_undiscovered(&st), height + 1);
 
-    // It was already looking for the first ten.
-    let raise = |st: &mut Wallet, count| {
-        let db = st.wallet_mut().db_mut();
-        db.retain_hybrid_addresses(account, count).unwrap();
-    };
-    raise(&mut st, 10);
-    assert_eq!(first_undiscovered(&st), height + 1);
-    raise(&mut st, 31);
+    for &count in counts {
+        st.wallet_mut()
+            .db_mut()
+            .retain_hybrid_addresses(account, count)
+            .unwrap();
+        if count == 10 {
+            // The original search already covered the first ten addresses.
+            assert_eq!(first_undiscovered(&st), height + 1);
+        }
+    }
     assert_eq!(first_undiscovered(&st), height);
+    assert!(!st.wallet().db().hybrid_coverage(account).unwrap());
     let by_tag = answer(resume(&st), &blocks(&st, height, 1).0);
     assert_eq!(found(&by_tag), [height]);
     assert!(queue(&mut st, &by_tag));
     assert!(search(&mut st, &by_tag, &ordinary, &prior));
     assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_undiscovered(&st), height + 1);
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 31)
+        .unwrap();
+    assert_eq!(first_undiscovered(&st), height + 1);
 }
 
 #[test]

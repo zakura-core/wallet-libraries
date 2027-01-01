@@ -1763,8 +1763,27 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         account: AccountUuid,
         count: u32,
     ) -> Result<(), Self::Error> {
+        self.save_hybrid_addresses(account, count, true)
+    }
+
+    fn reserve_hybrid_addresses(
+        &mut self,
+        account: AccountUuid,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        self.save_hybrid_addresses(account, count, false)
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    fn save_hybrid_addresses(
+        &self,
+        account: AccountUuid,
+        count: u32,
+        restoring: bool,
+    ) -> Result<(), SqliteClientError> {
         wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
-            wallet::hybrid_discovery::forget_if_unwatched(conn, account, count)?;
             let raised = conn.execute(
                 "UPDATE switched_ironwood_keys SET hybrid_address_count = ?2
                  WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)
@@ -1772,6 +1791,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
                 rusqlite::params![account.0, count],
             )?;
             if raised == 1 {
+                if restoring {
+                    wallet::hybrid_discovery::reopen_restored_addresses(conn, count)?;
+                }
                 // A note can be spent once every block above it is read. These hold the newest
                 // notes, so they must not wait for the rest of a restore. Each raise reads them
                 // again, so an app that needs many addresses should raise the count once.
@@ -4170,7 +4192,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             // The scan already tried this batch with all addresses that it found, except for the
             // payloads that it did not have. An earlier scan of those had fewer addresses.
             if expanded && let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
-                for block in blocks.iter().filter(|block| !block.payloads_covered()) {
+                // A retry can include earlier blocks for privacy. An empty block has
+                // no missing payloads, even when the source omitted the payload flag.
+                for block in blocks.iter().filter(|block| {
+                    !block.payloads_covered() && !block.ironwood().commitments().is_empty()
+                }) {
                     for table in ["hybrid_scanned_blocks", "hybrid_discovered_blocks"] {
                         self.conn.0.execute(
                             &format!("DELETE FROM {table} WHERE height = ?1"),

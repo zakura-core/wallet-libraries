@@ -1738,7 +1738,11 @@ fn an_address_issued_during_a_restore_hides_no_payment() {
 
     // Once it has read everything, a new address needs no block again.
     let db = restored.st.wallet_mut().db_mut();
-    db.retain_hybrid_addresses(account, 20).unwrap();
+    let birthday = db.get_account_birthday(account).unwrap();
+    WalletHistory::restore(db, NETWORK, birthday)
+        .unwrap()
+        .issue_address(db, account, 19)
+        .unwrap();
     assert!(restored.up_to_date(chain));
 }
 
