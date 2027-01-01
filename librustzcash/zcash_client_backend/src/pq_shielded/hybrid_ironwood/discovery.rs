@@ -3,7 +3,7 @@
 //! A server indexes the tags of all outputs and answers for one lookup at a time without learning
 //! which. [`TagDiscovery`] says which lookups to ask for and reads the outputs that come back. How
 //! they are fetched, and how a wallet stores what they show, is up to the caller.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use orchard::{bundle::opaque_payloads::OpaquePayload, note::ExtractedNoteCommitment, note::Rho};
 use zcash_keys::hybrid::delivery::CompactCandidate;
@@ -94,7 +94,27 @@ impl TaggedOutput {
 /// Only payments to an address that [requests tags](Address::with_pir_discovery) can be found this
 /// way. Others change nothing here.
 pub struct TagDiscovery<A> {
-    accounts: Vec<(A, AccountTracker)>,
+    accounts: Vec<(A, AccountTracker, AskedAddresses)>,
+}
+
+/// For how many external addresses of an account it asked.
+pub(super) struct AskedAddresses {
+    pub(super) key: orchard::keys::FullViewingKey,
+    /// The number from each of these blocks on.
+    counts: BTreeMap<BlockHeight, u32>,
+}
+
+impl AskedAddresses {
+    /// Whether that is enough in the block `at` for a wallet that issued so many.
+    pub(super) fn covers(&self, issued: u32, at: BlockHeight) -> bool {
+        let mut asked = self.counts.range(..=at);
+        asked.any(|(_, count)| *count >= window(issued))
+    }
+}
+
+/// How many external addresses to watch when so many were issued or paid.
+fn window(issued: u32) -> u32 {
+    issued.saturating_add(tracker::ADDRESS_WINDOW as u32)
 }
 
 impl<A> TagDiscovery<A> {
@@ -109,9 +129,13 @@ impl<A> TagDiscovery<A> {
         accounts: impl IntoIterator<Item = (A, orchard::keys::FullViewingKey, u32)>,
     ) -> Self {
         let accounts = accounts.into_iter().map(|(account, fvk, issued)| {
-            let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk));
-            tracker.watch_addresses(issued.saturating_add(tracker::ADDRESS_WINDOW as u32));
-            (account, tracker)
+            let mut tracker = AccountTracker::new(network, ViewingKey::new(fvk.clone()));
+            tracker.watch_addresses(window(issued));
+            let asked = AskedAddresses {
+                key: fvk,
+                counts: BTreeMap::from([(0.into(), tracker.watched_addresses())]),
+            };
+            (account, tracker, asked)
         });
         Self {
             accounts: accounts.collect(),
@@ -123,14 +147,14 @@ impl<A> TagDiscovery<A> {
     pub fn address_lookups(&self) -> BTreeSet<Lookup> {
         self.accounts
             .iter()
-            .flat_map(|(_, t)| t.address_lookups())
+            .flat_map(|(_, t, _)| t.address_lookups())
             .collect()
     }
 
     /// The lookups to ask for. They come sorted, which says nothing about their meaning.
     pub fn lookups(&self) -> BTreeSet<Lookup> {
         let trackers = self.accounts.iter();
-        trackers.flat_map(|(_, t)| t.lookups()).collect()
+        trackers.flat_map(|(_, t, _)| t.lookups()).collect()
     }
 
     /// Reads an output, and returns whether it is a payment to the wallet. Then ask for the
@@ -138,9 +162,14 @@ impl<A> TagDiscovery<A> {
     /// not the wallet's is no error.
     pub fn read(&mut self, output: &TaggedOutput) -> bool {
         let mut ours = false;
-        for (_, tracker) in &mut self.accounts {
+        for (_, tracker, asked) in &mut self.accounts {
             // Two accounts never expect the same tag for one output, but nothing depends on that.
-            ours |= tracker.read_compact(output);
+            if tracker.read_compact(output) {
+                ours = true;
+                asked
+                    .counts
+                    .insert(output.height + 1, tracker.watched_addresses());
+            }
         }
         ours
     }
@@ -150,5 +179,12 @@ impl<A> TagDiscovery<A> {
         for output in TaggedOutput::known(height, tx) {
             self.read(&output);
         }
+    }
+
+    pub(super) fn into_asked(self) -> Vec<AskedAddresses> {
+        self.accounts
+            .into_iter()
+            .map(|(_, _, asked)| asked)
+            .collect()
     }
 }

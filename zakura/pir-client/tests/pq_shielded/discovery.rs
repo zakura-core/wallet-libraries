@@ -381,7 +381,7 @@ fn slots(block: &CompactBlock) -> Vec<Slot> {
 }
 
 /// A second payment of the sender of `first` to the same address, `counter` payments later.
-fn repeat(st: &Wallet, first: &Transaction, counter: u64) -> Transaction {
+pub(super) fn repeat(st: &Wallet, first: &Transaction, counter: u64) -> Transaction {
     let view = ViewingKey::new(keys(st).payment_viewing_key().unwrap());
     let to = view.receiver_at(0u32, zip32::Scope::External);
     let ovk = stranger(st)
@@ -415,7 +415,7 @@ fn repeat(st: &Wallet, first: &Transaction, counter: u64) -> Transaction {
 }
 
 /// A wallet, and a block with a hybrid payment to it that it did not scan yet.
-fn paid_wallet() -> (Wallet, Transaction, BlockHeight, chain::ChainState) {
+pub(super) fn paid_wallet() -> (Wallet, Transaction, BlockHeight, chain::ChainState) {
     let mut st = wallet();
     store_switched_key(&mut st);
     st.generate_and_scan_empty_blocks(3);

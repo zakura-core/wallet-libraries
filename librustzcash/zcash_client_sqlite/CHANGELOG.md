@@ -9,6 +9,15 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletDb` implements `DiscoveryStore`: it remembers which blocks were searched for hybrid payments
+  by tag. They still count as unscanned for a wallet that downloads all payloads. A payment or spend
+  that shows up late reopens the searched blocks of the same 1,000 heights, so that the block server
+  does not learn which one it is.
+- Restoring more than the first ten addresses reopens both full scans and tag searches of blocks
+  that could hold a payment, even when the backup arrives in several steps.
+- `wallet::init::migrations::ids::HYBRID_DISCOVERED_BLOCKS`, the migration that creates the table for
+  this.
+
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
   payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
   so late that the wallet no longer knows what the later blocks spent, it queues these blocks again.

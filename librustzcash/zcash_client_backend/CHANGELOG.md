@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A tag search must restart if an earlier scan reveals a payment channel while the search is
+  in progress, even when the chain and issued addresses stay the same.
+
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
@@ -37,6 +40,13 @@ and this library adheres to Rust's notion of
   `Draft::read_keystone_approval` also returns the scripts of the coins.
 
 ### Added
+
+- `HybridAddressStore::reserve_hybrid_addresses` saves newly issued addresses separately from
+  restoring a backup. Its default calls `retain_hybrid_addresses`.
+
+- `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
+  and `DiscoveryAnswer` records which blocks were searched. They need a store with
+  `data_api::DiscoveryStore`, which other wallets don't have to implement.
 
 - `TagDiscovery::address_lookups` identifies first payments to look for in earlier blocks when
   the wallet starts watching more addresses.

@@ -102,9 +102,14 @@ pub(super) fn queue_hybrid_rescan(
     range: Range<BlockHeight>,
     priority: ScanPriority,
 ) -> Result<(), SqliteClientError> {
+    let heights = [u32::from(range.start), u32::from(range.end)];
     conn.execute(
         "DELETE FROM hybrid_scanned_blocks WHERE height >= ?1 AND height < ?2",
-        [u32::from(range.start), u32::from(range.end)],
+        heights,
+    )?;
+    conn.execute(
+        "DELETE FROM hybrid_discovered_blocks WHERE height >= ?1 AND height < ?2",
+        heights,
     )?;
     if range.is_empty() {
         return Ok(());
@@ -133,11 +138,14 @@ fn queue_hybrid_rescans(
     heights: &[u32],
     priority: ScanPriority,
 ) -> Result<(), SqliteClientError> {
-    for run in heights.chunk_by(|height, next| height + 1 == *next) {
-        let (first, last) = (run[0], run[run.len() - 1]);
-        queue_hybrid_rescan(conn, first.into()..BlockHeight::from(last) + 1, priority)?;
-    }
-    Ok(())
+    runs(heights).try_for_each(|range| queue_hybrid_rescan(conn, range, priority))
+}
+
+/// The ranges without gaps of `heights`, which are in order.
+#[cfg(feature = "orchard")]
+pub(super) fn runs(heights: &[u32]) -> impl Iterator<Item = Range<BlockHeight>> + '_ {
+    let runs = heights.chunk_by(|height, next| height + 1 == *next);
+    runs.map(|run| run[0].into()..BlockHeight::from(run[run.len() - 1]) + 1)
 }
 
 /// The first height that can hold a hybrid payment to some account. There is none without a switched

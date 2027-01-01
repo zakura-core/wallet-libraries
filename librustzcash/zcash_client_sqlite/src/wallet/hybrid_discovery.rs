@@ -1,0 +1,338 @@
+//! The blocks that were searched for hybrid payments by their tags, apart from those that were
+//! scanned in full.
+use std::collections::BTreeSet;
+
+use prost::Message as _;
+use rusqlite::{OptionalExtension as _, params};
+use zcash_client_backend::{
+    pq_shielded::hybrid_ironwood::{ADDRESS_WINDOW, BlockLink, DiscoveryAnswer, TaggedOutput},
+    proto::compact_formats::CompactTx,
+};
+use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
+
+use super::{one_time_ivk::queue_rescan, scanning::runs};
+use crate::error::SqliteClientError;
+
+/// How many blocks are read again for one. Which ones only depends on the height, so the block
+/// server learns in which of these ranges the wallet has something, but not in which block.
+const REREAD_BLOCKS: u32 = 1_000;
+
+/// The blocks to read again for the one at `height`, first and last.
+fn around(height: BlockHeight) -> [u32; 2] {
+    let first = u32::from(height) / REREAD_BLOCKS * REREAD_BLOCKS;
+    [first, first.saturating_add(REREAD_BLOCKS - 1)]
+}
+
+/// All scans tried the first window. Beyond it, the previous issued count says nothing
+/// about which addresses an older scan tried, especially when a backup arrives in parts.
+pub(crate) fn reopen_restored_addresses(
+    conn: &rusqlite::Connection,
+    count: u32,
+) -> Result<(), SqliteClientError> {
+    if count <= ADDRESS_WINDOW as u32 {
+        return Ok(());
+    }
+    // A block known to contain no Ironwood actions cannot hold a missed payment.
+    let heights = conn
+        .prepare_cached(
+            "SELECT height FROM blocks WHERE ironwood_action_count IS NOT 0 AND height IN (
+                 SELECT height FROM hybrid_scanned_blocks
+                 UNION SELECT height FROM hybrid_discovered_blocks
+             ) ORDER BY height",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<u32>, _>>()?;
+    runs(&heights).try_for_each(|range| {
+        super::scanning::queue_hybrid_rescan(
+            conn,
+            range,
+            zcash_client_backend::data_api::scanning::ScanPriority::Historic,
+        )
+    })
+}
+
+/// Reopens the block at `height`, which was searched, and the other searched blocks around it.
+pub(crate) fn reopen(
+    conn: &rusqlite::Transaction<'_>,
+    height: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let mut heights = conn
+        .prepare_cached(
+            "DELETE FROM hybrid_discovered_blocks WHERE height BETWEEN ?1 AND ?2 RETURNING height",
+        )?
+        .query_map(around(height), |row| row.get(0))?
+        .collect::<Result<Vec<u32>, _>>()?;
+    heights.sort_unstable();
+    runs(&heights).try_for_each(|range| queue_rescan(conn, range))
+}
+
+/// The first block that some account's hybrid payments could be in.
+fn first_hybrid_block<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+) -> Result<Option<BlockHeight>, SqliteClientError> {
+    let Some(nu9) = params.activation_height(NetworkUpgrade::Nu9) else {
+        return Ok(None);
+    };
+    // Without a switched key there is no hybrid address.
+    let birthday = conn.query_row(
+        "SELECT MIN(a.birthday_height) FROM accounts a
+         JOIN switched_ironwood_keys k ON k.account_id = a.id",
+        [],
+        |row| row.get::<_, Option<u32>>(0),
+    )?;
+    Ok(birthday.map(|height| nu9.max(height.into())))
+}
+
+/// See `DiscoveryStore::first_undiscovered_block`.
+pub(crate) fn first_undiscovered_block<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+) -> Result<Option<BlockHeight>, SqliteClientError> {
+    let Some(mut next) = first_hybrid_block(conn, params)? else {
+        return Ok(None);
+    };
+    let mut searched = conn.prepare_cached(
+        "SELECT b.height FROM blocks b
+         WHERE b.height >= ?1 AND (
+             EXISTS (SELECT 1 FROM hybrid_scanned_blocks h
+                     WHERE h.height = b.height AND h.block_hash = b.hash)
+             OR EXISTS (SELECT 1 FROM hybrid_discovered_blocks d
+                        WHERE d.height = b.height AND d.block_hash = b.hash
+                        AND d.awaits_height IS NULL))
+         ORDER BY b.height",
+    )?;
+    for height in searched.query_map([u32::from(next)], |row| row.get::<_, u32>(0))? {
+        if next != height?.into() {
+            break;
+        }
+        next = next + 1;
+    }
+    Ok(Some(next))
+}
+
+/// See `DiscoveryStore::discovered_transactions`.
+pub(crate) fn discovered_transactions(
+    conn: &rusqlite::Connection,
+    end: BlockHeight,
+) -> Result<Vec<(BlockHeight, CompactTx)>, SqliteClientError> {
+    let mut saved = conn.prepare_cached(
+        "SELECT h.height, h.compact FROM hybrid_compact_transactions h
+         JOIN blocks b ON b.height = h.height AND b.hash = h.block_hash
+         JOIN transactions t ON t.txid = h.txid AND t.block = h.height
+         WHERE h.height < ?1 ORDER BY h.height, t.tx_index",
+    )?;
+    let rows = saved.query_and_then([u32::from(end)], |row| {
+        let height: u32 = row.get(0)?;
+        Ok((height.into(), decode(&row.get::<_, Vec<u8>>(1)?)?))
+    })?;
+    rows.collect()
+}
+
+fn decode(compact: &[u8]) -> Result<CompactTx, SqliteClientError> {
+    CompactTx::decode(compact).map_err(|e| SqliteClientError::CorruptedData(e.to_string()))
+}
+
+/// Reopens the scanned blocks that an answer is about. A full scan of a block stays on record.
+pub(crate) fn queue<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+    answer: &DiscoveryAnswer,
+) -> Result<(), SqliteClientError> {
+    let Some(first) = first_hybrid_block(conn, params)? else {
+        return Ok(());
+    };
+    let first = first.max(answer.first());
+    let (last, last_hash) = answer.last();
+    let range = [u32::from(first), u32::from(last)];
+    // This includes the blocks that were scanned in full. The wallet did not keep which block
+    // each of them follows, and needs that to follow the chain to the end of the answer.
+    let mut heights = conn
+        .prepare_cached(
+            "SELECT b.height FROM blocks b
+             LEFT JOIN hybrid_discovered_blocks d ON d.height = b.height AND d.block_hash = b.hash
+             WHERE b.height BETWEEN ?1 AND ?2 AND d.height IS NULL",
+        )?
+        .query_map(range, |row| row.get(0))?
+        .collect::<Result<BTreeSet<u32>, _>>()?;
+    let outputs = answer.payloads().outputs();
+    for output in outputs.filter(|output| (first..=last).contains(&output.height)) {
+        // A payment in a block that was searched before can belong to a channel that is new.
+        if !heights.contains(&output.height.into())
+            && block_is_stored(conn, output.height)?
+            && !is_stored(conn, output)?
+        {
+            let [start, end] = around(output.height);
+            let near = [start.max(range[0]), end.min(range[1])];
+            let mut stored =
+                conn.prepare_cached("SELECT height FROM blocks WHERE height BETWEEN ?1 AND ?2")?;
+            for height in stored.query_map(near, |row| row.get(0))? {
+                heights.insert(height?);
+            }
+        }
+    }
+    for range in runs(&heights.into_iter().collect::<Vec<_>>()) {
+        conn.execute(
+            "DELETE FROM hybrid_discovered_blocks WHERE height >= ?1 AND height < ?2",
+            [u32::from(range.start), u32::from(range.end)],
+        )?;
+        queue_rescan(conn, range)?;
+    }
+    // The rest of an earlier answer that the wallet did not finish. This one covers it too, but
+    // takes over only if the wallet can't reach the end of the earlier one any more. The blocks
+    // could otherwise wait forever for a server that is always ahead of the wallet.
+    conn.execute(
+        "UPDATE hybrid_discovered_blocks SET awaits_height = ?2, awaits_hash = ?3
+         WHERE awaits_height IS NOT NULL AND height BETWEEN ?1 AND ?2
+         AND (awaits_height >= ?2 OR EXISTS (
+             SELECT 1 FROM blocks b
+             WHERE b.height = hybrid_discovered_blocks.awaits_height
+             AND b.hash <> hybrid_discovered_blocks.awaits_hash))",
+        params![range[0], range[1], last_hash.0],
+    )?;
+    confirm(conn, last, last)
+}
+
+/// Records the blocks that the wallet has with every payment that the answer found in them.
+pub(crate) fn store_progress(
+    conn: &rusqlite::Transaction<'_>,
+    answer: &DiscoveryAnswer,
+    blocks: &[BlockLink],
+) -> Result<(), SqliteClientError> {
+    let (last, last_hash) = answer.last();
+    let mut missing = BTreeSet::new();
+    let range = blocks.first().map(|b| b.height)..=blocks.last().map(|b| b.height);
+    for output in answer.payloads().outputs() {
+        if range.contains(&Some(output.height)) && !is_stored(conn, output)? {
+            missing.insert(output.height);
+        }
+    }
+    let mut stored = vec![];
+    for block in blocks {
+        if block.height < answer.first() || block.height > last || missing.contains(&block.height) {
+            continue;
+        }
+        let inserted = conn
+            .prepare_cached(
+                "INSERT INTO hybrid_discovered_blocks
+                 (height, block_hash, parent_hash, awaits_height, awaits_hash)
+                 SELECT height, hash, ?3, ?4, ?5 FROM blocks WHERE height = ?1 AND hash = ?2
+                 ON CONFLICT (height) DO UPDATE SET
+                     block_hash = excluded.block_hash, parent_hash = excluded.parent_hash,
+                     awaits_height = excluded.awaits_height, awaits_hash = excluded.awaits_hash",
+            )?
+            .execute(params![
+                u32::from(block.height),
+                block.hash.0,
+                block.parent.0,
+                u32::from(last),
+                last_hash.0,
+            ])?;
+        if inserted != 0 {
+            stored.push(block.height);
+        }
+    }
+    match (stored.first(), stored.last()) {
+        (Some(first), Some(last)) => confirm(conn, *first, *last),
+        _ => Ok(()),
+    }
+}
+
+/// Accepts the blocks that the wallet can now follow, block by block, to the last one of their
+/// answer. Call it with the range of the blocks that were just stored.
+///
+/// Having the last block is not enough. Wallets read blocks out of order, and nothing compares the
+/// two sides of a gap that closes from below.
+fn confirm(
+    conn: &rusqlite::Transaction<'_>,
+    first: BlockHeight,
+    last: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    // A searched block whose parent was not searched, or is another one.
+    const BREAK: &str = "FROM hybrid_discovered_blocks h WHERE h.height BETWEEN ?1 AND ?2
+         AND NOT EXISTS (
+             SELECT 1 FROM hybrid_discovered_blocks p
+             WHERE p.height = h.height - 1 AND p.block_hash = h.parent_hash)";
+    let [first, last] = [first, last].map(u32::from);
+    let next_break = conn
+        .prepare_cached(&format!(
+            "SELECT h.height {BREAK} ORDER BY h.height LIMIT 1"
+        ))?
+        .query_row([last.saturating_add(1), u32::MAX], |row| {
+            row.get::<_, u32>(0)
+        })
+        .optional()?;
+    // Without a break, the wallet can follow the chain to the highest block that it stored.
+    let end = match next_break {
+        Some(height) => height - 1,
+        None => conn
+            .prepare_cached("SELECT IFNULL(MAX(height), 0) FROM hybrid_discovered_blocks")?
+            .query_row([], |row| row.get(0))?,
+    };
+    // In a scan from the bottom up, nothing waits for these blocks until the last batch.
+    let waiting: Option<u32> = conn
+        .prepare_cached(
+            "SELECT MIN(height) FROM hybrid_discovered_blocks WHERE awaits_height BETWEEN ?1 AND ?2",
+        )?
+        .query_row([first, end], |row| row.get(0))?;
+    let Some(waiting) = waiting else {
+        return Ok(());
+    };
+    let start = conn
+        .prepare_cached(&format!(
+            "SELECT h.height {BREAK} ORDER BY h.height DESC LIMIT 1"
+        ))?
+        .query_row([waiting, last], |row| row.get::<_, u32>(0))
+        .optional()?;
+    conn.prepare_cached(
+        "UPDATE hybrid_discovered_blocks SET awaits_height = NULL, awaits_hash = NULL
+         WHERE awaits_height BETWEEN ?1 AND ?2 AND height >= ?3 AND EXISTS (
+             SELECT 1 FROM hybrid_discovered_blocks t
+             WHERE t.height = hybrid_discovered_blocks.awaits_height
+             AND t.block_hash = hybrid_discovered_blocks.awaits_hash)",
+    )?
+    .execute([first, end, start.unwrap_or(waiting)])?;
+    Ok(())
+}
+
+fn block_is_stored(
+    conn: &rusqlite::Connection,
+    height: BlockHeight,
+) -> Result<bool, SqliteClientError> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM blocks WHERE height = ?1)")?
+        .query_row([u32::from(height)], |row| row.get(0))?)
+}
+
+/// Whether the wallet has the note of an output and also a payload that opened it. It keeps the
+/// first one, see `keep_known_payloads`, so another one is no reason to read the block again.
+fn is_stored(
+    conn: &rusqlite::Connection,
+    output: &TaggedOutput,
+) -> Result<bool, SqliteClientError> {
+    let (Ok(tx_index), Ok(output_index)) = (
+        i64::try_from(output.tx_index),
+        i64::try_from(output.output_index),
+    ) else {
+        return Ok(false);
+    };
+    let compact: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT h.compact FROM hybrid_compact_transactions h
+             JOIN blocks b ON b.height = h.height AND b.hash = h.block_hash
+             JOIN transactions t ON t.txid = h.txid AND t.block = h.height
+             JOIN ironwood_received_notes n ON n.transaction_id = t.id_tx
+             WHERE t.block = ?1 AND t.tx_index = ?2 AND n.action_index = ?3",
+        )?
+        .query_row(
+            params![u32::from(output.height), tx_index, output_index],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(compact) = compact else {
+        return Ok(false);
+    };
+    let compact = decode(&compact)?;
+    let payload = compact.ironwood_opaque_payloads.get(output.output_index);
+    Ok(payload.is_some_and(|payload| !payload.is_empty()))
+}

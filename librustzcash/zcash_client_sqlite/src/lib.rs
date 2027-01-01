@@ -1787,6 +1787,26 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         account: AccountUuid,
         count: u32,
     ) -> Result<(), Self::Error> {
+        self.save_hybrid_addresses(account, count, true)
+    }
+
+    fn reserve_hybrid_addresses(
+        &mut self,
+        account: AccountUuid,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        self.save_hybrid_addresses(account, count, false)
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    fn save_hybrid_addresses(
+        &self,
+        account: AccountUuid,
+        count: u32,
+        restoring: bool,
+    ) -> Result<(), SqliteClientError> {
         wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
             let raised = conn.execute(
                 "UPDATE switched_ironwood_keys SET hybrid_address_count = ?2
@@ -1795,6 +1815,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
                 rusqlite::params![account.0, count],
             )?;
             if raised == 1 {
+                if restoring {
+                    wallet::hybrid_discovery::reopen_restored_addresses(conn, count)?;
+                }
                 // A note can be spent once every block above it is read. These hold the newest
                 // notes, so they must not wait for the rest of a restore. Each raise reads them
                 // again, so an app that needs many addresses should raise the count once.
@@ -1880,6 +1903,63 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
             },
         )?;
         rows.collect()
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng>
+    data_api::DiscoveryStore for WalletDb<C, P, CL, R>
+{
+    fn first_undiscovered_block(&self) -> Result<Option<BlockHeight>, SqliteClientError> {
+        wallet::hybrid_discovery::first_undiscovered_block(self.conn.borrow(), &self.params)
+    }
+
+    fn discovered_transactions(
+        &self,
+        end: BlockHeight,
+    ) -> Result<
+        Vec<(
+            BlockHeight,
+            zcash_client_backend::proto::compact_formats::CompactTx,
+        )>,
+        SqliteClientError,
+    > {
+        wallet::hybrid_discovery::discovered_transactions(self.conn.borrow(), end)
+    }
+
+    fn queue_discovery(
+        &mut self,
+        answer: &zcash_client_backend::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
+    ) -> Result<bool, SqliteClientError> {
+        self.transactionally(|wdb| {
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, answer.first(), &earlier)?;
+            if current {
+                wallet::hybrid_discovery::queue(wdb.conn.0, &wdb.params, answer)?;
+            }
+            Ok(current)
+        })
+    }
+
+    fn store_discovery_progress(
+        &mut self,
+        answer: &zcash_client_backend::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
+        blocks: &[zcash_client_backend::pq_shielded::hybrid_ironwood::BlockLink],
+    ) -> Result<bool, SqliteClientError> {
+        let Some(last) = blocks.last() else {
+            return Ok(true);
+        };
+        self.transactionally(|wdb| {
+            // The blocks can have shown addresses that the server was asked for from there on.
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, last.height + 1, &earlier)?;
+            if current {
+                wallet::hybrid_discovery::store_progress(wdb.conn.0, answer, blocks)?;
+            }
+            Ok(current)
+        })
     }
 }
 
@@ -4140,11 +4220,17 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             // The scan already tried this batch with all addresses that it found, except for the
             // payloads that it did not have. An earlier scan of those had fewer addresses.
             if expanded && let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
-                for block in blocks.iter().filter(|block| !block.payloads_covered()) {
-                    self.conn.0.execute(
-                        "DELETE FROM hybrid_scanned_blocks WHERE height = ?1",
-                        [u32::from(block.height())],
-                    )?;
+                // An empty block has no missing payloads, even when the source omitted the
+                // payload flag.
+                for block in blocks.iter().filter(|block| {
+                    !block.payloads_covered() && !block.ironwood().commitments().is_empty()
+                }) {
+                    for table in ["hybrid_scanned_blocks", "hybrid_discovered_blocks"] {
+                        self.conn.0.execute(
+                            &format!("DELETE FROM {table} WHERE height = ?1"),
+                            [u32::from(block.height())],
+                        )?;
+                    }
                 }
                 wallet::scanning::rescan_after_address_discovery(
                     self.conn.0,

@@ -147,7 +147,7 @@ last, also if the app issues one later: a restore can find many addresses, and w
 newest blocks as many times. Watch-list positions are local to a wallet and never enter the
 key schedule. Channel and change counters remain 64-bit integers.
 
-Use `WalletScanner::issue_address` to save the highest issued index plus one in the
+Use `WalletHistory::issue_address` to save the highest issued index plus one in the
 wallet before sharing the address. A payment at index 9 opens index 10, but a
 rollback can erase that payment. The saved count survives and the scanner loads
 it on restart. Back it up separately from the seed. On a fresh database, call
@@ -485,6 +485,39 @@ The answers are candidates. Put their payloads into ordinary compact blocks and 
 An output that is not in its block at the given place, or differs from it, is a server error. The
 other payloads stay unknown, so such a scan does not count as one of the whole block: a wallet that
 later downloads payloads reads it again. The wallet keeps the payloads that it knows with the block.
+
+A wallet records which blocks it has searched, apart from those with a full scan, so that the next
+search starts after them. A block counts as searched only if all of these hold:
+
+- The block before the first one that the wallet asked for is still in its chain. Another one there
+  can have other payments, and with them other tags.
+- The known outputs before the search still match those used to choose the tags. Even on the
+  same chain, a full scan can reveal a channel that the search missed. Check again when queuing
+  and recording the search. If the earlier outputs changed, start a fresh search.
+- The server answered for every listed tag, with the keys and issued addresses that the wallet has
+  when it records the block. If it got more since it asked, it must ask again.
+- The wallet has the block with every payment that the server found in it.
+- The wallet has every block from this one to the last one that the server answered for. Each
+  names the hash of the one before, and the last has the hash that the server gave. Until then the
+  server can be on another chain. The last block alone is not enough for a wallet that reads blocks
+  out of order.
+
+Read every block that the server answered for again, not only those with a payment. The server of
+the ordinary blocks would otherwise learn where the payments are.
+
+Sometimes a block that was already searched must be read once more, because it has a payment or a
+spend that the wallet could not see before. Read it together with the other searched blocks of the
+same 1,000 heights. The server of the blocks then learns in which of these ranges the wallet has
+something, but not in which block.
+
+A new block that the wallet read before the search reached it is different: it is read once more
+whether or not it has a payment, so this tells the server nothing. Do not read the blocks around it
+again. This happens for almost every new block, and would repeat up to 1,000 blocks each time.
+
+Every scan checks at least the first ten addresses. When a backup increases the saved count
+beyond ten, reopen both full scans and tag searches of blocks that could contain payments.
+This applies even if the backup arrives in small increments. Issuing a fresh address locally
+keeps completed history because nobody could have paid it before it was shared.
 
 ### When the chain rolls back
 

@@ -92,7 +92,7 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
         let count = index
             .checked_add(1)
             .ok_or(Error::Invalid("Address index too large"))?;
-        db.retain_hybrid_addresses(account, count)
+        db.reserve_hybrid_addresses(account, count)
             .map_err(Error::Wallet)?;
         Ok(tracker.viewing_key().receiver_at(index, Scope::External))
     }

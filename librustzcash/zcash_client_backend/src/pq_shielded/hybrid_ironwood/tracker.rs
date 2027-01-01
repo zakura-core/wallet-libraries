@@ -20,7 +20,7 @@ use super::{
 };
 
 /// Each additional external address requires a separate ML-KEM key pair.
-pub(super) const ADDRESS_WINDOW: usize = 10;
+pub const ADDRESS_WINDOW: usize = 10;
 /// Channel and change counters only require additional tag lookups.
 const COUNTER_WINDOW: u64 = 20;
 
@@ -401,6 +401,11 @@ impl AccountTracker {
     /// Restore the external range from trusted local state before reading any blocks.
     pub fn watch_addresses(&mut self, count: u32) {
         self.incoming.watch_addresses(count as usize);
+    }
+
+    /// How many external addresses it watches.
+    pub(super) fn watched_addresses(&self) -> u32 {
+        u32::try_from(self.incoming.external.len()).unwrap_or(u32::MAX)
     }
 
     #[cfg(test)]

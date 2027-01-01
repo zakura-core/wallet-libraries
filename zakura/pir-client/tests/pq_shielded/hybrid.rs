@@ -29,7 +29,7 @@ pub(super) fn payment_pair(
     mixed_payment(st, index, Payment::Incoming, false)
 }
 
-enum Payment<'a> {
+pub(super) enum Payment<'a> {
     TwoAccounts(&'a Address),
     Incoming,
     SentWithReceipt,
@@ -37,7 +37,7 @@ enum Payment<'a> {
     SentWithoutChange(orchard::note::Nullifier),
 }
 
-fn mixed_payment(
+pub(super) fn mixed_payment(
     st: &Wallet,
     index: u8,
     payment: Payment<'_>,
@@ -1059,7 +1059,7 @@ pub(super) fn ordinary_blocks(st: &Wallet, height: BlockHeight, limit: usize) ->
 }
 
 /// Scans `limit` blocks from `height` as a wallet that did not download the payloads.
-fn scan_without_payloads(
+pub(super) fn scan_without_payloads(
     st: &mut Wallet,
     height: BlockHeight,
     limit: usize,
@@ -1103,7 +1103,7 @@ async fn a_hybrid_payment_found_later_gets_its_memo_from_the_saved_transaction()
 }
 
 /// The outputs of a block with their payloads, as a server returns them.
-fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
+pub(super) fn tagged_outputs(block: &CompactBlock) -> Vec<TaggedOutput> {
     let outputs = block.vtx.iter().flat_map(|tx| {
         let actions = tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads);
         actions

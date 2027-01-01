@@ -5,6 +5,8 @@ mod coins;
 mod discovery;
 #[path = "hybrid.rs"]
 mod hybrid;
+#[path = "progress.rs"]
+mod progress;
 #[path = "sequences.rs"]
 mod sequences;
 #[path = "single_note.rs"]
