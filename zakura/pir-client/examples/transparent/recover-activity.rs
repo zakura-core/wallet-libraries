@@ -47,7 +47,7 @@ use zcash_client_sqlite::{
 };
 use zcash_keys::address::Address;
 use zcash_primitives::block::BlockHash;
-use zcash_protocol::consensus::BlockHeight;
+use zcash_protocol::consensus::{BlockHeight, NetworkType};
 
 /// Bound on each decoded HTTP response body.
 const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
@@ -277,6 +277,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     db.set_transparent_ledger_mode(PrivateRequired);
     let origin = &args[3];
     let config = TransparentHistoryRecoveryConfig {
+        network: NetworkType::Main,
         source: b"activity-v11-public-script-shadow-harness".to_vec(),
         account_binding: account.expose_uuid().as_bytes().to_vec(),
         origin: origin.clone(),

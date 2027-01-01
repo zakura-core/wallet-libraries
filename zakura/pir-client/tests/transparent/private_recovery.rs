@@ -60,7 +60,10 @@ use zcash_client_sqlite::{
     },
 };
 use zcash_primitives::block::BlockHash;
-use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+use zcash_protocol::{
+    consensus::{BlockHeight, NetworkType},
+    local_consensus::LocalNetwork,
+};
 
 type State = TestState<BlockCache, TestDb, LocalNetwork>;
 
@@ -97,6 +100,7 @@ static HEAVY: Mutex<()> = Mutex::new(());
 /// Vizor's per-pass limits.
 fn config(account: AccountUuid) -> TransparentHistoryRecoveryConfig {
     TransparentHistoryRecoveryConfig {
+        network: NetworkType::Main,
         source: b"fixture/transparent-pir/v1".to_vec(),
         account_binding: account.expose_uuid().as_bytes().to_vec(),
         origin: ORIGIN.into(),

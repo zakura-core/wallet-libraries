@@ -10,6 +10,7 @@ use zakura_pir_protocol::transparent::filter::{
     MAINNET_GENESIS_DISPLAY, NETWORK, ShardMap, wire::MAX_SUPERSEDED,
 };
 use zakura_pir_protocol::transparent::recovery::TransparentAddressWatchSet;
+use zcash_protocol::consensus::NetworkType;
 
 use super::{SCHEMA, TransparentHistoryRecovery};
 use crate::transparent::convert::{address_script, height_u64};
@@ -91,12 +92,26 @@ pub(crate) fn refuse_parent_filters(filters: &impl FilterSource) -> Result<(), R
     )
 }
 
-/// Refuses a map for another network or genesis block: the wallet's chain is
-/// mainnet's, and another chain's map cannot cover it.
-pub(crate) fn ensure_mainnet_publication(map: &ShardMap) -> Result<(), RecoveryError> {
+/// Testnet's genesis block hash in RPC display order, which its forks share.
+const TESTNET_GENESIS_DISPLAY: &str =
+    "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38";
+
+/// Refuses a map for another network or genesis block than `network`'s, whose
+/// blocks it cannot cover. Regtest has no publications.
+pub(crate) fn ensure_publication_network(
+    map: &ShardMap,
+    network: NetworkType,
+) -> Result<(), RecoveryError> {
+    let (name, genesis) = match network {
+        NetworkType::Main => (NETWORK, MAINNET_GENESIS_DISPLAY),
+        NetworkType::Test => ("test", TESTNET_GENESIS_DISPLAY),
+        NetworkType::Regtest => {
+            return Err(RecoveryError::Invalid("Regtest has no publications".into()));
+        }
+    };
     ensure_valid(
-        map.network == NETWORK && map.genesis_hash == MAINNET_GENESIS_DISPLAY,
-        "publication is not for Zcash mainnet",
+        map.network == name && map.genesis_hash == genesis,
+        "publication is for another network",
     )
 }
 

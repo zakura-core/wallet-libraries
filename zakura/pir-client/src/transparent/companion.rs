@@ -362,6 +362,7 @@ mod tests {
 
     fn config(account: &str, origin: &str) -> TransparentHistoryRecoveryConfig {
         TransparentHistoryRecoveryConfig {
+            network: zcash_protocol::consensus::NetworkType::Main,
             source: b"test".to_vec(),
             account_binding: account.as_bytes().to_vec(),
             origin: origin.to_owned(),
