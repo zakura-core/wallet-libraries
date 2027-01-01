@@ -771,7 +771,7 @@ fn an_earlier_block_stays_open_until_a_later_address_is_known() {
 }
 
 /// Adds the next account of the seed, which starts after `prior`. It is the one at `index`.
-fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> AccountUuid {
+pub(super) fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> AccountUuid {
     let seed = SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
     let birthday = AccountBirthday::from_parts(prior.clone(), None);
     let key = account_keys(st, index).payment_viewing_key().unwrap();
@@ -783,7 +783,11 @@ fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> Acco
 
 /// Mines a payment of two values, each to an account and with a tag or not. The `seed` also says
 /// which address of the accounts it goes to.
-fn mine_payment(st: &mut Wallet, seed: u8, to: [(usize, u64, Delivery); 2]) -> (TxId, Transaction) {
+pub(super) fn mine_payment(
+    st: &mut Wallet,
+    seed: u8,
+    to: [(usize, u64, Delivery); 2],
+) -> (TxId, Transaction) {
     let addresses = to.map(|(account, ..)| {
         ViewingKey::new(account_keys(st, account).payment_viewing_key().unwrap())
             .receiver_at(u32::from(seed), zip32::Scope::External)
@@ -914,13 +918,23 @@ async fn import_after_switches(blocks_on_top: usize, saves: bool) {
 
 #[test]
 fn a_rescan_only_places_saved_notes_that_match_the_compact_outputs() {
-    rescan_with_change(|split| split.outputs[0].cmx = split.outputs[1].cmx.clone());
-    rescan_with_change(|split| split.nullifiers[0] = vec![9; 32]);
-    rescan_with_change(|split| split.outputs[0].ephemeral_key[0] ^= 1);
-    rescan_with_change(|split| split.outputs[0].ciphertext[0] ^= 1);
+    // The transaction ID stays the same. Only the second note still matches.
+    let check = |change: fn(&mut CompactIronwoodJoinSplit)| {
+        assert_eq!(rescan_with_change(change), [20_000]);
+    };
+    check(|split| split.outputs[0].cmx = split.outputs[1].cmx.clone());
+    check(|split| split.nullifiers[0] = vec![9; 32]);
+    check(|split| split.outputs[0].ephemeral_key[0] ^= 1);
+    check(|split| split.outputs[0].ciphertext[0] ^= 1);
 }
 
-fn rescan_with_change(change: impl FnOnce(&mut CompactIronwoodJoinSplit)) {
+#[test]
+fn an_unreadable_payload_does_not_hide_a_saved_note() {
+    let notes = rescan_with_change(|split| split.outputs[0].opaque_payload = vec![0; 1_690]);
+    assert_eq!(notes, [10_000, 20_000]);
+}
+
+fn rescan_with_change(change: impl FnOnce(&mut CompactIronwoodJoinSplit)) -> Vec<u64> {
     let mut st = wallet();
     st.generate_and_scan_empty_blocks(3);
     let start = st.latest_cached_block().unwrap().chain_state().clone();
@@ -939,10 +953,9 @@ fn rescan_with_change(change: impl FnOnce(&mut CompactIronwoodJoinSplit)) {
 
     add_account(&mut st, 2, &start);
     assert!(held(&st, old).is_empty());
-    // The transaction ID stays the same. Only the second note still matches.
     let mut source = ordinary_blocks(&st, height, 1);
     change(&mut source.0[0].vtx[0].ironwood_join_splits[0]);
     let params = *st.network();
     chain::scan_cached_blocks(&params, &source, st.wallet_mut(), height, &start, 1).unwrap();
-    assert_eq!(held(&st, old), [20_000]);
+    held(&st, old)
 }

@@ -75,11 +75,10 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 index,
             };
             for (index, action) in scan_ironwood(block, tx)?.outputs().enumerate() {
-                // A rewind clears positions even when the same payment is mined again.
-                // Match the saved note against this output before letting the usual scan
-                // assign its new position and track spends. This reveals no new addresses.
-                if action.opaque_payload.is_empty()
-                    && let Some(saved) = unplaced.get(&txid).and_then(|notes| notes.get(&index))
+                // Keep a verified match after a rewind even if a supplied payload
+                // fails to decrypt. Still try the payload below so a valid one can
+                // advance the address window and replace this fallback.
+                if let Some(saved) = unplaced.get(&txid).and_then(|notes| notes.get(&index))
                     && windows.iter().any(|(id, _)| *id == saved.account)
                     // Memo recovery needs the original key and ciphertext prefix.
                     && saved.encryption.is_none_or(|fields| {
@@ -99,7 +98,6 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                             memo: (),
                         },
                     );
-                    continue;
                 }
                 if action.opaque_payload.is_empty() {
                     continue;
