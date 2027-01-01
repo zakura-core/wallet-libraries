@@ -78,6 +78,8 @@ Version 7 supports NU8 variant zero. Use `parse_prefix_with_pq_shielded` to opt 
 
 The reader checks map ordering, the association of each authorization with its effecting payload, and the layout of each payload. Coinbase heights and deposits must be nonzero, lockbox IDs and miner signal codes must strictly increase, and miner data is limited to 94 bytes. Unknown types or variants return an explicit error. The reader cannot identify an opaque effect without an external digest. It does not validate the balance between bundles or the economic rules for coinbase transactions.
 
+From NU9, PQ transparent inputs can share one authorization (sighash variant 1, a provisional value). The first input carries the script and every later script is empty. `V7Fields::shared_pq_authorization()` reports it. The reader checks the layout: every PQ input selects the same variant, there are at least two of them with one sequence number, and there are no legacy inputs. NU8 rejects it. Full validators check that the spent coins share one commitment and that the script satisfies it. Legacy inputs and shielded signatures accept only variant 0.
+
 ## Transaction IDs
 
 Version 7 uses ZIP 248 commitments over the header, value pool deltas, and ordered bundle effects. PQ inputs and outputs have their own commitment inside the transparent bundle. Authorization bytes do not change the transaction ID.
@@ -105,6 +107,12 @@ and Ironwood anchors, and the proof length rule agree with ZIP 229.
   boundaries, non-canonical and oversized CompactSize, count bombs, version,
   group and branch combinations, amount ranges, flags, proof lengths, and the
   lack of cryptographic validation.
+- `tests/shared_authorization.rs`: shared authorization of PQ inputs, including
+  a three-input example, the two-input minimum, large consolidations and every
+  encoding rejection. Each case is compared with Common's typed decoder and its
+  v7 transaction rules, which give a node's verdict, and with Common's ZIP 248
+  envelope, which computes the transaction ID and shows that the authorizing
+  digest differs from the individually signed form.
 - `tests/dependencies.rs`: runs `cargo tree` and fails if a normal or build
   dependency is a shielded, proving, primitives, wallet or node crate.
 
