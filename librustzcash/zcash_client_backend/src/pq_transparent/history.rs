@@ -20,7 +20,7 @@ use zcash_protocol::{
 
 use super::PqTransparentReceiver;
 use crate::proto::service::{
-    BlockId, BlockRange, Empty, TransparentAddressBlockFilter,
+    BlockId, BlockRange, Empty, PoolType, TransparentAddressBlockFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 
@@ -276,19 +276,9 @@ pub async fn index_chain_links(
     if from.height >= tip.height {
         return Ok(false);
     }
-    let height = |height| {
-        Some(BlockId {
-            height,
-            hash: vec![],
-        })
-    };
-    let mut blocks = index_response(client.get_block_range(BlockRange {
-        start: height(from.height + 1),
-        end: height(tip.height),
-        pool_types: vec![],
-    }))
-    .await?
-    .into_inner();
+    let mut blocks = index_response(client.get_block_range(chain_link_range(from, tip)))
+        .await?
+        .into_inner();
     let (mut height, mut hash) = (from.height, from.hash.clone());
     while let Some(block) = index_message(blocks.message()).await? {
         if block.height != height + 1 || block.prev_hash != hash {
@@ -297,6 +287,22 @@ pub async fn index_chain_links(
         (height, hash) = (block.height, block.hash);
     }
     Ok(height == tip.height && hash == tip.hash)
+}
+
+/// Builds the header-check range over `(from.height + 1)..=tip.height` without
+/// requesting Orchard, Ironwood, or opaque payload pools.
+fn chain_link_range(from: &BlockId, tip: &BlockId) -> BlockRange {
+    let height = |height| {
+        Some(BlockId {
+            height,
+            hash: vec![],
+        })
+    };
+    BlockRange {
+        start: height(from.height + 1),
+        end: height(tip.height),
+        pool_types: vec![PoolType::Sapling as i32],
+    }
 }
 
 /// Builds the address RPC request for the receiver's single-receiver address over
@@ -328,6 +334,22 @@ mod tests {
     use transparent::pq::ParameterSet;
     use zcash_address::unified::PqScheme;
     use zcash_protocol::value::Zatoshis;
+
+    #[test]
+    fn chain_link_range_requests_minimal_sapling_pool_type() {
+        let from = BlockId {
+            height: 490,
+            hash: vec![1; 32],
+        };
+        let tip = BlockId {
+            height: 500,
+            hash: vec![2; 32],
+        };
+        let range = chain_link_range(&from, &tip);
+        assert_eq!(range.start.unwrap().height, 491);
+        assert_eq!(range.end.unwrap().height, 500);
+        assert_eq!(range.pool_types, vec![PoolType::Sapling as i32]);
+    }
 
     #[test]
     fn address_filter_sends_the_receiver_address_and_heights() {
