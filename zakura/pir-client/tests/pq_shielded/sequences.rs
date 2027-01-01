@@ -370,7 +370,7 @@ fn mode_cases() -> impl Strategy<Value = Case> {
         3 => (0..2usize).prop_map(|account| Step::CopyAddress { account }),
         9 => (any::<[u8; 2]>(), prop::bool::weighted(0.15), flag())
             .prop_map(|(picks, ignores, together)| Step::PayCopied { picks, ignores, together }),
-        5 => (0..2usize, flag(), flag(), flag(), flag())
+        12 => (0..2usize, flag(), flag(), flag(), flag())
             .prop_map(|(account, to_own, change, tagged, together)| Step::Spend {
                 account,
                 to_own,
@@ -2045,6 +2045,10 @@ impl World {
                 tagged,
                 ..
             } => {
+                if self.has_modes {
+                    // A wallet reads the whole chain before it sends.
+                    self.change_mode(self.app.mode).await;
+                }
                 let mut spends = self.unspent(*account, Kind::Ironwood);
                 let mut tags_change = *tagged;
                 if self.has_modes {
@@ -2190,19 +2194,22 @@ impl World {
     async fn change_mode(&mut self, mode: Mode) {
         self.app.mode = mode;
         let (chain, rng) = (&self.chain, &mut self.scan_rng);
-        loop {
+        let mut is_done = false;
+        for _ in 0..10 {
             self.app
                 .sync_in_mode(chain, (0, None, false), Order::Random, 1_000, rng);
             self.app.deliver(&self.bodies, usize::MAX).await;
-            // A whole transaction can show more of its notes, and so more blocks to read.
-            if self.app.up_to_date(chain) {
+            // A whole transaction can show more of its notes, and so more blocks to read. A block
+            // that is read again for its notes must then be searched again too.
+            let searched = first_undiscovered(&self.app.st) > chain.height().into();
+            is_done = searched && self.app.up_to_date(chain);
+            if is_done {
                 break;
             }
         }
+        assert!(is_done, "{mode:?} leaves blocks out");
         self.app.receive_records(chain);
         self.app.check(chain, self.forgotten_at);
-        let searched = first_undiscovered(&self.app.st) > chain.height().into();
-        assert!(searched, "{mode:?} leaves blocks out");
         if !self.app.misled {
             // So a wallet that goes on by tag after a full scan need not search the blocks before.
             let (found, notes) = (self.app.search_from_the_start(chain), self.app.notes());
