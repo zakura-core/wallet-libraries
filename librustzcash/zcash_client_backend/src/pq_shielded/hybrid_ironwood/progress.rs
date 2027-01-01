@@ -24,7 +24,7 @@ use crate::{
 pub struct DiscoverySession<A> {
     first: BlockHeight,
     predecessor: Option<(BlockHeight, BlockHash)>,
-    earlier_outputs: Vec<TaggedOutput>,
+    history_revision: Option<[u8; 16]>,
     /// The tags to ask for. They grow with the outputs that it reads.
     pub tags: TagDiscovery<A>,
 }
@@ -61,18 +61,15 @@ impl<A: Copy + Eq + Hash> DiscoverySession<A> {
         });
         let mut tags = TagDiscovery::new(network, accounts);
         // A full scan can reveal a channel on the same chain, even without issuing
-        // another address. Keep exactly the inputs used to rebuild the lookup set.
-        let mut earlier_outputs = vec![];
-        for (height, tx) in db.discovered_transactions(first)? {
-            for output in TaggedOutput::known(height, &tx) {
-                tags.read(&output);
-                earlier_outputs.push(output);
-            }
+        // another address. Only changes before this search affect its starting tags.
+        let history = db.discovered_transactions(first)?;
+        for (height, tx) in history.transactions {
+            tags.read_known(height, &tx);
         }
         Ok(Some(Self {
             first,
             predecessor,
-            earlier_outputs,
+            history_revision: history.revision,
             tags,
         }))
     }
@@ -94,7 +91,7 @@ impl<A: Copy + Eq + Hash> DiscoverySession<A> {
         DiscoveryAnswer {
             first: self.first,
             predecessor: self.predecessor,
-            earlier_outputs: self.earlier_outputs,
+            history_revision: self.history_revision,
             asked: self.tags.into_asked(),
             payloads: SupplementalPayloads::new(last, outputs),
         }
@@ -110,7 +107,7 @@ impl<A: Copy + Eq + Hash> DiscoverySession<A> {
 pub struct DiscoveryAnswer {
     first: BlockHeight,
     predecessor: Option<(BlockHeight, BlockHash)>,
-    earlier_outputs: Vec<TaggedOutput>,
+    history_revision: Option<[u8; 16]>,
     asked: Vec<AskedAddresses>,
     payloads: SupplementalPayloads,
 }
@@ -132,26 +129,23 @@ impl DiscoveryAnswer {
     }
 
     /// Whether the chain and earlier payments still match and the search covered all keys
-    /// and addresses watched at `at`. Supply [`DiscoveryStore::discovered_transactions`]
-    /// before [`Self::first`] from the same transaction that queues or records the search.
+    /// and addresses watched at `at`. Supply the current revision strictly below [`Self::first`]
+    /// from the same transaction that queues or records the search.
     pub fn is_current<D: WalletRead>(
         &self,
         db: &D,
         at: BlockHeight,
-        earlier: &[(BlockHeight, CompactTx)],
+        history_revision: Option<[u8; 16]>,
     ) -> Result<bool, D::Error> {
+        if history_revision != self.history_revision {
+            return Ok(false);
+        }
         for (height, hash) in self.predecessor.into_iter().chain([self.last()]) {
             let stored = db.get_block_hash(height)?;
             let must_exist = height < self.first;
             if stored.map_or(must_exist, |stored| stored != hash) {
                 return Ok(false);
             }
-        }
-        let outputs = earlier
-            .iter()
-            .flat_map(|(height, tx)| TaggedOutput::known(*height, tx));
-        if !outputs.eq(self.earlier_outputs.iter().cloned()) {
-            return Ok(false);
         }
         let issued = db.hybrid_address_counts()?;
         Ok(self.asks_for(&db.get_switched_ironwood_keys()?, &issued, at))

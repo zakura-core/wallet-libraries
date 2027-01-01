@@ -502,6 +502,12 @@ search starts after them. A block counts as searched only if all of these hold:
   server can be on another chain. The last block alone is not enough for a wallet that reads blocks
   out of order.
 
+SQLite reads the earlier transactions once when starting a search, together with their revision.
+When history changes at height H, it replaces all revisions at H and above with a fresh identifier
+at H. A search starting above H includes the change, while one starting at H or below does not.
+The last revision strictly below the start is therefore enough to check an answer. A deletion
+leaves a revision too. No channel state is saved by this check.
+
 Read every block that the server answered for again, not only those with a payment. The server of
 the ordinary blocks would otherwise learn where the payments are.
 

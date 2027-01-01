@@ -1010,6 +1010,7 @@ mod tests {
             db::TABLE_BLOCKS,
             db::TABLE_HYBRID_COMPACT,
             db::TABLE_HYBRID_DISCOVERED,
+            db::TABLE_HYBRID_HISTORY_REVISIONS,
             db::TABLE_HYBRID_SCANNED,
             db::TABLE_IRONWOOD_ENHANCE_DISCOVERY_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_METADATA_QUEUE,
@@ -1222,13 +1223,24 @@ mod tests {
             .wallet()
             .db()
             .conn
-            .prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert!(triggers.is_empty(), "unexpected triggers: {triggers:?}");
+        assert_eq!(
+            triggers,
+            [
+                "hybrid_history_block_update",
+                "hybrid_history_compact_delete",
+                "hybrid_history_compact_insert",
+                "hybrid_history_compact_update",
+                "hybrid_history_tx_delete",
+                "hybrid_history_tx_insert",
+                "hybrid_history_tx_update",
+            ]
+        );
     }
 
     #[test]

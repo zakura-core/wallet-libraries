@@ -111,6 +111,17 @@ pub(crate) fn first_undiscovered_block<P: consensus::Parameters>(
     Ok(Some(next))
 }
 
+/// The last change below `end`. Each change replaces all revisions at or above its
+/// height, so a single reverse seek finds it without reading any compact transactions.
+pub(crate) fn history_revision(
+    conn: &rusqlite::Connection,
+    end: BlockHeight,
+) -> Result<Option<[u8; 16]>, SqliteClientError> {
+    Ok(conn.prepare_cached(
+        "SELECT revision FROM hybrid_history_revisions WHERE height < ?1 ORDER BY height DESC LIMIT 1",
+    )?.query_row([u32::from(end)], |row| row.get(0)).optional()?)
+}
+
 /// See `DiscoveryStore::discovered_transactions`.
 pub(crate) fn discovered_transactions(
     conn: &rusqlite::Connection,
