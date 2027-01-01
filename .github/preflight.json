@@ -70,6 +70,25 @@
       ]
     },
     {
+      "name": "hybrid-payment-tracking",
+      "paths": [
+        "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood/tests.rs",
+        "librustzcash/zcash_client_backend/src/pq_shielded/hybrid_ironwood/tracker.rs"
+      ],
+      "argv": [
+        "python3",
+        "scripts/dev.py",
+        "test",
+        "--config",
+        "hybrid-kem",
+        "-p",
+        "zakura-client-backend",
+        "hybrid_ironwood::",
+        "--cases",
+        "8"
+      ]
+    },
+    {
       "name": "transparent-input-selection",
       "paths": [
         "librustzcash/zcash_client_sqlite/src/wallet/transparent.rs"
