@@ -502,7 +502,7 @@ fn a_payment_can_spend_small_change() {
     let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
     let balance = summary.account_balances()[&account].switched_ironwood_balance();
     assert_eq!(u64::from(balance.spendable_value()), 101_000);
-    let largest = largest_payment(st.wallet().db(), account, MIN).unwrap();
+    let largest = largest_payment(st.wallet().db(), st.network(), account, MIN).unwrap();
     assert_eq!(largest.map(u64::from), Some(37_000));
     for (amount, spent) in [(35_000, 1), (37_000, 2)] {
         let request = payment(&st, amount);
@@ -629,7 +629,7 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     assert_eq!(two.outputs(), [236_001, 99_999]);
 
     // It never spends more than fifteen notes, whatever the account has.
-    let largest = largest_payment(st.wallet().db(), account, MIN).unwrap();
+    let largest = largest_payment(st.wallet().db(), st.network(), account, MIN).unwrap();
     let largest = u64::from(largest.unwrap());
     assert_eq!(largest, 300_000 + 14 * 100_000 - 3 * 80_000);
     let most = review(&st, payment(&st, largest), MIN).unwrap();
@@ -658,7 +658,7 @@ fn a_payment_spends_the_fewest_confirmed_notes() {
     st.generate_and_scan_empty_blocks(mined as usize - 1);
     let waits = review(&st, payment(&st, 1), policy);
     assert!(matches!(waits, Err(TransactionError::InsufficientFunds)));
-    let none = largest_payment(st.wallet().db(), account, policy).unwrap();
+    let none = largest_payment(st.wallet().db(), st.network(), account, policy).unwrap();
     assert_eq!(none, None);
     st.generate_and_scan_empty_blocks(1);
     assert!(review(&st, payment(&st, 1), policy).is_ok());

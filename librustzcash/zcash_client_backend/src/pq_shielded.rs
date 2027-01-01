@@ -469,8 +469,9 @@ pub enum Spendable {
     /// Those with the confirmations that this requires. The wallet must have scanned every block
     /// through its current tip.
     Confirmed(ConfirmationsPolicy),
-    /// Some notes at old addresses, which a [`Request::KeySwitch`] or a
-    /// [`Request::KeySwitchPayment`] can spend. This is for a wallet that skips blocks.
+    /// Some notes for a wallet that skips blocks. A [`Request::KeySwitch`] or a
+    /// [`Request::KeySwitchPayment`] spends those at old addresses. A [`Request::IronwoodPayment`]
+    /// to one shielded address spends those at new ones, and either all of `notes` or none.
     Checked {
         /// The only notes to spend. The caller has checked that they have enough confirmations.
         /// Those that the wallet counts as uneconomic are left out, as in other payments.
@@ -606,11 +607,20 @@ fn joinsplits(values: &[u64]) -> Option<Vec<(usize, u64, u64)>> {
     values.rchunks(JOINSPLIT_NOTES).map(joinsplit).collect()
 }
 
+/// What one payment has left after its fees if it spends all notes with these `values`, largest
+/// first.
+fn amount_left(values: &[u64]) -> Option<u64> {
+    let fits = (1..=PAYMENT_NOTES).contains(&values.len());
+    fits.then(|| joinsplits(values))?
+        .map(|joinsplits| joinsplits.iter().map(|j| j.2).sum())
+}
+
 /// The most that one payment can send from notes with these `values`, largest first.
 fn largest_amount(values: &[u64]) -> Option<u64> {
-    let amount = |count| Some(joinsplits(&values[..count])?.iter().map(|j| j.2).sum());
     let counts = 1..=values.len().min(PAYMENT_NOTES);
-    counts.filter_map(amount).max()
+    counts
+        .filter_map(|count| amount_left(&values[..count]))
+        .max()
 }
 
 /// The most that a payment to several shielded addresses can send in all from notes with these
@@ -810,20 +820,34 @@ fn switched_key<D: WalletRead>(
     Ok(keys.remove(&account))
 }
 
-/// The notes that payments from `account` can spend, largest first.
+/// The notes that payments from `account` can spend, largest first. There are none if any of the
+/// notes that the caller has checked can't be spent.
 fn payment_notes<D: InputSource>(
     db: &D,
     account: D::AccountId,
     tip: BlockHeight,
-    confirmations: ConfirmationsPolicy,
+    spendable: &Spendable,
     locks: &LockedInputPolicy,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
-    let locks = LockFilter::Policy(locks);
-    let notes = db
-        .select_switched_ironwood_notes(account, (tip + 1).into(), confirmations, &[], locks)
-        .map_err(Error::Wallet)?;
-    let notes = notes.into_iter().map(|n| n.map_note(ironwood_note));
-    let mut notes: Vec<_> = notes.collect();
+    let (target, locks) = ((tip + 1).into(), LockFilter::Policy(locks));
+    let notes = match spendable {
+        Spendable::Confirmed(policy) => {
+            db.select_switched_ironwood_notes(account, target, *policy, &[], locks)
+        }
+        Spendable::Checked { .. } => {
+            db.select_unspent_switched_ironwood_notes(account, target, &[], locks)
+        }
+    };
+    let notes = notes.map_err(Error::Wallet)?.into_iter();
+    let mut notes: Vec<_> = notes.map(|n| n.map_note(ironwood_note)).collect();
+    if let Spendable::Checked { notes: checked, .. } = spendable {
+        notes.retain(|n| n.mined_height().is_some() && spendable.includes(n));
+        let found =
+            |id: &NoteId| (notes.iter()).any(|n| identity(n).is_some_and(|(n, _)| n == *id));
+        if !checked.iter().all(found) {
+            return Ok(vec![]);
+        }
+    }
     largest_first(&mut notes);
     Ok(notes)
 }
@@ -897,15 +921,13 @@ fn eligible<D: InputSource>(
     locks: &LockedInputPolicy,
 ) -> Result<Vec<InputNote<D::NoteRef>>, Error<D::Error>> {
     match (request, spendable) {
-        (Request::IronwoodPayment(_), Spendable::Confirmed(policy)) => {
-            payment_notes(db, account, tip, *policy, locks)
-        }
+        (Request::IronwoodPayment(_), _) => payment_notes(db, account, tip, spendable, locks),
         (Request::KeySwitch(_) | Request::KeySwitchPayment(_), _)
         | (Request::SaplingWithdrawal(_), Spendable::Confirmed(_)) => {
             spendable_old_notes(db, account, old_pools(request), tip, spendable, locks)
         }
         (_, Spendable::Checked { .. }) => {
-            Err(Error::Invalid("Only a key switch takes checked notes"))
+            Err(Error::Invalid("A withdrawal takes no checked notes"))
         }
     }
 }
@@ -987,7 +1009,14 @@ fn select<D: InputSource>(
     let unlocked = LockedInputPolicy::Exclude;
     let eligible = eligible(db, account, request, tip, spendable, &unlocked)?;
     let held = taken_in(request, &eligible);
-    if let Some(notes) = choose(request, coins, eligible) {
+    let chosen = match (request, spendable) {
+        // A payment takes checked notes as a whole.
+        (Request::IronwoodPayment(_), Spendable::Checked { .. }) => (held.len() <= PAYMENT_NOTES
+            && terms(request, coins, &held, &[]).is_some())
+        .then_some(eligible),
+        _ => choose(request, coins, eligible),
+    };
+    if let Some(notes) = chosen {
         return Ok(notes);
     }
     let (size, largest) = in_turn(request);
@@ -1385,7 +1414,7 @@ where
     let tip = nu9_tip(db, params, &confirmations.into())?;
     let least = Payment::without_memo(to.clone(), Zatoshis::const_from_u64(MIN_PQ_OUTPUT));
     let old_pay = old_notes_can_pay(params, &least).map_err(Error::Invalid)?;
-    let mut most = largest_payment(db, account, confirmations)?;
+    let mut most = largest_payment(db, params, account, confirmations)?;
     if most.is_some()
         && let Some(coins) = transparent_payment(db, params, account, tip + 1, &least)?
     {
@@ -1407,19 +1436,26 @@ where
 }
 
 /// The largest amount that an [`Request::IronwoodPayment`] can pay now, or `None` if the
-/// account's notes don't cover a fee.
+/// account's notes don't cover a fee. Checked notes are all spent, even one that isn't worth its
+/// fee. It fails before NU9, as [`propose`] does.
 pub fn largest_payment<D, A, E>(
     db: &D,
+    params: &impl Parameters,
     account: A,
-    confirmations: ConfirmationsPolicy,
+    spendable: impl Into<Spendable>,
 ) -> Result<Option<Zatoshis>, Error<E>>
 where
     D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
 {
-    let tip = scanned_tip(db)?;
+    let spendable = spendable.into();
+    let tip = nu9_tip(db, params, &spendable)?;
     let unlocked = LockedInputPolicy::Exclude;
-    let values = values(&payment_notes(db, account, tip, confirmations, &unlocked)?);
-    Ok(largest_amount(&values).and_then(|amount| Zatoshis::from_u64(amount).ok()))
+    let values = values(&payment_notes(db, account, tip, &spendable, &unlocked)?);
+    let amount = match spendable {
+        Spendable::Confirmed(_) => largest_amount(&values),
+        Spendable::Checked { .. } => amount_left(&values),
+    };
+    Ok(amount.and_then(|amount| Zatoshis::from_u64(amount).ok()))
 }
 
 /// The largest amount that a [`Request::KeySwitchPayment`] can pay now, or `None` if the
@@ -1489,6 +1525,15 @@ where
     let payees = payments.iter().map(|payment| payee(params, payment));
     let payees = payees.collect::<Result<Vec<_>, _>>();
     let payees = payees.map_err(Error::Invalid)?;
+    if matches!(
+        (&request, &spendable),
+        (Request::IronwoodPayment(_), Spendable::Checked { .. })
+    ) && (coins.is_some() || !matches!(payees[..], [Payee::Standard(_)]))
+    {
+        return Err(Error::Invalid(
+            "Checked notes pay one ordinary shielded address",
+        ));
+    }
     let coins = match (&request, payments, &payees[..]) {
         (Request::IronwoodPayment(_), [payment], [Payee::Transparent]) if coins.is_none() => {
             transparent_payment(db, params, account, tip + 1, payment)?.map(Arc::new)
