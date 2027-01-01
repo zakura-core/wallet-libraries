@@ -10,6 +10,10 @@
 //! chain or hide payments, and the wallet may stop halfway or come back with an old answer. A model
 //! that does not call wallet code says which payments have a tag that the wallet can look up.
 //!
+//! After every step, the wallet must still show all that it showed before, except for what a rewind
+//! drops. A second random test has a user who changes how the wallet finds payments, and copies
+//! addresses that ask senders for tags or not, as that setting says.
+//!
 //! Two limits: Sapling, Orchard and ordinary transparent coins are received but never spent, and
 //! balances aren't checked from a rewind until the end of the case, since the wallet waits for
 //! payments that left the chain to come back.
@@ -20,7 +24,7 @@ use super::{
     discovery::{Host, ORIGIN, Server, slots},
     hybrid::{
         Blocks, Delivery, NETWORK, Output, blocks, joinsplit_with_secrets, mixed_payment_funding,
-        ordinary_mixed_payment,
+        ordinary_mixed_payment, tagged_outputs,
     },
     progress::{answer, first_undiscovered, queue, resume},
     *,
@@ -52,7 +56,8 @@ use zcash_client_backend::{
         },
     },
     pq_shielded::hybrid_ironwood::{
-        DiscoveryAnswer, EnhancementError, ViewingKey, WalletHistory, enhance_public,
+        Address, DiscoveryAnswer, EnhancementError, TagDiscovery, ViewingKey, WalletHistory,
+        enhance_public,
     },
     proto::compact_formats::{ChainMetadata, CompactBlock, CompactTx},
     wallet::{NoteId, WalletTransparentOutput},
@@ -157,6 +162,24 @@ const BY_TAG: Sync = Sync::ByTag {
     old_answer: false,
 };
 
+/// How the user has the wallet find payments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// By full scans, which is also all that an app without this setting can do.
+    Scanning,
+    /// By tag only.
+    Pir,
+    /// By full scans, whose result is then compared with a search by tag.
+    Both,
+}
+
+impl Mode {
+    /// Whether an address that the user copies asks senders for tags.
+    fn asks_for_tags(self) -> bool {
+        self != Mode::Scanning
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Order {
     OldestFirst,
@@ -216,6 +239,25 @@ enum Step {
     Scan {
         order: Order,
         sync: Sync,
+        batches: usize,
+    },
+    ChangeMode(Mode),
+    /// Copies the first hybrid address of an account, in the form that fits the mode.
+    CopyAddress {
+        account: usize,
+    },
+    /// To addresses that were copied at any time before. Some senders ignore that they ask for tags.
+    PayCopied {
+        picks: [u8; 2],
+        ignores: bool,
+        together: bool,
+    },
+    /// Syncs as the mode says. The rest is for a search by tag, as in [`Sync::ByTag`].
+    Sync {
+        order: Order,
+        behind: u8,
+        hides: Option<u8>,
+        old_answer: bool,
         batches: usize,
     },
 }
@@ -305,6 +347,68 @@ fn cases() -> impl Strategy<Value = Case> {
             }
         },
     )
+}
+
+/// Cases in which the user changes the mode and copies addresses. They start as an app without the
+/// setting does, and go back to that whenever the mode is [`Mode::Scanning`].
+fn mode_cases() -> impl Strategy<Value = Case> {
+    let flag = any::<bool>;
+    let order = || {
+        prop_oneof![
+            Just(Order::OldestFirst),
+            Just(Order::NewestFirst),
+            Just(Order::Random)
+        ]
+    };
+    let mode = prop_oneof![
+        2 => Just(Mode::Scanning),
+        3 => Just(Mode::Pir),
+        2 => Just(Mode::Both),
+    ];
+    let step = prop_oneof![
+        4 => mode.prop_map(Step::ChangeMode),
+        3 => (0..2usize).prop_map(|account| Step::CopyAddress { account }),
+        9 => (any::<[u8; 2]>(), prop::bool::weighted(0.15), flag())
+            .prop_map(|(picks, ignores, together)| Step::PayCopied { picks, ignores, together }),
+        12 => (0..2usize, flag(), flag(), flag(), flag())
+            .prop_map(|(account, to_own, change, tagged, together)| Step::Spend {
+                account,
+                to_own,
+                hybrid: true,
+                change: change.then_some(true),
+                tagged,
+                together,
+            }),
+        2 => (1..8usize, any::<u8>()).prop_map(|(blocks, keep)| Step::Rewind { blocks, keep }),
+        1 => Just(Step::Restart),
+        1 => Just(Step::Wait),
+        3 => (0..5usize).prop_map(|bodies| Step::Deliver { bodies }),
+        // An older build, which did not ask for payloads.
+        1 => (order(), 1..6usize).prop_map(|(order, batches)| Step::Scan {
+            order,
+            sync: Sync::WithoutPayloads,
+            batches,
+        }),
+        11 => (
+            order(),
+            prop_oneof![5 => 0..4u8, 1 => LONG as u8..LONG as u8 + 8],
+            prop::option::weighted(0.1, any::<u8>()),
+            prop::bool::weighted(0.3),
+            prop_oneof![1..6usize, Just(1_000)],
+        )
+            .prop_map(|(order, behind, hides, old_answer, batches)| Step::Sync {
+                order,
+                behind,
+                hides,
+                old_answer,
+                batches,
+            }),
+    ];
+    (any::<u64>().no_shrink(), prop::collection::vec(step, 6..32)).prop_map(|(seed, steps)| Case {
+        seed,
+        all_tagged: false,
+        steps,
+    })
 }
 
 /// The tag of a hybrid note.
@@ -615,6 +719,16 @@ struct Seen {
     spent_by: Option<TxId>,
 }
 
+/// What the wallet showed of a mined note, which it must go on showing.
+#[derive(Debug)]
+struct Shown {
+    height: u32,
+    has_place: bool,
+    /// The transaction that spends it, and the block of that.
+    spent: Option<(TxId, u32)>,
+    memo: Option<Memo>,
+}
+
 /// The history of both accounts. Transactions are named by where they are mined, since changing the
 /// encryption of a payment changes its ID.
 type History = [Vec<(TransactionSummary, AccountActivity)>; 2];
@@ -637,6 +751,11 @@ struct App {
     transparent: [TransparentAddress; 2],
     /// The blocks that it has read, each with whether it ever got all of its payloads.
     scanned: BTreeMap<u32, bool>,
+    /// The mined notes that it showed after the last step.
+    shown: BTreeMap<CoinId, Shown>,
+    mode: Mode,
+    /// Whether it ever searched by tag.
+    searched: bool,
     /// The last answer of a tag server.
     answer: Option<DiscoveryAnswer>,
     /// Whether a tag server hid a payment from it.
@@ -671,6 +790,9 @@ impl App {
             accounts,
             transparent,
             scanned: BTreeMap::new(),
+            shown: BTreeMap::new(),
+            mode: Mode::Scanning,
+            searched: false,
             answer: None,
             misled: false,
             restored: None,
@@ -721,6 +843,10 @@ impl App {
         assert!(height <= target);
         let height = u32::from(height);
         self.scanned.retain(|read, _| *read <= height);
+        self.shown.retain(|_, shown| shown.height <= height);
+        for shown in self.shown.values_mut() {
+            shown.spent = shown.spent.filter(|(_, spent_at)| *spent_at <= height);
+        }
         self.has_records = false;
     }
 
@@ -786,6 +912,77 @@ impl App {
                 old_answer,
             } => self.search(chain, order, (behind, hides, old_answer), batches, rng),
         }
+    }
+
+    /// Syncs as the mode says. The server is as in [`Sync::ByTag`].
+    fn sync_in_mode(
+        &mut self,
+        chain: &Chain,
+        (behind, hides, old_answer): (u8, Option<u8>, bool),
+        order: Order,
+        batches: usize,
+        rng: &mut TestRng,
+    ) {
+        let by_tag = Sync::ByTag {
+            behind,
+            hides,
+            old_answer,
+        };
+        let sync = match self.mode {
+            Mode::Scanning | Mode::Both => Sync::Full,
+            Mode::Pir => by_tag,
+        };
+        self.sync(chain, sync, order, batches, rng);
+        if self.mode == Mode::Both && self.up_to_date(chain) {
+            // The comparison finds no difference.
+            let tagged = within_reach_of_tags(chain.txs().map(|(_, tx)| tx), self.restored);
+            let (found, notes) = (self.search_from_the_start(chain), self.notes());
+            assert!(tagged.is_subset(&found), "the search lacks a payment");
+            assert!(found.iter().all(|id| notes.contains_key(id)));
+        }
+    }
+
+    /// The notes that a new search of all blocks since NU9 finds. This changes nothing.
+    fn search_from_the_start(&self, chain: &Chain) -> BTreeSet<CoinId> {
+        let db = self.st.wallet().db();
+        let issued = db.hybrid_address_counts().unwrap();
+        let keys = db.get_switched_ironwood_keys().unwrap();
+        let accounts = keys.into_iter().map(|(account, key)| {
+            let issued = issued.get(&account).copied().unwrap_or_default();
+            (account, key, issued)
+        });
+        let mut tags = TagDiscovery::new(NETWORK, accounts);
+        let mut found = BTreeSet::new();
+        for block in chain.serve(&(NU9..chain.height() + 1), true).0 {
+            for output in tagged_outputs(&block) {
+                if tags.read(&output) {
+                    let tx = block.vtx.iter().find(|tx| tx.index == output.tx_index);
+                    let index = output.output_index as u32;
+                    found.insert((tx.unwrap().txid(), Kind::Ironwood, index));
+                }
+            }
+        }
+        found
+    }
+
+    /// The form of the first hybrid address of `account` that the user copies in this mode, as
+    /// someone else reads it.
+    fn copy_address(&mut self, account: usize) -> Address {
+        let (id, by_tag) = (self.accounts[account], self.mode.asks_for_tags());
+        let network = self.st.network().network_type();
+        let db = self.st.wallet_mut().db_mut();
+        let birthday = db.get_account_birthday(id).unwrap();
+        let history = if by_tag {
+            WalletHistory::restore_for_discovery(db, NETWORK, birthday)
+        } else {
+            WalletHistory::restore(db, NETWORK, birthday)
+        };
+        let address = history.unwrap().issue_address(db, id, 0).unwrap();
+        let text = address.encode(network);
+        assert_eq!(address.pir_discovery(), by_tag);
+        let read = Address::parse(network, &text).unwrap();
+        assert!(read == address, "the text says something else");
+        read
     }
 
     /// Some of the blocks that the wallet asks for, and perhaps a few after them.
@@ -887,6 +1084,7 @@ impl App {
         left: &mut usize,
         rng: &mut TestRng,
     ) -> bool {
+        self.searched = true;
         while *left > 0 {
             let Some(heights) = self.pick(chain, order, rng) else {
                 break;
@@ -1124,14 +1322,35 @@ impl App {
         self.st.wallet().get_memo(note).unwrap()
     }
 
+    /// Whatever the wallet did since the last step, and however it finds payments now, it has not
+    /// forgotten anything.
+    fn still_shows(&self, now: &BTreeMap<CoinId, Shown>) {
+        for (id, before) in &self.shown {
+            let Some(now) = now.get(id) else {
+                panic!("the wallet forgot {id:?}: {before:?}");
+            };
+            assert!(now.has_place || !before.has_place, "the place of {id:?}");
+            assert!(
+                before.spent.is_none() || now.spent == before.spent,
+                "the wallet forgot that {id:?} is spent: {before:?}, now {now:?}"
+            );
+            assert!(
+                before.memo.is_none() || now.memo == before.memo,
+                "the wallet forgot the memo of {id:?}: {before:?}"
+            );
+        }
+    }
+
     /// Compares the wallet with the ledger after any step.
     fn check(&mut self, chain: &Chain, forgotten_at: u32) {
         let ledger = chain.ledger();
         let notes = self.notes();
+        let heights: HashMap<_, _> = chain.txs().map(|(height, tx)| (tx.id, height)).collect();
         let full = self.read_in_full();
         let up_to_date = self.up_to_date(chain);
         let tagged = within_reach_of_tags(chain.txs().map(|(_, tx)| tx), self.restored);
         let undiscovered = first_undiscovered(&self.st).into();
+        let mut shown = BTreeMap::new();
         for (id, seen) in &notes {
             let expected = ledger
                 .get(id)
@@ -1170,6 +1389,21 @@ impl App {
             let memo = self.memo(id);
             let text = coin.memo.as_ref().map(|text| text.parse::<Memo>().unwrap());
             assert!(memo.is_none() || memo == text, "{id:?} says {memo:?}");
+            let now = Shown {
+                height: expected.height,
+                has_place: seen.position.is_some(),
+                spent: seen.spent_by.map(|tx| (tx, heights[&tx])),
+                memo,
+            };
+            shown.insert(*id, now);
+        }
+        self.still_shows(&shown);
+        self.shown = shown;
+        if !self.searched {
+            let sql = "SELECT COUNT(*) FROM hybrid_discovered_blocks";
+            let conn = self.st.wallet().conn();
+            let count: u32 = conn.query_row(sql, [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "a wallet that only scans records a search");
         }
 
         // A block counts as searched only with every payment in it that has a tag within reach.
@@ -1399,6 +1633,10 @@ struct World {
     mixed: u32,
     /// The payment keys of both accounts and of someone else.
     views: [ViewingKey; 3],
+    /// The addresses that the user copied, each with its account. All of them stay valid.
+    copied: Vec<(usize, Address)>,
+    /// Whether the wallet sends as its mode says, and only what it knows of.
+    has_modes: bool,
     /// How many addresses the wallet has given out.
     issued: [u32; 2],
     /// Whether each hybrid note is sent as an ordinary one instead.
@@ -1435,6 +1673,8 @@ impl World {
             bodies: HashMap::from([(funding.txid(), funding)]),
             mixed: 0,
             views,
+            copied: vec![],
+            has_modes: false,
             issued: [0; 2],
             all_regular,
             all_tagged: false,
@@ -1774,6 +2014,7 @@ impl World {
         let together = match step {
             Step::PayTransparent { together, .. }
             | Step::PayIronwood { together, .. }
+            | Step::PayCopied { together, .. }
             | Step::Spend { together, .. } => *together,
             _ => false,
         };
@@ -1804,7 +2045,20 @@ impl World {
                 tagged,
                 ..
             } => {
+                if self.has_modes {
+                    // A wallet reads the whole chain before it sends.
+                    self.change_mode(self.app.mode).await;
+                }
                 let mut spends = self.unspent(*account, Kind::Ironwood);
+                let mut tags_change = *tagged;
+                if self.has_modes {
+                    let notes = self.app.notes();
+                    spends.retain(|(id, _)| {
+                        let seen = notes.get(id);
+                        seen.is_some_and(|seen| seen.position.is_some())
+                    });
+                    tags_change = self.app.mode == Mode::Pir;
+                }
                 spends.truncate(2);
                 let total: u64 = spends.iter().map(|(_, coin)| coin.value).sum();
                 if total >= 40_000 {
@@ -1815,7 +2069,13 @@ impl World {
                     let payee = to(if *to_own { 1 - account } else { 2 }, *hybrid);
                     // Without change, all of the rest goes to someone else.
                     let rest = match change {
-                        Some(hybrid) => (to(*account, *hybrid), Scope::Internal),
+                        Some(hybrid) => {
+                            let to = To {
+                                tagged: tags_change,
+                                ..to(*account, *hybrid)
+                            };
+                            (to, Scope::Internal)
+                        }
                         None => (to(2, *hybrid), Scope::External),
                     };
                     let to = [
@@ -1886,8 +2146,76 @@ impl World {
                     self.app.receive_records(&self.chain);
                 }
             }
+            Step::ChangeMode(mode) => self.app.mode = *mode,
+            Step::CopyAddress { account } => self.copy_address(*account),
+            Step::PayCopied { picks, ignores, .. } => {
+                if self.copied.is_empty() {
+                    self.copy_address(usize::from(picks[0]) % 2);
+                }
+                let to = picks.map(|pick| {
+                    let (account, address) = &self.copied[usize::from(pick) % self.copied.len()];
+                    let to = To {
+                        tagged: address.pir_discovery() && !*ignores,
+                        ..To::new(*account, 0, true)
+                    };
+                    (to, Scope::External)
+                });
+                let to = to.map(|(to, scope)| (to, scope, 50_000 + self.rng.gen_range(0..50_000)));
+                self.pay_ironwood(vec![], 2, to);
+            }
+            Step::Sync {
+                order,
+                behind,
+                hides,
+                old_answer,
+                batches,
+            } => {
+                let (rng, server) = (&mut self.scan_rng, (*behind, *hides, *old_answer));
+                self.app
+                    .sync_in_mode(&self.chain, server, *order, *batches, rng);
+                if self.app.up_to_date(&self.chain) {
+                    self.app.receive_records(&self.chain);
+                }
+            }
         }
         self.app.check(&self.chain, self.forgotten_at);
+    }
+
+    fn copy_address(&mut self, account: usize) {
+        let address = self.app.copy_address(account);
+        // Both forms have the same keys.
+        let scanning = self.views[account].receiver_at(0u32, Scope::External);
+        assert!(address.clone().with_pir_discovery(false) == scanning);
+        self.issued[account] = self.issued[account].max(1);
+        self.copied.push((account, address));
+    }
+
+    /// Changes the mode, then syncs to the end of the chain with an honest server.
+    async fn change_mode(&mut self, mode: Mode) {
+        self.app.mode = mode;
+        let (chain, rng) = (&self.chain, &mut self.scan_rng);
+        let mut is_done = false;
+        for _ in 0..10 {
+            self.app
+                .sync_in_mode(chain, (0, None, false), Order::Random, 1_000, rng);
+            self.app.deliver(&self.bodies, usize::MAX).await;
+            // A whole transaction can show more of its notes, and so more blocks to read. A block
+            // that is read again for its notes must then be searched again too.
+            let searched = first_undiscovered(&self.app.st) > chain.height().into();
+            is_done = searched && self.app.up_to_date(chain);
+            if is_done {
+                break;
+            }
+        }
+        assert!(is_done, "{mode:?} leaves blocks out");
+        self.app.receive_records(chain);
+        self.app.check(chain, self.forgotten_at);
+        if !self.app.misled {
+            // So a wallet that goes on by tag after a full scan need not search the blocks before.
+            let (found, notes) = (self.app.search_from_the_start(chain), self.app.notes());
+            let missing = found.iter().find(|id| !notes.contains_key(id));
+            assert_eq!(missing, None, "only a search of all blocks finds it");
+        }
     }
 
     /// Runs all steps, then lets the wallet catch up. Returns its history.
@@ -1970,8 +2298,32 @@ async fn check_case(case: &Case) {
     );
 }
 
+/// Runs the steps, then every change of the mode once more. None of them changes what is shown.
+async fn check_mode_case(case: &Case) {
+    let mut world = World::new(case.seed, false);
+    world.has_modes = true;
+    let history = world.run_all(&case.steps).await;
+    let (pir, both, scanning) = (Mode::Pir, Mode::Both, Mode::Scanning);
+    for mode in [pir, scanning, both, pir, both, scanning] {
+        world.mine();
+        world.change_mode(mode).await;
+        assert_eq!(world.app.history(&world.chain), history, "{mode:?}");
+    }
+}
+
 #[test]
 fn a_wallet_shows_what_the_chain_pays_it() {
+    try_cases(cases(), check_case);
+}
+
+/// The user changes how the wallet finds payments, and copies addresses that ask senders for tags or
+/// not. The wallet never forgets a payment that it has shown, and a full scan always shows all.
+#[test]
+fn changing_modes_never_forgets_a_payment() {
+    try_cases(mode_cases(), check_mode_case);
+}
+
+fn try_cases(cases: impl Strategy<Value = Case>, check: impl AsyncFn(&Case)) {
     let mut config = ProptestConfig {
         source_file: Some(file!()),
         ..ProptestConfig::default()
@@ -1984,8 +2336,8 @@ fn a_wallet_shows_what_the_chain_pays_it() {
         let rng = proptest::test_runner::TestRng::deterministic_rng(config.rng_algorithm);
         TestRunner::new_with_rng(config, rng)
     };
-    let result = runner.run(&cases(), |case| {
-        futures::executor::block_on(check_case(&case));
+    let result = runner.run(&cases, |case| {
+        futures::executor::block_on(check(&case));
         Ok(())
     });
     if let Err(e) = result {
@@ -2116,6 +2468,74 @@ fn a_restore_by_tag_sees_that_untagged_change_was_spent() {
     assert_eq!(left, 58_400);
     let account = restored.accounts[0];
     assert_eq!(restored.balances(account)[5], left);
+}
+
+/// A wallet has 5 from a payment with a tag, 3 from one without, and 2 of change without a tag. A
+/// search by tag alone shows the 5. Once a full scan has shown all 10, no change of the mode takes
+/// any of it away. Only a payment or a reorg can.
+#[test]
+fn a_balance_stays_when_the_mode_changes() {
+    const UNIT: u64 = 100_000;
+    let (pir, both, scanning) = (Mode::Pir, Mode::Both, Mode::Scanning);
+    let mut world = World::new(0, false);
+    world.has_modes = true;
+    let to = |account, hybrid, tagged, value| {
+        let to = To {
+            tagged,
+            ..To::new(account, 0, hybrid)
+        };
+        (to, Scope::External, value)
+    };
+    // An ordinary note pays for the change.
+    let ordinary = to(0, false, false, 3 * UNIT);
+    world.pay_ironwood(vec![], 2, [ordinary, to(2, false, false, UNIT)]);
+    world.mine();
+    let spends = world.unspent(0, Kind::Ironwood);
+    let (_, _, change) = to(0, true, false, 2 * UNIT);
+    let change = (to(0, true, false, change).0, Scope::Internal, change);
+    world.pay_ironwood(spends, 0, [change, to(2, true, false, UNIT - 800)]);
+    world.mine();
+    let received = [to(0, true, true, 5 * UNIT), to(0, true, false, 3 * UNIT)];
+    world.pay_ironwood(vec![], 2, received);
+    world.mine();
+
+    let account = world.app.accounts[0];
+    let balance = |world: &World| world.app.balances(account)[5] / UNIT;
+    // Without the whole transactions, which would show the change too.
+    world.app.mode = pir;
+    let (chain, rng) = (&world.chain, &mut world.scan_rng);
+    let honest = (0, None, false);
+    (world.app).sync_in_mode(chain, honest, Order::OldestFirst, 1_000, rng);
+    world.app.check(chain, 0);
+    assert_eq!(balance(&world), 5);
+
+    futures::executor::block_on(async {
+        // Each of the six changes, with a new block to read after it.
+        for mode in [scanning, pir, scanning, both, pir, both, scanning] {
+            world.change_mode(mode).await;
+            assert_eq!(balance(&world), 10, "{mode:?}");
+            world.mine();
+        }
+
+        // A payment of the 5, which a reorg then takes back.
+        world.change_mode(pir).await;
+        let before = world.chain.height();
+        let mut spends = world.unspent(0, Kind::Ironwood);
+        spends.retain(|(_, coin)| coin.value == 5 * UNIT);
+        let paid = [to(2, true, false, 4 * UNIT), to(2, true, false, UNIT - 800)];
+        world.pay_ironwood(spends, 0, paid);
+        world.mine();
+        world.change_mode(pir).await;
+        assert_eq!(balance(&world), 5);
+        world.chain.rewind(before);
+        (world.app).rewind(&world.chain.tip, &mut world.scan_rng);
+        // The wallet waits for the payment until it gives up on it.
+        world.mine_through(before + FORGOTTEN);
+        for mode in [pir, scanning] {
+            world.change_mode(mode).await;
+            assert_eq!(balance(&world), 10, "{mode:?}");
+        }
+    });
 }
 
 /// The wallet changes how it finds payments after each one, and again while it is behind.
