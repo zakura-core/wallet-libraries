@@ -5394,6 +5394,9 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
         if lowered > 0 {
             pq_transparent::invalidate_birthday(conn, *uuid).map_err(RewindError::DataSource)?;
             one_time_rewind::reopen_discovery(conn, *uuid).map_err(RewindError::DataSource)?;
+            #[cfg(feature = "orchard")]
+            hybrid_discovery::forget_from_birthday(conn, *uuid, new_birthday)
+                .map_err(RewindError::DataSource)?;
         }
     }
 

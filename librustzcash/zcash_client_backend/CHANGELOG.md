@@ -9,6 +9,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A search by tag ignores payments from before an account's birthday, which a scan never stores. With
+  two accounts, one such payment stopped all progress, and each sync read its block again.
+
 - A tag search must restart if an earlier scan reveals a payment channel while the search is
   in progress, even when the chain and issued addresses stay the same.
 
