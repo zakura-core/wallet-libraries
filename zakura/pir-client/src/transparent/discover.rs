@@ -171,8 +171,19 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             anchor: target,
         });
     }
-    let (geometry, schema) = legacy_geometry(transport, &map, &raw_map, target.height)?
-        .ok_or_else(|| failure("init and shard map disagree"))?;
+    // A block published after the map was read: the caller starts again.
+    let superseded = |anchor| Discovery {
+        active: Vec::new(),
+        progress: Progress {
+            covered_through: 0,
+            outcome: Outcome::Behind,
+        },
+        anchor,
+    };
+    let Some((geometry, schema)) = legacy_geometry(transport, &map, &raw_map, target.height)?
+    else {
+        return Ok(superseded(target));
+    };
     let chain = PublicationChain::of(&map);
     let work = WorkLimits {
         max_queries: Some(limits.queries),
@@ -185,14 +196,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
     // only the shard, so the next block replaces it: hold the one `map` names.
     let (newest, _) = filters.filter(last.shard_id).map_err(failure)?;
     if filter_hash(&newest).to_display_hex() != last.filter_hash {
-        return Ok(Discovery {
-            active: Vec::new(),
-            progress: Progress {
-                covered_through: 0,
-                outcome: Outcome::Behind,
-            },
-            anchor: target,
-        });
+        return Ok(superseded(target));
     }
     let mut previous = MemoryStore::new();
     previous
@@ -595,16 +599,28 @@ mod tests {
         assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
     }
 
+    /// Another digest means a block was published between the two reads. An
+    /// init with no digest can't be bound to any map.
     #[test]
     fn discovery_requires_the_exact_map_digest_before_reading_filters() {
-        for digests in [vec![], vec!["00".repeat(32)]] {
+        for (digests, superseded) in [(vec![], false), (vec!["00".repeat(32)], true)] {
             let mut filters = CountingFilters::default();
             let mut shards = CountingShards::serving(SCHEMA);
             shards.digests = digests;
-            assert!(matches!(
-                discover(&candidates(2), floor(), &LIMITS, &mut filters, &mut shards),
-                Err(RecoveryError::Failure(_))
-            ));
+            let result = discover(&candidates(2), floor(), &LIMITS, &mut filters, &mut shards);
+            if superseded {
+                let discovery = result.unwrap();
+                assert_eq!(discovery.active, Vec::<usize>::new());
+                assert_eq!(
+                    discovery.progress,
+                    Progress {
+                        covered_through: 0,
+                        outcome: Outcome::Behind,
+                    }
+                );
+            } else {
+                assert!(matches!(result, Err(RecoveryError::Failure(_))));
+            }
             assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 1));
         }
     }
