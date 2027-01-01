@@ -34,7 +34,7 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
     }
 
     /// The same for a wallet that relies on [`DiscoverySession`] to find its payments. Its
-    /// addresses ask senders for tags, and its change has them.
+    /// addresses ask senders for tags. Change has them in any case.
     ///
     /// The account can send under the conditions of
     /// [`HybridHistory::hybrid_discovery_coverage`], which do not need a full scan of every block.
@@ -144,12 +144,6 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
     /// Whether this account has all the messages needed for sending.
     pub fn sender_ready(&self, id: A) -> bool {
         self.account(id).is_some_and(|account| account.complete)
-    }
-
-    /// Whether the wallet relies on tags, so that its own change needs them too.
-    #[cfg(feature = "hybrid-kem")]
-    pub(super) fn by_tag(&self) -> bool {
-        self.by_tag
     }
 
     /// Persist the issued range before returning the receiver to the caller.

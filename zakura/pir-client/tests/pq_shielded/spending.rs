@@ -275,7 +275,7 @@ fn a_payment_found_below_the_same_tip_stops_a_send_under_the_old_history() {
 }
 
 #[test]
-fn only_a_wallet_that_relies_on_tags_asks_for_them_and_tags_its_change() {
+fn only_a_wallet_that_relies_on_tags_asks_for_them_but_all_tag_their_change() {
     for by_tag in [false, true] {
         let mut st = funded(TestDbFactory::default());
         let network = *st.network();
@@ -299,8 +299,37 @@ fn only_a_wallet_that_relies_on_tags_asks_for_them_and_tags_its_change() {
         let outputs = sent.ironwood_joinsplits().unwrap().outputs();
         let tags = outputs.map(|output| tags::lookup(&tags::tag(output.payload)));
         let ours = tags.filter(|lookup| watched.contains(lookup)).count();
-        assert_eq!(ours, usize::from(by_tag));
+        assert_eq!(ours, 1);
     }
+}
+
+/// A wallet that always scanned in full can be restored by one that searches by tag.
+#[test]
+fn a_search_by_tag_finds_the_change_of_a_wallet_that_scanned_in_full() {
+    let mut st = funded(TestDbFactory::default());
+    let network = *st.network();
+    let spending = keys(&st);
+    let account = st.test_account().unwrap().id();
+    let birthday = st.wallet().get_account_birthday(account).unwrap();
+    // One note for each payment.
+    let proposals = [500_000, 600_000].map(|amount| fund_and_propose(&mut st, amount));
+    let tree = store_tree(&mut st);
+    // Like a restored wallet, this knows of no payment yet.
+    let restored = resume(&st);
+    let heights = [1, 0].map(|index| {
+        let db = st.wallet_mut().db_mut();
+        let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+        let proposal = &proposals[index];
+        let id = create(db, &network, &spending, proposal, &tree, &history).unwrap();
+        let sent = db.get_transaction(id).unwrap().unwrap();
+        let (height, _) = st.generate_next_block_from_tx(1, &sent);
+        st.scan_cached_blocks(height, 1);
+        height
+    });
+    assert_eq!(
+        found(&answer(restored, &blocks(&st, heights[0], 2).0)),
+        heights
+    );
 }
 
 /// The places in the note tree of the change that a wallet paid to itself.
@@ -316,12 +345,12 @@ fn change_places(st: &Wallet) -> Vec<Option<u32>> {
     places.collect::<Result<_, _>>().unwrap()
 }
 
-/// A wallet can send a payment and only then start to rely on searches by tag. Its change has no tag
-/// in that case, so that no search leads to it. An app can also read the block of a payment without
-/// what the search found. The wallet still has the transaction, and must be able to spend the change.
+/// A wallet can send a payment and only then start to rely on searches by tag. An app can also read
+/// the block of a payment without what the search found. The wallet still has the transaction, and
+/// must be able to spend the change.
 #[test]
 fn change_of_a_payment_that_was_not_mined_yet_can_be_spent_after_a_search_by_tag() {
-    for tagged in [false, true] {
+    for searched_before in [false, true] {
         let mut st = funded(TestDbFactory::default());
         let network = *st.network();
         let spending = keys(&st);
@@ -330,7 +359,7 @@ fn change_of_a_payment_that_was_not_mined_yet_can_be_spent_after_a_search_by_tag
         let tree = store_tree(&mut st);
         let birthday = st.wallet().get_account_birthday(account).unwrap();
         let db = st.wallet_mut().db_mut();
-        let before = if tagged {
+        let before = if searched_before {
             WalletHistory::restore_for_discovery(db, NETWORK, birthday)
         } else {
             WalletHistory::restore(db, NETWORK, birthday)
@@ -342,7 +371,7 @@ fn change_of_a_payment_that_was_not_mined_yet_can_be_spent_after_a_search_by_tag
         // The block comes without payloads, and the app does not add those that the search found.
         let (height, prior) = mine(&mut st, &sent);
         let by_tag = answer(resume(&st), &blocks(&st, height, 1).0);
-        assert_eq!(found(&by_tag).len(), usize::from(tagged));
+        assert_eq!(found(&by_tag), [height]);
         assert!(queue(&mut st, &by_tag));
         let ordinary = ordinary_blocks(&st, height, 1);
         scan_without_payloads(&mut st, height, 1, &prior);

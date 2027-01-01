@@ -12,6 +12,10 @@ and this library adheres to Rust's notion of
 - `data_api::HybridPayment::store` also requires `HybridHistory` of the store, and so do the
   functions that create a hybrid payment.
 
+- The change of a hybrid payment always has a tag, also if the wallet finds its payments with full
+  scans. A search by tag can then find it later, such as after a restore. Addresses still request
+  tags only from `WalletHistory::restore_for_discovery`.
+
 ### Added
 
 - `WalletRead::unplaced_hybrid_transactions` returns the saved transactions with a hybrid note that
@@ -19,9 +23,9 @@ and this library adheres to Rust's notion of
   default there are none.
 
 - `pq_shielded::hybrid_ironwood::WalletHistory::restore_for_discovery` lets a wallet that finds its
-  payments by tag send without a full scan of every block. Its addresses request tags and its change
-  has them. Set `AccountBirthday::recover_until` when restoring such a wallet, since it needs a full
-  scan of the blocks below and of the next `data_api::RESTORE_SCAN_MARGIN` ones.
+  payments by tag send without a full scan of every block. Its addresses request tags. Set
+  `AccountBirthday::recover_until` when restoring such a wallet, since it needs a full scan of the
+  blocks below and of the next `data_api::RESTORE_SCAN_MARGIN` ones.
   `HybridHistory::hybrid_discovery_coverage` says whether it can send. By default that needs a full
   scan.
 

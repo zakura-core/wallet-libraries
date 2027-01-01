@@ -138,9 +138,11 @@ where
     if &keys.switched != key.payment_viewing_key() {
         return Err(Error::Invalid(WRONG_KEYS));
     }
+    // A wallet that scans in full doesn't need these tags, but it may search by tag later, or be
+    // restored from its seed by one that does.
     let change = key
         .receiver_at(0u32, Scope::Internal)
-        .with_pir_discovery(history.by_tag());
+        .with_pir_discovery(true);
     let delivery = HybridDelivery {
         key: key.clone(),
         to: (**to).clone(),

@@ -327,8 +327,9 @@ recovered Ironwood receiver alone cannot reproduce the hybrid address.
 
 ## Tags
 
-These rules apply only to opted-in receivers. Random padding never opens a channel or advances a counter. Wallet-generated change defaults to full scanning.
-A wallet that relies on [finding payments by tag](#finding-payments-by-tag) must set the flag in every address that it gives out and tag its own change.
+These rules apply only to opted-in receivers. Random padding never opens a channel or advances a counter. A wallet that relies on [finding payments by tag](#finding-payments-by-tag) must set the flag in every address that it gives out.
+
+A wallet tags its own change even if it finds its payments with full scans. It may search by tag later, or be restored from its seed by a wallet that does. Only the account can recognize these tags, and without them the field holds random bytes. An address is different: the first payments to it all have the same tag, so a wallet that does not need the flag leaves it out.
 
 For all discovery formulas, `H(x) = BLAKE2b-256("ZakuraIwDiscTag1", x)`.
 SHA-256 is used only for test-vector checksums.
@@ -434,7 +435,7 @@ block. It needs to know what it sent, not everything that it received. All of th
 - It has read every block up to its last one, at least without payloads. This shows every spend of a
   note that it knows.
 - If it was restored, it did a full scan of the blocks from before that, and of the next 122. The
-  seed may have been in use there, with change that has no tag. A payment that it sent just before
+  seed may have been in use there, with notes that have no tag. A payment that it sent just before
   the restore is mined or has expired by then, unless its sender chose a later expiry height. If the
   wallet read these blocks without payloads before, it must queue all of them at once. Otherwise it
   can scan a spend before it finds the note, and must then read the block of the spend once more.
