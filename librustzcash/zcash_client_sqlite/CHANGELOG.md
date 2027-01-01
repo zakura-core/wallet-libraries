@@ -7,6 +7,8 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2027-01-01
+
 ### Added
 
 - `WalletDb` implements `DiscoveryStore`: it remembers which blocks were searched for hybrid payments
@@ -17,6 +19,15 @@ and this library adheres to Rust's notion of
   that could hold a payment, even when the backup arrives in several steps.
 - `wallet::init::migrations::ids::HYBRID_DISCOVERED_BLOCKS`, the migration that creates the table for
   this.
+
+### Fixed
+
+- A hybrid note that a scan finds long after its spend is marked as spent, also if the wallet
+  recognized the spending payment by another note.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Added
 
 - A scan with only some of a block's hybrid payloads keeps those that an earlier scan saved. The
   payloads of the transaction itself replace them once the wallet has it. If a scan finds a payment
@@ -29,11 +40,6 @@ and this library adheres to Rust's notion of
 
 - A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
   refused or marked as disputed when the wallet has the whole transaction.
-
-- A hybrid note that a scan finds long after its spend is marked as spent, also if the wallet
-  recognized the spending payment by another note.
-
-## [0.3.0-alpha.1] - 2026-12-31
 
 ### Fixed
 
