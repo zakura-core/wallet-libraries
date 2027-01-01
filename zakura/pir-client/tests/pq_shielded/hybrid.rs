@@ -704,6 +704,8 @@ async fn private_enhancement_never_falls_back_to_public_transport() {
     db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
     db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
     let before = db.transaction_enhancement_work().unwrap();
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwoodReceipts);
+    assert_eq!(before, db.transaction_enhancement_work().unwrap());
     assert!(
         before
             .iter()
@@ -716,6 +718,53 @@ async fn private_enhancement_never_falls_back_to_public_transport() {
     .unwrap();
     assert_eq!(applied, 0);
     assert_eq!(before, db.transaction_enhancement_work().unwrap());
+
+    use zcash_client_backend::data_api::enhance_pir::{
+        EnhancePirStoreResult, EnhancePirWork, EnhancePirWrite, EnhanceRecord, EnhanceRecordParts,
+        EnhanceTransactionMetadata,
+    };
+    let outputs = &tx.ironwood_joinsplits().unwrap().joinsplits()[0].outputs;
+    for work in before {
+        let TransactionEnhancementWork::Private(EnhancePirWork::Query(request)) = work else {
+            panic!("expected a private query for each note");
+        };
+        let index = request.request_id().output_index();
+        let output = &outputs[index as usize];
+        let record = |damage: u8| {
+            let mut suffix: [u8; 528] = output.enc_ciphertext()[52..].try_into().unwrap();
+            suffix[0] ^= damage;
+            EnhanceRecord::from_parts(EnhanceRecordParts {
+                enc_ciphertext_suffix: suffix,
+                cv_net: [0; 32],
+                out_ciphertext: *output.out_ciphertext(),
+                has_transparent_inputs: false,
+                has_transparent_outputs: false,
+                metadata: EnhanceTransactionMetadata::new(tx.expiry_height().into(), Some(800))
+                    .unwrap(),
+            })
+        };
+        if index == 0 {
+            assert_eq!(
+                db.apply_ironwood_enhance_record(request, &record(1))
+                    .unwrap(),
+                EnhancePirStoreResult::Rejected
+            );
+            assert!(db.transaction_enhancement_work().unwrap().contains(&work));
+        }
+        assert_eq!(
+            db.apply_ironwood_enhance_record(request, &record(0))
+                .unwrap(),
+            EnhancePirStoreResult::Stored
+        );
+    }
+    for (index, text) in [(0, "hybrid"), (1, "ordinary")] {
+        let note = NoteId::new(tx.txid(), ShieldedPool::Ironwood, index);
+        assert_eq!(
+            db.get_memo(note).unwrap(),
+            Some(text.parse::<Memo>().unwrap())
+        );
+    }
+    assert!(db.transaction_enhancement_work().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1246,6 +1295,24 @@ fn supplemental_payloads_give_a_scan_the_notes_but_not_the_coverage_of_a_full_on
     assert!(!covered(&st));
     let balance = |st: &Wallet| st.get_total_balance(account);
     let found = balance(&st);
+
+    // Only the spend needs a full transaction to restore the sender's history.
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwoodReceipts);
+    let work = db.transaction_enhancement_work().unwrap();
+    let public: Vec<_> = work
+        .iter()
+        .filter_map(|item| match item {
+            TransactionEnhancementWork::Public(req) => Some(req.txid()),
+            TransactionEnhancementWork::Private(_) => None,
+        })
+        .collect();
+    assert_eq!(public, [spend.txid()]);
+    assert!(db.public_context(receipt.txid()).unwrap().is_none());
+    assert!(db.public_context(spend.txid()).unwrap().is_some());
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    assert!(db.public_context(spend.txid()).unwrap().is_none());
 
     // A wallet that wants every payload reads the same blocks again, and finds nothing new.
     let db = st.wallet_mut().db_mut();

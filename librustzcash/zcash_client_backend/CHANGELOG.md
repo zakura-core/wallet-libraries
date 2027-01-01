@@ -9,6 +9,12 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- Added `EnhancementMode::PrivateIronwoodReceipts` for wallets that restore sent payments
+  from full transactions while looking up incoming Ironwood payments privately.
+
+- Enhance PIR can read hybrid memos when the store supplies the scanned payload through
+  `EnhancePirStorage::ironwood_payload` and the account’s switched viewing key.
+
 - `data_api::HybridPayment::store` also requires `HybridHistory` of the store, and so do the
   functions that create a hybrid payment.
 - Hybrid trackers keep looking for the last two counters of each channel, so a search by tag finds

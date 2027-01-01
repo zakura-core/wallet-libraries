@@ -12,6 +12,7 @@ use crate::data_api::Account;
 use incrementalmerkletree::Position;
 use orchard::{
     Address,
+    bundle::opaque_payloads::OpaquePayload,
     keys::{FullViewingKey, PreparedIncomingViewingKey},
     note::{ExtractedNoteCommitment, Note, NoteVersion, Nullifier, Rho},
     note_encryption::{CompactAction, IronwoodDomain, JoinSplitOutput},
@@ -231,6 +232,15 @@ pub trait EnhancePirStorage {
         Ok(None)
     }
 
+    /// Payload saved when this output was found by scanning or by tag, on the current chain.
+    /// Stores without hybrid support can leave hybrid memos pending.
+    fn ironwood_payload(
+        &self,
+        _id: IronwoodEnhanceRequestId,
+    ) -> Result<Option<OpaquePayload>, Self::Error> {
+        Ok(None)
+    }
+
     /// Returns authentication context for an unresolved position.
     fn pending_ironwood_memo(
         &self,
@@ -409,7 +419,7 @@ fn validate_record<DbT: EnhancePirStorage>(
         let valid = match binding {
             PendingIronwoodMetadata::Incoming(pending) => {
                 pending.note.version() == NoteVersion::V3
-                    && decrypt_memo(&pending, record).is_some()
+                    && receive_memo(db, &pending, record)?.is_some()
             }
             // The server's position association is trusted for send-only metadata.
             // No local decryption can authenticate an unrecoverable output.
@@ -427,7 +437,7 @@ fn validate_record<DbT: EnhancePirStorage>(
         if pending.note.version() != NoteVersion::V3 {
             return Ok(Err(EnhancePirStoreResult::Rejected));
         }
-        let Some(memo) = decrypt_memo(&pending, record) else {
+        let Some(memo) = receive_memo(db, &pending, record)? else {
             return Ok(Err(EnhancePirStoreResult::Rejected));
         };
         Some(memo)
@@ -494,6 +504,53 @@ fn validate_record<DbT: EnhancePirStorage>(
         incoming: memo,
         outgoing,
     }))
+}
+
+/// The server supplies the same ciphertext suffix for ordinary and hybrid notes.
+/// A hybrid receipt also needs the payload that let the wallet recognize the note.
+fn receive_memo<Db: EnhancePirStorage>(
+    db: &Db,
+    pending: &PendingIronwoodMemo<Db::AccountId>,
+    record: &EnhanceRecord,
+) -> Result<Option<MemoBytes>, Db::Error> {
+    let ordinary = decrypt_memo(pending, record);
+    if ordinary.is_some() || !is_joinsplit(record) {
+        return Ok(ordinary);
+    }
+    let Some(payload) = db.ironwood_payload(pending.request_id)? else {
+        return Ok(None);
+    };
+    let Some(fvk) = db.get_switched_ironwood_key(pending.account_id)? else {
+        return Ok(None);
+    };
+    Ok(hybrid_memo(pending, record, &payload, fvk))
+}
+
+fn hybrid_memo<AccountId>(
+    pending: &PendingIronwoodMemo<AccountId>,
+    record: &EnhanceRecord,
+    payload: &OpaquePayload,
+    fvk: FullViewingKey,
+) -> Option<MemoBytes> {
+    use zcash_keys::hybrid::{HybridViewingKey, delivery::Candidate};
+
+    let expected = &pending.note;
+    let recipient = expected.recipient();
+    let scope = fvk.scope_for_address(&recipient)?;
+    let index = fvk.to_ivk(scope).diversifier_index(&recipient)?;
+    let (address, kem) = HybridViewingKey::new(fvk).derive((scope, index));
+    let output = JoinSplitOutput::from_parts(
+        ExtractedNoteCommitment::from(expected.commitment()),
+        EphemeralKeyBytes(pending.ephemeral_key),
+        stitched_enc_ciphertext(&pending.compact_ciphertext, record),
+        *record.out_ciphertext(),
+    );
+    let (note, memo, _) = Candidate::new(&output, expected.rho(), payload).receive(
+        &pending.ivk,
+        &kem,
+        address.ironwood(),
+    )?;
+    (note == *expected).then(|| MemoBytes::from_bytes(&memo).expect("512-byte memo"))
 }
 
 fn decrypt_memo<AccountId>(
