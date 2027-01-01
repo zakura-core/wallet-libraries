@@ -80,22 +80,22 @@ version = "0.3.0-alpha.2"
 # The upstream dependency key is kept, so crate sources continue to say
 # `orchard::` and `zcash_primitives::` while resolving to the forks.
 [common_rewire]
-bellman = { package = "zakura-bellman", version = "8.0.0-alpha.12" }
-bls12_381 = { package = "zakura-bls12-381", version = "8.0.0-alpha.12" }
-jubjub = { package = "zakura-jubjub", version = "8.0.0-alpha.12" }
-zcash_address = { package = "zakura-address", version = "8.0.0-alpha.12" }
-zcash_protocol = { package = "zakura-protocol", version = "8.0.0-alpha.12" }
-transparent = { package = "zakura-transparent", version = "8.0.0-alpha.12" }
+bellman = { package = "zakura-bellman", version = "8.0.0-alpha.13" }
+bls12_381 = { package = "zakura-bls12-381", version = "8.0.0-alpha.13" }
+jubjub = { package = "zakura-jubjub", version = "8.0.0-alpha.13" }
+zcash_address = { package = "zakura-address", version = "8.0.0-alpha.13" }
+zcash_protocol = { package = "zakura-protocol", version = "8.0.0-alpha.13" }
+transparent = { package = "zakura-transparent", version = "8.0.0-alpha.13" }
 zcash_script = { package = "zakura-zcash-script", version = "0.0.5" }
-zip321 = { package = "zakura-zip321", version = "8.0.0-alpha.12" }
-zcash_note_encryption = { package = "zakura-note-encryption", version = "8.0.0-alpha.12" }
-zcash_primitives = { package = "zakura-primitives", version = "8.0.0-alpha.12" }
-zcash_keys = { package = "zakura-keys", version = "8.0.0-alpha.12" }
-zcash_proofs = { package = "zakura-proofs", version = "8.0.0-alpha.12" }
-orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "8.0.0-alpha.12" }
-sapling = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.12" }
-redjubjub = { package = "zakura-redjubjub", version = "8.0.0-alpha.12" }
-pasta_curves = { package = "zakura-pasta-curves", version = "8.0.0-alpha.12" }
+zip321 = { package = "zakura-zip321", version = "8.0.0-alpha.13" }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "8.0.0-alpha.13" }
+zcash_primitives = { package = "zakura-primitives", version = "8.0.0-alpha.13" }
+zcash_keys = { package = "zakura-keys", version = "8.0.0-alpha.13" }
+zcash_proofs = { package = "zakura-proofs", version = "8.0.0-alpha.13" }
+orchard = { features = ["backend-halo2"], package = "zakura-orchard", version = "8.0.0-alpha.13" }
+sapling = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.13" }
+redjubjub = { package = "zakura-redjubjub", version = "8.0.0-alpha.13" }
+pasta_curves = { package = "zakura-pasta-curves", version = "8.0.0-alpha.13" }
 
 [rewire]
 shardtree = { package = "zcashlabs-shardtree", version = "0.7.2" }
@@ -230,37 +230,29 @@ forbidden = [
   "pairing",
 ]
 
-# Cargo ignores dependency workspaces' patches. Put the temporary Common
-# revision on direct dependencies so external applications inherit it too.
-# It gives PIR discovery addresses the `zpir` prefix:
-# https://github.com/zakura-core/common/pull/1514
-[common_git]
-git = "https://github.com/zakura-core/common.git"
-rev = "3c287ebbfcba9d50124632634de7a5c917a7d537"
-
 # The facade uses separate aliases to keep its optional dependencies and
 # feature defaults independent of the vendored crates.
 [facade_common]
-zakura-recovery-primitives = { package = "zakura-recovery-primitives", version = "8.0.0-alpha.12" }
-zcash-keys = { package = "zakura-keys", version = "8.0.0-alpha.12", default-features = false }
-zcash-primitives = { package = "zakura-primitives", version = "8.0.0-alpha.12", default-features = false }
-zakura-bellman-pin = { package = "zakura-bellman", version = "8.0.0-alpha.12", default-features = false }
-zakura-bls12-381-pin = { package = "zakura-bls12-381", version = "8.0.0-alpha.12", default-features = false }
-zakura-halo2-gadgets-pin = { package = "zakura-halo2-gadgets", version = "8.0.0-alpha.12", default-features = false }
-zakura-halo2-poseidon-pin = { package = "zakura-halo2-poseidon", version = "8.0.0-alpha.12", default-features = false }
-zakura-halo2-proofs-pin = { package = "zakura-halo2-proofs", version = "8.0.0-alpha.12", default-features = false }
-zakura-jubjub-pin = { package = "zakura-jubjub", version = "8.0.0-alpha.12", default-features = false }
-zakura-note-encryption-pin = { package = "zakura-note-encryption", version = "8.0.0-alpha.12", default-features = false }
-zakura-orchard-legacy-pin = { package = "zakura-orchard-legacy", version = "8.0.0-alpha.12", default-features = false }
-zakura-pairing-pin = { package = "zakura-pairing", version = "8.0.0-alpha.12", default-features = false }
-zakura-pasta-curves-pin = { package = "zakura-pasta-curves", version = "8.0.0-alpha.12", default-features = false }
-zakura-reddsa-pin = { package = "zakura-reddsa", version = "8.0.0-alpha.12", default-features = false }
-zakura-redjubjub-pin = { package = "zakura-redjubjub", version = "8.0.0-alpha.12", default-features = false }
-zakura-sapling-crypto-pin = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.12", default-features = false }
-zakura-sinsemilla-pin = { package = "zakura-sinsemilla", version = "8.0.0-alpha.12", default-features = false }
-zakura-address-pin = { package = "zakura-address", version = "8.0.0-alpha.12", default-features = false }
-zakura-protocol-pin = { package = "zakura-protocol", version = "8.0.0-alpha.12", default-features = false }
-zakura-transparent-pin = { package = "zakura-transparent", version = "8.0.0-alpha.12", default-features = false }
-zakura-equihash-pin = { package = "zakura-equihash", version = "8.0.0-alpha.12", default-features = false }
-zakura-zip321-pin = { package = "zakura-zip321", version = "8.0.0-alpha.12", default-features = false }
-zakura-proofs-pin = { package = "zakura-proofs", version = "8.0.0-alpha.12", default-features = false }
+zakura-recovery-primitives = { package = "zakura-recovery-primitives", version = "8.0.0-alpha.13" }
+zcash-keys = { package = "zakura-keys", version = "8.0.0-alpha.13", default-features = false }
+zcash-primitives = { package = "zakura-primitives", version = "8.0.0-alpha.13", default-features = false }
+zakura-bellman-pin = { package = "zakura-bellman", version = "8.0.0-alpha.13", default-features = false }
+zakura-bls12-381-pin = { package = "zakura-bls12-381", version = "8.0.0-alpha.13", default-features = false }
+zakura-halo2-gadgets-pin = { package = "zakura-halo2-gadgets", version = "8.0.0-alpha.13", default-features = false }
+zakura-halo2-poseidon-pin = { package = "zakura-halo2-poseidon", version = "8.0.0-alpha.13", default-features = false }
+zakura-halo2-proofs-pin = { package = "zakura-halo2-proofs", version = "8.0.0-alpha.13", default-features = false }
+zakura-jubjub-pin = { package = "zakura-jubjub", version = "8.0.0-alpha.13", default-features = false }
+zakura-note-encryption-pin = { package = "zakura-note-encryption", version = "8.0.0-alpha.13", default-features = false }
+zakura-orchard-legacy-pin = { package = "zakura-orchard-legacy", version = "8.0.0-alpha.13", default-features = false }
+zakura-pairing-pin = { package = "zakura-pairing", version = "8.0.0-alpha.13", default-features = false }
+zakura-pasta-curves-pin = { package = "zakura-pasta-curves", version = "8.0.0-alpha.13", default-features = false }
+zakura-reddsa-pin = { package = "zakura-reddsa", version = "8.0.0-alpha.13", default-features = false }
+zakura-redjubjub-pin = { package = "zakura-redjubjub", version = "8.0.0-alpha.13", default-features = false }
+zakura-sapling-crypto-pin = { package = "zakura-sapling-crypto", version = "8.0.0-alpha.13", default-features = false }
+zakura-sinsemilla-pin = { package = "zakura-sinsemilla", version = "8.0.0-alpha.13", default-features = false }
+zakura-address-pin = { package = "zakura-address", version = "8.0.0-alpha.13", default-features = false }
+zakura-protocol-pin = { package = "zakura-protocol", version = "8.0.0-alpha.13", default-features = false }
+zakura-transparent-pin = { package = "zakura-transparent", version = "8.0.0-alpha.13", default-features = false }
+zakura-equihash-pin = { package = "zakura-equihash", version = "8.0.0-alpha.13", default-features = false }
+zakura-zip321-pin = { package = "zakura-zip321", version = "8.0.0-alpha.13", default-features = false }
+zakura-proofs-pin = { package = "zakura-proofs", version = "8.0.0-alpha.13", default-features = false }
