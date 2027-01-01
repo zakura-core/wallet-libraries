@@ -1,4 +1,6 @@
 //! A single funded note uses padding without changing the reviewed amount.
+#[path = "existing_keys.rs"]
+mod existing_keys;
 #[path = "frozen.rs"]
 mod frozen;
 #[path = "one_time.rs"]
@@ -61,7 +63,7 @@ pub(super) fn fund_wallet(
 // Mine `closed` notes of `amount` in an older `pool`, in the last block before NU9, and
 // `ironwood` old Ironwood notes in the first NU9 block. If the wallet `pays`, those are the inputs
 // of a payment from the switched key instead, one larger than the others.
-fn fund(
+pub(super) fn fund(
     mut st: Wallet,
     pool: Pool,
     amount: u64,

@@ -125,18 +125,55 @@ impl Shielding {
         D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
         A: Copy,
     {
+        let key = switched_key(db, account)?
+            .ok_or(Error::Invalid("Store the account's switched key first"))?;
+        let request = Request::IronwoodPayment(payment.into_iter().collect());
+        self.propose_with(db, params, account, request, &key, confirmations)
+    }
+
+    /// Like [`Self::propose`], for an account that keeps its existing keys, see
+    /// [`Request::ExistingKeyPayment`]. What it shields for the account goes to the change address of
+    /// these.
+    pub fn propose_to_existing_key<D, A, E>(
+        &self,
+        db: &D,
+        params: &impl Parameters,
+        account: A,
+        payment: Option<Payment>,
+        confirmations: ConfirmationsPolicy,
+    ) -> Result<Proposal<A>, Error<E>>
+    where
+        D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+        A: Copy,
+    {
+        let key = existing_key(db, account)?;
+        let request = Request::ExistingKeyPayment(payment.into_iter().collect());
+        self.propose_with(db, params, account, request, &key, confirmations)
+    }
+
+    /// Proposes `request`, which shields what it leaves the account at the change address of `key`.
+    fn propose_with<D, A, E>(
+        &self,
+        db: &D,
+        params: &impl Parameters,
+        account: A,
+        request: Request,
+        key: &FullViewingKey,
+        confirmations: ConfirmationsPolicy,
+    ) -> Result<Proposal<A>, Error<E>>
+    where
+        D: WalletRead<AccountId = A, Error = E> + InputSource<AccountId = A, Error = E>,
+        A: Copy,
+    {
         if self.network != params.network_type() {
             return Err(Error::Invalid("Wrong payment network"));
         }
-        let key = switched_key(db, account)?
-            .ok_or(Error::Invalid("Store the account's switched key first"))?;
-        let coins = self.payment(change_address(&key));
+        let coins = self.payment(change_address(key));
         let coins = coins.ok_or(Error::Invalid("Bad transparent coins"))?;
         let funding: Vec<_> = self.coins.iter().map(|(_, tx)| tx.clone()).collect();
         coins
             .verify_spent_coins(&funding)
             .map_err(|_| Error::Invalid("Coins do not match the funding transactions"))?;
-        let request = Request::IronwoodPayment(payment.into_iter().collect());
         let coins = Some(Arc::new(coins));
         propose_inner(db, params, account, request, coins, confirmations.into())
     }

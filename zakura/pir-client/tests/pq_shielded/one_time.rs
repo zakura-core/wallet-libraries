@@ -19,11 +19,11 @@ use zcash_client_sqlite::{
 };
 
 /// What the directory says of a payment, with the address that it pays.
-type Paid = ([u8; 43], DirectoryPayment);
+pub(super) type Paid = ([u8; 43], DirectoryPayment);
 
 /// Makes each of `payments`, the index of a one-time address of the test account and a value, in a
 /// new block, and scans that and the next one.
-fn pay_one_time(st: &mut Wallet, payments: &[(u64, u64)]) -> Vec<Paid> {
+pub(super) fn pay_one_time(st: &mut Wallet, payments: &[(u64, u64)]) -> Vec<Paid> {
     let parent = st.test_account_orchard().unwrap();
     let key = |(index, _): &_| KeyId::new(Purpose::Receive, *index).derive(parent).unwrap();
     let keys: Vec<_> = payments.iter().map(key).collect();
@@ -81,7 +81,7 @@ fn directory_payments(st: &Wallet, height: BlockHeight, keys: &[FullViewingKey])
 
 /// Tells the wallet of the `paid` notes, which ordinary scanning doesn't find, by answering its
 /// lookups for `account`.
-fn find_one_time_notes(st: &mut Wallet, account: AccountUuid, paid: &[Paid]) {
+pub(super) fn find_one_time_notes(st: &mut Wallet, account: AccountUuid, paid: &[Paid]) {
     let (mut leaves, mut end) = (vec![], None);
     let read = |block: &CompactBlock| {
         let actions = block.vtx.iter().flat_map(|tx| {

@@ -17,6 +17,13 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- From NU9, an account can keep its existing keys instead of switching them.
+  `pq_shielded::Request::ExistingKeyPayment` pays from its Ironwood notes with its spending key and
+  keeps the change there, `Request::MoveOrchard` moves its Orchard notes to the same keys, and
+  `Shielding::propose_to_existing_key` shields coins for them. `largest_existing_key_payment` is the
+  most that one payment can send, and `propose_max_existing_key_payment` proposes that. Accounts on a
+  Keystone and payments to hybrid addresses still need switched keys.
+
 - `WalletRead::unplaced_hybrid_notes` lets a scan recognize previously received notes after a
   rewind when neither the full transaction nor the hybrid payload is available. By default
   it returns no notes.

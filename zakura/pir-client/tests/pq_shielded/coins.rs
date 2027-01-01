@@ -1,6 +1,6 @@
 //! Payments that move value between the Ironwood pool and transparent or PQ transparent coins.
 use super::{
-    single_note::{funded, store_head},
+    single_note::{fund, funded, store_head},
     *,
 };
 use orchard::circuit::ironwood_joinsplit::BonsaiJoinSplitKey;
@@ -11,7 +11,7 @@ use transparent::{
 };
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqSigner, SeedPqSigner};
 use zcash_client_backend::{
-    pq_shielded::{create, draft, sign_coins},
+    pq_shielded::{create, draft, prepare, propose_max_existing_key_payment, sign_coins},
     pq_transparent::payment::{PaymentAmount, SelectedCoin},
 };
 use zcash_primitives::transaction::{
@@ -165,7 +165,7 @@ fn a_transparent_address_has_limits() {
         small
     );
     assert_eq!(why(Request::IronwoodPayment(vec![pays(&vault, 53)])), small);
-    let alone = "Only a payment from new notes, and to nobody else, can pay this address";
+    let alone = "Only a payment to nobody else, and no key switch, can pay this address";
     let both = vec![pays(&transparent, 10_000), paid(&st, 10_000)];
     assert_eq!(why(Request::IronwoodPayment(both)), alone);
     assert_eq!(why(Request::KeySwitchPayment(pays(&vault, 10_000))), alone);
@@ -275,5 +275,64 @@ fn a_keystone_signs_for_every_coin() {
             .flat_map(|(to, paid)| to.as_ref().and(Some(paid)))
             .sum();
         assert_eq!((paid, sent.len()), (pays, made), "{case}");
+    }
+}
+
+/// An account that never switches its keys shields coins for its existing ones, and pays a shielded
+/// address from coins and a transparent one from its notes.
+#[test]
+fn coins_and_notes_of_existing_keys_mix() {
+    let two = BonsaiJoinSplitKey::<2>::new().unwrap().into_verifier();
+    for case in 0..3 {
+        let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+        let (network, account) = (*st.network(), st.test_account().unwrap().id());
+        let max = PaymentAmount::Max;
+        let coins = coins(&st, 500_000, 1);
+        let plan = plan_shielding(network.network_type(), &coins, max, CoinSigner::Software);
+        let plan = plan.unwrap();
+        let shield =
+            |to| plan.propose_to_existing_key(st.wallet().db(), &network, account, to, MIN);
+        let proposal = match case {
+            0 => shield(None),
+            1 => shield(Some(paid(&st, 900_000))),
+            _ => {
+                let [to, _] = public_addresses(&st);
+                let db = st.wallet().db();
+                propose_max_existing_key_payment(db, &network, account, to, None, MIN)
+            }
+        };
+        let proposal = proposal.unwrap();
+        let (tree, keys) = (store_head(&mut st), keys(&st));
+        let (db, viewing) = (st.wallet().db(), keys.viewing_keys().unwrap());
+        let unsigned = prepare(db, &network, &viewing, &proposal, &tree, None).unwrap();
+        let usk = st.test_account().unwrap().usk().clone();
+        let (address, index) = usk.default_transparent_address();
+        let key = usk.transparent().derive_external_secret_key(index).unwrap();
+        let key = |of: &TransparentAddress| (*of == address).then_some(key);
+        let spent = proposal.terms().coins().unwrap();
+        let scripts: Result<_, TransactionError> =
+            sign_coins(spent, unsigned.effects(), key, &mut signer(&st));
+        let approval = keys.approve(&unsigned).unwrap();
+        let proven = unsigned.prove(&approval, scripts.unwrap()).unwrap();
+        let legacy = spent.transparent().inputs().iter();
+        let legacy: Vec<_> = legacy
+            .map(|c| TxOut::new(*c.value(), c.script_pubkey().into()))
+            .collect();
+        let vaults = spent.pq_transparent().coins();
+        let verifier = Verifier::IronwoodPayment {
+            two: Some(&two),
+            five: None,
+        };
+        let tx = proven.transaction();
+        assert!(tx.verify_pq_shielded_with_coins(verifier, &legacy, &vaults));
+        proven.store(st.wallet_mut().db_mut()).unwrap();
+        let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
+        let held = &summary.account_balances()[&account];
+        // The account's note of 500,000 stays unless the third one spends it.
+        let (own, fee) = ([500_000, 500_000, 0][case], proposal.terms().fee());
+        let kept = [1_000_000 - fee, 100_000 - fee, 0][case];
+        assert_eq!(u64::from(held.ironwood_balance().total()), own + kept);
+        assert_eq!(held.switched_ironwood_balance().total(), Zatoshis::ZERO);
+        assert!(st.wallet().get_switched_ironwood_keys().unwrap().is_empty());
     }
 }
