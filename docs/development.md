@@ -104,8 +104,9 @@ python3 scripts/dev.py test --config hybrid-kem -p zakura-client-backend \
 payment. Its wallets also switch between full scans, scans without payloads and
 searches by tag. After each step they must still show every payment that they
 showed before. In `changing_modes_never_forgets_a_payment`, a user changes the
-mode of a wallet and copies addresses that ask senders for tags or not. A case
-takes seconds, so use fewer:
+mode of a wallet and copies addresses that ask senders for tags or not. In
+`two_wallets_with_one_seed_agree_after_a_full_scan`, the user has two such wallets
+with the same seed. A case takes seconds, so use fewer:
 
 ```sh
 python3 scripts/dev.py test --config pq-shielded-regtest pq_shielded::sequences --cases 100

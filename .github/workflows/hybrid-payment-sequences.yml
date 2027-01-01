@@ -11,7 +11,7 @@ on:
         description: Random cases for each in-memory property
         default: "3000"
       sqlite_cases:
-        description: Random cases for the SQLite wallet, in each of six jobs
+        description: Random cases for the SQLite wallet, in each of eight jobs
         default: "125"
 
 permissions:
@@ -55,21 +55,21 @@ jobs:
           path: ${{ github.workspace }}/target/hybrid-payment-sequences-report
           if-no-files-found: warn
 
-  # A case takes seconds here, so six jobs each try their own random cases. In the last two, the
-  # user changes how the wallet finds payments.
+  # A case takes seconds here, so eight jobs each try their own random cases. In jobs 5 and 6, the
+  # user changes how the wallet finds payments, and in the last two, does so in two wallets.
   sqlite-sequences:
-    name: test-sqlite-payment-sequences (${{ matrix.part }}/6)
+    name: test-sqlite-payment-sequences (${{ matrix.part }}/8)
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       WALLET_LIB_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CASES: ${{ inputs.sqlite_cases || '125' }}
-      TEST: ${{ matrix.part > 4 && 'changing_modes_never_forgets_a_payment' || 'a_wallet_shows_what_the_chain_pays_it' }}
+      TEST: ${{ matrix.part > 6 && 'two_wallets_with_one_seed_agree_after_a_full_scan' || matrix.part > 4 && 'changing_modes_never_forgets_a_payment' || 'a_wallet_shows_what_the_chain_pays_it' }}
       PROPTEST_MAX_SHRINK_TIME: "1200000"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
