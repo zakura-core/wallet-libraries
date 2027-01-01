@@ -716,7 +716,7 @@ fn within_reach_of_tags<'a>(
                 let in_reach = address < known[coin.account] + WINDOW
                     || (addresses.is_none() && address < coin.issued);
                 if in_reach {
-                    channels.insert(secret, Counters::new(1, 5));
+                    channels.insert(secret, Counters::new(1, 2));
                 }
                 in_reach
             }

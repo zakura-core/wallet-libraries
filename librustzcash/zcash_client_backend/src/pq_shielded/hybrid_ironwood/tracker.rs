@@ -26,7 +26,7 @@ const COUNTER_WINDOW: u64 = 20;
 /// How many of the last counters of a channel a recipient watches even after it has seen them. Two
 /// wallets with the same seed can use a counter twice. Change has no such counters: an account reads
 /// all of a transaction that spends its notes, and each counter is one more query.
-const USED_WINDOW: u64 = 5;
+const USED_WINDOW: u64 = 2;
 
 /// Tracks the next counter after the highest one observed.
 #[derive(Clone, PartialEq)]
@@ -85,7 +85,7 @@ impl Counters {
 }
 
 /// A receiver watches the next 20 counters and up to 20 skipped ones per sequence, and in a channel
-/// also the last 5.
+/// also the last 2.
 #[derive(Clone)]
 struct WatchedCounters {
     counters: Counters,
@@ -438,7 +438,7 @@ impl AccountTracker {
     /// A payment without change can have no matching tag. Pass transactions selected
     /// by either rule to [`Self::read_tagged`] in chain order.
     /// Each channel and the change sequence retain at most 20 skipped counters. A channel also
-    /// keeps its last 5, in case a sender uses one twice.
+    /// keeps its last 2, in case a sender uses one twice.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
     }
@@ -659,7 +659,7 @@ impl IncomingTracker {
     }
 
     /// Whether to download a transaction for this external tag.
-    /// Each channel retains its last 5 counters and up to 20 skipped ones. Use [`Self::read`] on all
+    /// Each channel retains its last 2 counters and up to 20 skipped ones. Use [`Self::read`] on all
     /// transactions to recover payments whose counters have been dropped.
     pub fn watches(&self, tag: &Tag) -> bool {
         self.expected.contains_key(&lookup(tag))
@@ -840,9 +840,9 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_keeps_its_last_five_counters() {
+    fn a_channel_keeps_its_last_two_counters() {
         let network = Network::TESTNET;
-        for (sequence, kept) in [(Sequence::Channel, 5), (Sequence::Change, 0)] {
+        for (sequence, kept) in [(Sequence::Channel, 2), (Sequence::Change, 0)] {
             let mut expected = HashMap::new();
             let counters = Counters::new(sequence, [7; 32]);
             let first = counters.next;
