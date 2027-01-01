@@ -348,7 +348,8 @@ pub(crate) fn scanned_from(
 ///
 /// "Potentially spendable" means:
 /// - The transaction in which the note was created has been observed as mined.
-/// - For Ironwood, the scanner has not recorded the nullifier in a block on this chain.
+/// - For Ironwood, the wallet has not yet linked the note to the transaction that the
+///   scanner recorded as spending its nullifier on this chain.
 ///   For other pools, no spending transaction has been reported mined or has zero expiry.
 ///
 /// This may over-select nullifiers and return those that have been spent in un-mined transactions

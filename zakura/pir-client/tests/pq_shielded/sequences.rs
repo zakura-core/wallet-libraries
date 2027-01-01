@@ -1931,5 +1931,6 @@ fn a_hybrid_note_found_long_after_its_spend_is_spent() {
     app.scan_blocks(chain, NU9..paid + 1, true);
     app.scan(chain, Order::OldestFirst, true, 1_000, scan_rng);
     assert!(app.up_to_date(chain) && app.has_all_payloads());
+    app.receive_records(chain);
     app.check(chain, tip);
 }
