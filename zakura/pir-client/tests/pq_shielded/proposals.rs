@@ -5,6 +5,8 @@ mod coins;
 mod discovery;
 #[path = "hybrid.rs"]
 mod hybrid;
+#[path = "lying_server.rs"]
+mod lying_server;
 #[path = "progress.rs"]
 mod progress;
 #[path = "sequences.rs"]
