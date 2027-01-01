@@ -40,9 +40,20 @@ impl<A: Copy + Eq + Hash> DiscoverySession<A> {
         db: &D,
         network: Network,
     ) -> Result<Option<Self>, <D as WalletRead>::Error> {
-        let Some(first) = db.first_undiscovered_block()? else {
-            return Ok(None);
-        };
+        match db.first_undiscovered_block()? {
+            Some(first) => Self::from_block(db, network, first).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Searches the blocks from `first` on, whether or not they were searched before. Use it to
+    /// compare what a server finds with what the wallet has. [`Self::resume`] chooses the block for
+    /// a search that the wallet goes on from.
+    pub fn from_block<D: DiscoveryStore + WalletRead<AccountId = A>>(
+        db: &D,
+        network: Network,
+        first: BlockHeight,
+    ) -> Result<Self, <D as WalletRead>::Error> {
         // The tags depend on the payments before the first block, so the answer is of no use if a
         // reorg replaces them.
         let predecessor = match u32::from(first).checked_sub(1) {
@@ -69,12 +80,12 @@ impl<A: Copy + Eq + Hash> DiscoverySession<A> {
             }
         }
         tags.ignore_before_birthdays(|account| db.get_account_birthday(*account))?;
-        Ok(Some(Self {
+        Ok(Self {
             first,
             predecessor,
             earlier_outputs,
             tags,
-        }))
+        })
     }
 
     /// The first block to search. Search every later one too, also those that were searched

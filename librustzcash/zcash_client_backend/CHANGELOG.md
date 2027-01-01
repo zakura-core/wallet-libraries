@@ -69,6 +69,7 @@ and this library adheres to Rust's notion of
 - `pq_shielded::hybrid_ironwood::DiscoverySession` starts a search by tag from what a wallet stored,
   and `DiscoveryAnswer` records which blocks were searched. They need a store with
   `data_api::DiscoveryStore`, which other wallets don't have to implement.
+  `DiscoverySession::from_block` searches from a given block, to compare a server with the wallet.
 
 - `TagDiscovery::address_lookups` identifies first payments to look for in earlier blocks when
   the wallet starts watching more addresses.
