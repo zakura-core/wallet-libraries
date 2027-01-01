@@ -2,24 +2,29 @@
 use super::{
     discovery::{paid_wallet, repeat},
     hybrid::{
-        Blocks, NETWORK, Payment, blocks, mixed_payment, ordinary_blocks, payment_pair,
-        receipt_count, scan_without_payloads, tagged_outputs,
+        Blocks, Delivery, NETWORK, Output, Payment, blocks, joinsplit, mixed_payment,
+        ordinary_blocks, payment_pair, receipt_count, scan_without_payloads, tagged_outputs,
     },
+    sequences::account_keys,
     *,
 };
 use std::{collections::BTreeMap, ops::Range};
 use zcash_client_backend::{
     data_api::{
-        DiscoveryStore, HybridAddressStore, HybridHistory,
+        AccountBirthday, DiscoveryStore, HybridAddressStore, HybridHistory,
         chain::{self, error::Error as ChainError},
+        enhance_pir::EnhancementMode,
+        transparent_ledger::TransparentLedgerMode,
     },
     pq_shielded::hybrid_ironwood::{
         BlockLink, DiscoveryAnswer, DiscoverySession, SupplementalPayloadError, ViewingKey,
+        enhance_public,
     },
     proto::compact_formats::CompactBlock,
 };
 use zcash_client_sqlite::AccountUuid;
-use zcash_primitives::block::BlockHash;
+use zcash_primitives::{block::BlockHash, transaction::Transaction};
+use zcash_protocol::TxId;
 
 pub(super) type Session = DiscoverySession<AccountUuid>;
 
@@ -763,4 +768,145 @@ fn an_earlier_block_stays_open_until_a_later_address_is_known() {
     }
     assert!(searches > 1);
     assert_eq!(payments.each_ref().map(|tx| receipt_count(&st, tx)), [2; 3]);
+}
+
+/// Adds the next account of the seed, which starts after `prior`. It is the one at `index`.
+fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> AccountUuid {
+    let seed = SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+    let birthday = AccountBirthday::from_parts(prior.clone(), None);
+    let key = account_keys(st, index).payment_viewing_key().unwrap();
+    let db = st.wallet_mut().db_mut();
+    let (account, _) = db.create_account("added", &seed, &birthday, None).unwrap();
+    db.set_switched_ironwood_key(account, &key).unwrap();
+    account
+}
+
+/// Mines a payment of two values, each to an account and with a tag or not. The `seed` also says
+/// which address of the accounts it goes to.
+fn mine_payment(st: &mut Wallet, seed: u8, to: [(usize, u64, Delivery); 2]) -> (TxId, Transaction) {
+    let addresses = to.map(|(account, ..)| {
+        ViewingKey::new(account_keys(st, account).payment_viewing_key().unwrap())
+            .receiver_at(u32::from(seed), zip32::Scope::External)
+    });
+    let outputs = [0, 1].map(|n| Output {
+        to: &addresses[n],
+        value: to[n].1,
+        seed: [2 * seed + 1 + n as u8; 32],
+        memo: "paid",
+        delivery: to[n].2,
+        damage: false,
+    });
+    let nullifiers =
+        [1, 2].map(|n| orchard::note::Nullifier::from_bytes(&[2 * seed + n; 32]).unwrap());
+    let ovk = stranger(st).payment_viewing_key().unwrap();
+    let ovk = ovk.to_ovk(zip32::Scope::External);
+    let expiry = ACTIVATION + 100;
+    let (tx, _) = joinsplit(nullifiers, outputs, &ovk, expiry, &mut rand_10::rng());
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    (tx.txid(), tx)
+}
+
+/// The values of an account's mined hybrid notes with a known place.
+fn held(st: &Wallet, account: AccountUuid) -> Vec<u64> {
+    let conn = st.wallet().conn();
+    let mut notes = conn
+        .prepare(
+            "SELECT n.value FROM ironwood_received_notes n
+             JOIN transactions t ON t.id_tx = n.transaction_id
+             JOIN accounts a ON a.id = n.account_id
+             WHERE a.uuid = ?1 AND n.switched_recipient IS NOT NULL
+             AND t.mined_height IS NOT NULL AND n.commitment_tree_position IS NOT NULL
+             ORDER BY n.value",
+        )
+        .unwrap();
+    let values = notes.query_map([account.expose_uuid()], |row| row.get(0));
+    values.unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+#[tokio::test]
+async fn accounts_imported_after_a_switch_get_their_payments_and_the_others_keep_theirs() {
+    // An import rolls back the newest blocks, so the wallet has to find the payments in them again.
+    // It saved their transactions. The notes in older blocks stay where they are.
+    import_after_switches(0, true).await;
+    import_after_switches(110, false).await;
+}
+
+/// The note comes back with the next full scan. Until then, the balance lacks it.
+#[tokio::test]
+#[ignore = "an import rolls back the newest blocks, and a search by tag can't find a payment \
+            without a tag in them again if the wallet did not save its transaction"]
+async fn an_import_while_searching_by_tag_keeps_a_new_payment_without_a_tag() {
+    import_after_switches(0, false).await;
+}
+
+/// Imports an account while the wallet searches by tag, and another one after it went back to full
+/// scans. This many blocks follow the payments. The wallet may have saved the full transactions.
+async fn import_after_switches(blocks_on_top: usize, saves: bool) {
+    use Delivery::{Hybrid as Tagged, Untagged};
+    let mut st = wallet();
+    st.generate_and_scan_empty_blocks(3);
+    // Account 0 has no hybrid address. Account 1 is there from the start. Account 2 is imported
+    // while the wallet searches by tag, and account 3 when it scans again. Both have an earlier
+    // birthday than account 1.
+    let start = st.latest_cached_block().unwrap().chain_state().clone();
+    let first = start.block_height() + 1;
+    mine_payment(&mut st, 0, [(2, 30_000, Tagged), (2, 40_000, Untagged)]);
+    st.scan_cached_blocks(first, 1);
+    let birthday = st.latest_cached_block().unwrap().chain_state().clone();
+    let old = add_account(&mut st, 1, &birthday);
+
+    // The wallet scans, and then searches by tag.
+    let untagged = mine_payment(&mut st, 1, [(1, 10_000, Untagged), (3, 50_000, Tagged)]);
+    st.scan_cached_blocks(first + 1, 1);
+    assert_eq!(held(&st, old), [10_000]);
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let tagged = mine_payment(&mut st, 2, [(1, 20_000, Tagged), (3, 60_000, Untagged)]);
+    for _ in 0..blocks_on_top {
+        empty_block(&mut st);
+    }
+    let sync_by_tag = |st: &mut Wallet, prior: &chain::ChainState| {
+        let (from, tip) = (
+            prior.block_height() + 1,
+            st.latest_cached_block().unwrap().height(),
+        );
+        let count = (u32::from(tip) - u32::from(from) + 1) as usize;
+        let by_tag = answer(resume(st), &blocks(st, from, count).0);
+        assert_eq!(by_tag.first(), from);
+        assert!(queue(st, &by_tag));
+        let ordinary = ordinary_blocks(st, from, count);
+        assert!(search(st, &by_tag, &ordinary, prior));
+        assert_eq!(first_undiscovered(st), tip + 1);
+        count
+    };
+    sync_by_tag(&mut st, &prior);
+    assert_eq!(held(&st, old), [10_000, 20_000]);
+    if saves {
+        let params = *st.network();
+        let all = BTreeMap::from([untagged, tagged]);
+        let db = st.wallet_mut().db_mut();
+        db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+        db.set_enhancement_mode(EnhancementMode::Standard);
+        let fetch = async |id, _| Ok::<_, ()>(all[&id].clone());
+        let saved = enhance_public(&params, NETWORK, db, fetch).await.unwrap();
+        assert_eq!(saved, 2);
+    }
+
+    let second = add_account(&mut st, 2, &start);
+    let count = sync_by_tag(&mut st, &start);
+    assert_eq!(held(&st, old), [10_000, 20_000]);
+    // Only a full scan shows the payment without a tag.
+    assert_eq!(held(&st, second), [30_000]);
+
+    st.wallet_mut().queue_blocks_without_payloads().unwrap();
+    st.scan_cached_blocks(first, count);
+    assert_eq!(held(&st, old), [10_000, 20_000]);
+    assert_eq!(held(&st, second), [30_000, 40_000]);
+
+    let third = add_account(&mut st, 3, &start);
+    assert!(!queued(&st).is_empty());
+    st.scan_cached_blocks(first, count);
+    assert_eq!(held(&st, old), [10_000, 20_000]);
+    assert_eq!(held(&st, second), [30_000, 40_000]);
+    assert_eq!(held(&st, third), [50_000, 60_000]);
 }
