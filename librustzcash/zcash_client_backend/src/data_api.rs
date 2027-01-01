@@ -2183,6 +2183,16 @@ pub trait HybridHistory: HybridAddressStore {
         self.hybrid_coverage(account)
     }
 
+    /// Encrypted Enhance records for this spend, in output order starting at zero.
+    /// A store without private sender replay leaves the history incomplete until
+    /// it has the transaction locally.
+    fn hybrid_enhancements(
+        &self,
+        _txid: TxId,
+    ) -> Result<Vec<enhance_pir::EnhanceRecord>, Self::Error> {
+        Ok(vec![])
+    }
+
     /// Each relevant compact transaction and whether it spent a note from this account.
     fn hybrid_transactions(
         &self,

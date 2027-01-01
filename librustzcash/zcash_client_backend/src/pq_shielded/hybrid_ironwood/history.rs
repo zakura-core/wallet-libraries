@@ -70,7 +70,12 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
             for (compact, funded) in &read {
                 let Some(tx) = db.get_transaction(compact.txid()).map_err(Error::Wallet)? else {
                     // A missing receipt memo has no effect on outgoing counters.
-                    complete &= !*funded;
+                    if *funded {
+                        let records = db
+                            .hybrid_enhancements(compact.txid())
+                            .map_err(Error::Wallet)?;
+                        complete &= tracker.read_private_spend(compact, &records);
+                    }
                     continue;
                 };
                 if !is_compact_form(compact, &tx) {

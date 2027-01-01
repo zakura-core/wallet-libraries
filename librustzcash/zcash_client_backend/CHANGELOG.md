@@ -9,8 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
-- Added `EnhancementMode::PrivateIronwoodReceipts` for wallets that restore sent payments
-  from full transactions while looking up incoming Ironwood payments privately.
+- `WalletHistory` can restore sender counters from private output records through
+  `HybridHistory::hybrid_enhancements`. Missing records leave sending pending.
 
 - Enhance PIR can read hybrid memos when the store supplies the scanned payload through
   `EnhancePirStorage::ironwood_payload` and the account’s switched viewing key.

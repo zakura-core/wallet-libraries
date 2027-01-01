@@ -149,10 +149,6 @@ pub enum EnhancementMode {
     /// Errors never trigger fallback. Disabling this mode exposes outstanding ordinary
     /// enhancement requests, including work suspended after outgoing non-recovery.
     PrivateIronwood,
-    /// Like [`Self::PrivateIronwood`], except that the wallet may fetch its own spends
-    /// by transaction ID to restore hybrid sender history. Only a locally linked spend
-    /// enables this exception, and only when public requests are authorized.
-    PrivateIronwoodReceipts,
 }
 
 /// A position-keyed lookup with a local identity that must not be sent to the PIR server.
@@ -290,8 +286,6 @@ pub trait EnhancePirRead: WalletRead {
     ///   suspensions) for privately protected transactions, and public work for unclassified
     ///   transactions or those with a sticky LWD decision. Private errors and suspensions never
     ///   produce public work.
-    /// - [`EnhancementMode::PrivateIronwoodReceipts`] keeps the same protection except for
-    ///   transactions that spend the wallet's Ironwood notes under a public ledger policy.
     /// - This is the only source of payload work in every mode. Status observation and
     ///   transparent-address history are not enhancement and are not returned; obtain status from
     ///   [`super::status::TransactionStatusRead`] and transparent history from

@@ -1889,6 +1889,25 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         wallet::hybrid_discovery::knows_sent(self.conn.borrow(), id, first, tip)
     }
 
+    fn hybrid_enhancements(&self, txid: TxId) -> Result<Vec<EnhanceRecord>, Self::Error> {
+        let mut stmt = self.conn.borrow().prepare_cached(
+            "SELECT output_index, record FROM hybrid_enhance_outputs
+             WHERE txid = ?1 ORDER BY output_index",
+        )?;
+        let mut rows = stmt.query([txid.as_ref()])?;
+        let mut records = vec![];
+        while let Some(row) = rows.next()? {
+            if row.get::<_, usize>(0)? != records.len() {
+                return Ok(vec![]);
+            }
+            records.push(
+                EnhanceRecord::from_bytes(row.get(1)?)
+                    .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?,
+            );
+        }
+        Ok(records)
+    }
+
     fn hybrid_transactions(
         &self,
         id: AccountUuid,

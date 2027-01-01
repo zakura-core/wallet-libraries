@@ -283,7 +283,7 @@ struct FullOutput {
     enc_ciphertext: [u8; 580],
 }
 
-fn stitched_enc_ciphertext(prefix: &[u8; 52], record: &EnhanceRecord) -> [u8; 580] {
+pub(crate) fn stitched_enc_ciphertext(prefix: &[u8; 52], record: &EnhanceRecord) -> [u8; 580] {
     let mut ciphertext = [0; 580];
     ciphertext[..52].copy_from_slice(prefix);
     ciphertext[52..].copy_from_slice(record.enc_ciphertext_suffix());
@@ -461,8 +461,14 @@ fn validate_record<DbT: EnhancePirStorage>(
                 let mut sent = recover_outgoing(fvk, &pending, record);
                 // Only a JoinSplit can spend the notes of a switched key.
                 if sent.is_none() && is_joinsplit(record) {
-                    sent = (db.get_switched_ironwood_key(account_id)?)
-                        .and_then(|fvk| recover_outgoing(&fvk, &pending, record));
+                    if let Some(key) = db.get_switched_ironwood_key(account_id)? {
+                        sent = recover_outgoing(&key, &pending, record);
+                        if sent.is_none()
+                            && let Some(payload) = db.ironwood_payload(pending.request_id)?
+                        {
+                            sent = recover_hybrid(&key, &pending, record, &payload);
+                        }
+                    }
                 }
                 if let Some((note, recipient, memo)) = sent {
                     if recovered.is_some() {
@@ -588,6 +594,72 @@ fn decrypt_memo<AccountId>(
 /// zeros there. If it lies, recovery fails, as with any other wrong value.
 fn is_joinsplit(record: &EnhanceRecord) -> bool {
     *record.cv_net() == [0; 32]
+}
+
+/// Check the sender ciphertext even on change, where the incoming key can
+/// authenticate the memo independently. Ordinary padding also has a sender key.
+pub fn authenticates_sender_output(
+    action: crate::proto::ironwood::IronwoodOutput<'_>,
+    record: &EnhanceRecord,
+    key: &FullViewingKey,
+) -> bool {
+    sender_output(action, record, key).is_some()
+}
+
+/// Only hybrid outputs contribute to tag counters.
+pub(crate) enum SenderOutput {
+    Ordinary,
+    Hybrid(
+        Note,
+        zcash_keys::hybrid::delivery::NoteKey,
+        zcash_keys::hybrid::delivery::tags::Tag,
+    ),
+}
+
+pub(crate) fn sender_output(
+    action: crate::proto::ironwood::IronwoodOutput<'_>,
+    record: &EnhanceRecord,
+    key: &FullViewingKey,
+) -> Option<SenderOutput> {
+    if !is_joinsplit(record) || record.has_transparent() {
+        return None;
+    }
+    let rho = Option::from(Rho::from_bytes(&action.nf().ok()?.to_bytes()))?;
+    let payload = OpaquePayload::from_bytes(action.opaque_payload.to_vec()).ok()?;
+    let output = JoinSplitOutput::from_parts(
+        action.cmx().ok()?,
+        action.ephemeral_key().ok()?,
+        stitched_enc_ciphertext(action.ciphertext.try_into().ok()?, record),
+        *record.out_ciphertext(),
+    );
+    let ovk = key.to_ovk(Scope::External);
+    let candidate = zcash_keys::hybrid::delivery::Candidate::new(&output, rho, &payload);
+    if let Some((note, _, note_key)) = candidate.recover(&ovk) {
+        return Some(SenderOutput::Hybrid(note, note_key, candidate.tag()));
+    }
+    output
+        .recover(&ovk, rho)
+        .or_else(|| output.recover(&key.to_ovk(Scope::Internal), rho))
+        .map(|_| SenderOutput::Ordinary)
+}
+
+/// Hybrid sender recovery authenticates the saved payload along with the encrypted output.
+fn recover_hybrid<AccountId>(
+    key: &FullViewingKey,
+    pending: &PendingIronwoodOutgoing<AccountId>,
+    record: &EnhanceRecord,
+    payload: &OpaquePayload,
+) -> Option<(Note, Address, [u8; 512])> {
+    let output = JoinSplitOutput::from_parts(
+        Option::from(ExtractedNoteCommitment::from_bytes(&pending.cmx))?,
+        EphemeralKeyBytes(pending.ephemeral_key),
+        stitched_enc_ciphertext(&pending.compact_ciphertext, record),
+        *record.out_ciphertext(),
+    );
+    let rho = Option::from(Rho::from_bytes(&pending.nullifier))?;
+    let (note, memo, _) = zcash_keys::hybrid::delivery::Candidate::new(&output, rho, payload)
+        .recover(&key.to_ovk(Scope::External))?;
+    Some((note, note.recipient(), memo))
 }
 
 /// Decrypts an output that the holder of `fvk` sent. Like whole-transaction decryption, it leaves

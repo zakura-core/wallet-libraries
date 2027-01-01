@@ -467,19 +467,7 @@ const PUBLIC_ENHANCEMENT_ROUTE: &str = "(
 /// Builds one statement over the private queues and, optionally, the public enhancement queue.
 /// Private rows require `route = 0`; public rows use [`PUBLIC_ENHANCEMENT_ROUTE`], which
 /// excludes `route = 0` when `:protect_ironwood` is set, so each transaction takes one route.
-fn transaction_enhancement_work_sql(private: bool, public: bool, public_sends: bool) -> String {
-    // Give both halves of this query the same view of protected transactions. A sender
-    // restoring its history needs all the payloads, including those it could not find by
-    // tag. A failed query never qualifies a transaction for this exception.
-    let routes = if public_sends {
-        "ironwood_enhance_routing AS (
-            SELECT r.* FROM main.ironwood_enhance_routing r
-            WHERE NOT EXISTS (SELECT 1 FROM ironwood_received_note_spends s
-                              WHERE s.transaction_id = r.transaction_id)
-        ),"
-    } else {
-        ""
-    };
+fn transaction_enhancement_work_sql(private: bool, public: bool) -> String {
     let private_rows = format!(
         "SELECT DISTINCT {REDISCOVER} AS kind, height AS ordinal, hash AS identity,
                          NULL AS output_index, NULL AS reason, NULL AS tx_index
@@ -509,7 +497,7 @@ fn transaction_enhancement_work_sql(private: bool, public: bool, public_sends: b
         (false, false) => unreachable!("callers select at least one route"),
     };
     format!(
-        "WITH {routes} discovery_jobs AS (
+        "WITH discovery_jobs AS (
              SELECT transaction_id, suspended FROM ironwood_enhance_discovery_queue
              UNION ALL SELECT transaction_id, 0 FROM ironwood_enhance_metadata_queue WHERE commitment_tree_position IS NULL
          ), discovery AS (
@@ -598,7 +586,7 @@ pub(crate) fn work(
     conn: &Connection,
     session: &SessionState,
 ) -> Result<Vec<EnhancePirWork>, SqliteClientError> {
-    let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(true, false, false))?;
+    let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(true, false))?;
     Ok(session
         .filter(read_work(
             &mut stmt,
@@ -633,17 +621,12 @@ pub(crate) fn transaction_enhancement_work(
         if can_prune {
             retain_live_failures(conn, session)?;
         }
-        let private = mode != EnhancementMode::Standard;
+        let private = mode == EnhancementMode::PrivateIronwood;
         let public_authority = transparent_ledger::retains_public_authority(conn, configured)?;
         let current_generation = transparent_ledger::durable_policy(conn)?
             .map(|p| p.generation)
             .unwrap_or(0);
-        let public_sends = public_authority && mode == EnhancementMode::PrivateIronwoodReceipts;
-        let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(
-            private,
-            true,
-            public_sends,
-        ))?;
+        let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(private, true))?;
         let work = read_work(
             &mut stmt,
             named_params![
@@ -783,7 +766,10 @@ pub(crate) fn apply_records<P: Parameters>(
     records: &[(EnhancePirRequest, EnhanceRecord)],
 ) -> Result<zcash_client_backend::data_api::enhance_pir::EnhancePirBatchResult, SqliteClientError> {
     let expected_generation = transparent_ledger::capture_policy_generation(tx)?;
-    zcash_client_backend::data_api::enhance_pir::storage::validate_and_apply_records(
+    use zcash_client_backend::data_api::enhance_pir::{
+        EnhancePirBatchRejection, EnhancePirBatchResult,
+    };
+    let result = zcash_client_backend::data_api::enhance_pir::storage::validate_and_apply_records(
         &mut Storage {
             tx,
             tpir_session,
@@ -792,7 +778,73 @@ pub(crate) fn apply_records<P: Parameters>(
             expected_generation,
         },
         records,
-    )
+    )?;
+    if let EnhancePirBatchResult::Committed(outcomes) = &result {
+        // Save only encrypted records bound to this branch. Never persist the derived
+        // channel keys. Deleting the compact transaction on rewind drops its records.
+        use prost::Message;
+        use zcash_client_backend::{
+            data_api::enhance_pir::storage::authenticates_sender_output,
+            proto::{compact_formats::CompactTx, ironwood::IronwoodProjection},
+        };
+        // The batch validator has checked that every request has this txid.
+        let txid = records[0].0.request_id().txid();
+        let Some((id_tx, bytes)) = tx
+            .query_row(
+                "SELECT t.id_tx,h.compact FROM hybrid_compact_transactions h
+             JOIN blocks b ON b.height = h.height AND b.hash = h.block_hash
+             JOIN transactions t ON t.txid = h.txid AND t.block = h.height
+             WHERE h.txid = ?1",
+                [txid.as_ref()],
+                |r| Ok((crate::TxRef(r.get(0)?), r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(result);
+        };
+        let funding = discovery::funding(tx, id_tx)?;
+        if funding.is_empty() {
+            return Ok(result);
+        }
+        let keys = super::switched_key::get_keys(tx)?;
+        let compact = CompactTx::decode(&*bytes)
+            .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+        let view = compact
+            .validated_ironwood(IronwoodProjection::Supplemental)
+            .map_err(|_| {
+                SqliteClientError::CorruptedData("Invalid stored Ironwood records".into())
+            })?;
+        for (i, ((request, record), outcome)) in records.iter().zip(outcomes).enumerate() {
+            if *outcome == EnhancePirStoreResult::AlreadyResolved {
+                continue;
+            }
+            let id = request.request_id();
+            // A service assertion must never redirect a protected spend to a
+            // public request. Rejecting rolls back the batch, including its routing.
+            let authenticated =
+                view.outputs()
+                    .nth(id.output_index() as usize)
+                    .is_some_and(|output| {
+                        funding
+                            .iter()
+                            .filter_map(|(account, _)| keys.get(account))
+                            .any(|key| authenticates_sender_output(output, record, key))
+                    });
+            if !authenticated {
+                return Ok(EnhancePirBatchResult::Rejected {
+                    index: Some(i),
+                    reason: EnhancePirBatchRejection::RecordRejected,
+                });
+            }
+            tx.execute(
+                "INSERT INTO hybrid_enhance_outputs (txid, output_index, record)
+                 VALUES (?1, ?2, ?3) ON CONFLICT (txid, output_index)
+                 DO UPDATE SET record = excluded.record",
+                rusqlite::params![id.txid().as_ref(), id.output_index(), record.as_ref()],
+            )?;
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn pending_outgoing(
@@ -1075,7 +1127,7 @@ pub(crate) fn record_content_failures(
     requests: &[EnhancePirRequest],
 ) -> Result<(), SqliteClientError> {
     let public_authority = transparent_ledger::retains_public_authority(conn, configured)?;
-    let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(true, false, false))?;
+    let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(true, false))?;
     let live: std::collections::BTreeSet<_> = session
         .filter(read_work(
             &mut stmt,
@@ -1106,7 +1158,7 @@ pub(crate) fn retain_live_failures(
     if session.is_empty() {
         return Ok(());
     }
-    let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(true, false, false))?;
+    let mut stmt = conn.prepare_cached(&transaction_enhancement_work_sql(true, false))?;
     let live = read_work(&mut stmt, named_params![":public_authority": false])?
         .into_iter()
         .filter_map(|work| match work {

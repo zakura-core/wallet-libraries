@@ -483,6 +483,36 @@ impl AccountTracker {
         })
     }
 
+    /// Replay the outputs of a spend in the same order as a full transaction. Every
+    /// output must open with this account's keys, including change and ordinary
+    /// padding. A missing or damaged reply must never look like an unused counter.
+    #[cfg(feature = "hybrid-kem")]
+    pub(super) fn read_private_spend(
+        &mut self,
+        compact: &CompactTx,
+        records: &[crate::data_api::enhance_pir::EnhanceRecord],
+    ) -> bool {
+        use crate::data_api::enhance_pir::storage::{SenderOutput, sender_output};
+        let Ok(view) = compact.validated_ironwood(IronwoodProjection::CompactWithPayloads) else {
+            return false;
+        };
+        if compact.ironwood_bundle_variant != 1 || records.len() != view.output_count() {
+            return false;
+        }
+        let mut payments = Vec::new();
+        for (action, record) in view.outputs().zip(records) {
+            match sender_output(action, record, self.key.payment_viewing_key()) {
+                Some(SenderOutput::Ordinary) => (),
+                Some(SenderOutput::Hybrid(note, key, tag)) => payments.push((note, key, tag)),
+                None => return false,
+            }
+        }
+        for (note, key, tag) in payments {
+            self.sending.read(&self.key, &note, &key, tag);
+        }
+        true
+    }
+
     /// Reads a transaction in full: tries each of its outputs with every address that the account
     /// watches, whatever its tag.
     pub fn read(&mut self, transaction: &Transaction) -> DiscoveredOutputs {

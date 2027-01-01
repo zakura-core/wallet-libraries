@@ -704,8 +704,6 @@ async fn private_enhancement_never_falls_back_to_public_transport() {
     db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
     db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
     let before = db.transaction_enhancement_work().unwrap();
-    db.set_enhancement_mode(EnhancementMode::PrivateIronwoodReceipts);
-    assert_eq!(before, db.transaction_enhancement_work().unwrap());
     assert!(
         before
             .iter()
@@ -1296,23 +1294,18 @@ fn supplemental_payloads_give_a_scan_the_notes_but_not_the_coverage_of_a_full_on
     let balance = |st: &Wallet| st.get_total_balance(account);
     let found = balance(&st);
 
-    // Only the spend needs a full transaction to restore the sender's history.
+    // Knowing a spend but lacking its payloads must never disclose its ID.
     let db = st.wallet_mut().db_mut();
     db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
-    db.set_enhancement_mode(EnhancementMode::PrivateIronwoodReceipts);
-    let work = db.transaction_enhancement_work().unwrap();
-    let public: Vec<_> = work
-        .iter()
-        .filter_map(|item| match item {
-            TransactionEnhancementWork::Public(req) => Some(req.txid()),
-            TransactionEnhancementWork::Private(_) => None,
-        })
-        .collect();
-    assert_eq!(public, [spend.txid()]);
-    assert!(db.public_context(receipt.txid()).unwrap().is_none());
-    assert!(db.public_context(spend.txid()).unwrap().is_some());
     db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    assert!(db.public_context(receipt.txid()).unwrap().is_none());
     assert!(db.public_context(spend.txid()).unwrap().is_none());
+    let birthday = db.get_account_birthday(account).unwrap();
+    assert!(
+        !WalletHistory::restore_for_discovery(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    );
 
     // A wallet that wants every payload reads the same blocks again, and finds nothing new.
     let db = st.wallet_mut().db_mut();
@@ -2280,8 +2273,7 @@ fn mine(st: &mut Wallet, chain: &mut Chain, tx: Option<&Transaction>) {
     chain.push((before, block));
 }
 
-/// Reads the blocks that the wallet doesn't have yet, then the full transactions that it asks for.
-async fn sync(st: &mut Wallet, chain: &Chain, bodies: &[Transaction]) {
+fn scan_chain(st: &mut Wallet, chain: &Chain) {
     let network = *st.network();
     let db = st.wallet_mut().db_mut();
     db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
@@ -2296,8 +2288,135 @@ async fn sync(st: &mut Wallet, chain: &Chain, bodies: &[Transaction]) {
             chain::scan_cached_blocks(&network, &block, db, height, before, 1).unwrap();
         }
     }
+}
+
+/// Reads the blocks that the wallet doesn't have yet, then the full transactions that it asks for.
+async fn sync(st: &mut Wallet, chain: &Chain, bodies: &[Transaction]) {
+    scan_chain(st, chain);
+    let network = *st.network();
+    let db = st.wallet_mut().db_mut();
     let fetch = async |id, _| bodies.iter().find(|tx| tx.txid() == id).cloned().ok_or(id);
     while enhance_public(&network, NETWORK, db, fetch).await.unwrap() > 0 {}
+}
+
+/// Answer the wallet's private queries with the same encrypted fields as the indexer.
+/// Only the test harness has full transactions.
+fn recover_private(st: &mut Wallet, bodies: &[Transaction], fee: u64) {
+    use zcash_client_backend::data_api::enhance_pir::{
+        EnhancePirStoreResult, EnhancePirWork, EnhancePirWrite, EnhanceRecord, EnhanceRecordParts,
+        EnhanceTransactionMetadata,
+    };
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::Public);
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    let account = db.get_account_ids().unwrap()[0];
+    let birthday = db.get_account_birthday(account).unwrap();
+    let ready = |db: &_| {
+        WalletHistory::restore(db, NETWORK, birthday)
+            .unwrap()
+            .sender_ready(account)
+    };
+    assert!(!ready(db));
+    let work = db.transaction_enhancement_work().unwrap();
+    assert!(!work.is_empty());
+    for item in work.into_iter().rev() {
+        let TransactionEnhancementWork::Private(EnhancePirWork::Query(request)) = item else {
+            panic!("a restored sender must only ask for output positions");
+        };
+        let id = request.request_id();
+        let tx = bodies.iter().find(|tx| tx.txid() == id.txid()).unwrap();
+        let output = tx
+            .ironwood_joinsplits()
+            .unwrap()
+            .outputs()
+            .nth(id.output_index() as usize)
+            .unwrap()
+            .output;
+        let record = |transparent, damage| {
+            let mut outgoing = *output.out_ciphertext();
+            if damage {
+                outgoing[0] ^= 1;
+            }
+            EnhanceRecord::from_parts(EnhanceRecordParts {
+                enc_ciphertext_suffix: output.enc_ciphertext()[52..].try_into().unwrap(),
+                cv_net: [0; 32],
+                out_ciphertext: outgoing,
+                has_transparent_inputs: transparent,
+                has_transparent_outputs: false,
+                metadata: EnhanceTransactionMetadata::new(
+                    tx.expiry_height().into(),
+                    Some(if tx.txid() == bodies[0].txid() {
+                        800
+                    } else {
+                        fee
+                    }),
+                )
+                .unwrap(),
+            })
+        };
+        if tx.txid() == bodies.last().unwrap().txid() && id.output_index() == 0 {
+            assert_eq!(
+                db.apply_ironwood_enhance_record(request, &record(false, true))
+                    .unwrap(),
+                EnhancePirStoreResult::Rejected
+            );
+            assert_eq!(
+                db.apply_ironwood_enhance_record(request, &record(true, false))
+                    .unwrap(),
+                EnhancePirStoreResult::Rejected
+            );
+            assert!(db.public_context(tx.txid()).unwrap().is_none());
+            assert!(!ready(db));
+        }
+        assert_eq!(
+            db.apply_ironwood_enhance_record(request, &record(false, false))
+                .unwrap(),
+            EnhancePirStoreResult::Stored
+        );
+    }
+    assert!(db.transaction_enhancement_work().unwrap().is_empty());
+    assert!(ready(db));
+}
+
+#[test]
+fn private_sender_recovery_needs_no_change_tag_and_rewinds_with_the_spend() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let account = st.test_account().unwrap().id();
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 1)
+        .unwrap();
+    let (receipt, note) = payment_pair(&st, 0);
+    let nf = note.nullifier(&keys(&st).payment_viewing_key().unwrap());
+    let (spend, _) = mixed_payment(&st, 1, Payment::SentWithoutChange(nf), false);
+    let (first, _) = st.generate_next_block_from_tx(1, &receipt);
+    let (tip, _) = st.generate_next_block_from_tx(1, &spend);
+    st.wallet_mut().update_chain_tip(tip).unwrap();
+    st.scan_cached_blocks(first, 2);
+    recover_private(&mut st, &[receipt, spend], 800);
+    let count = |st: &Wallet| {
+        st.wallet()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM hybrid_enhance_outputs", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(&st), 2);
+    let sent = st
+        .wallet()
+        .conn()
+        .query_row(
+            "SELECT value,memo FROM sent_notes WHERE output_index=0",
+            [],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(sent, (50_000, memo("hybrid").as_slice().to_vec()));
+    st.wallet_mut().db_mut().truncate_to_height(first).unwrap();
+    assert_eq!(count(&st), 0);
 }
 
 /// Pays someone at the same Ironwood address with hybrid encryption, with ECDH alone, and with
@@ -2415,10 +2534,21 @@ async fn a_sender_restored_from_its_seed_continues_with_the_same_recipient() {
     assert_eq!(balance(&st), FUNDS - 3 * (PAID + FEE));
 
     // `st` keeps making the blocks, and now has the database of the restored wallet.
-    let mut lost = wallet();
+    let mut lost = wallet_with_factory(TestDbFactory::file_backed());
     store_switched_key(&mut lost);
     std::mem::swap(st.wallet_mut(), lost.wallet_mut());
-    sync(&mut st, &chain, &bodies).await;
+    scan_chain(&mut st, &chain);
+    recover_private(&mut st, &bodies, FEE);
+    reopen(&mut st);
+    for tx in &bodies {
+        assert!(
+            st.wallet()
+                .db()
+                .get_transaction(tx.txid())
+                .unwrap()
+                .is_none()
+        );
+    }
     assert_eq!(balance(&st), balance(&lost));
     assert_eq!(history(&st), history(&lost));
     let fourth = send(&mut st, Some(&hybrid), "fourth");
