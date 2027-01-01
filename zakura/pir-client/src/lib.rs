@@ -1,4 +1,6 @@
 //! PIR clients over caller-owned transports.
+#[cfg(feature = "discovery")]
+pub mod discovery;
 #[cfg(feature = "enhance")]
 pub mod enhance;
 #[cfg(feature = "native")]

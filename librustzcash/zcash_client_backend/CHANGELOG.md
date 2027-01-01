@@ -34,6 +34,9 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `TagDiscovery::address_lookups` identifies first payments to look for in earlier blocks when
+  the wallet starts watching more addresses.
+
 - `pq_shielded::hybrid_ironwood::SupplementalPayloads` adds the payloads that a wallet got from
   elsewhere to ordinary compact blocks. A scan of a block with only some payloads finds the payments
   in them and does not mark the block as fully scanned. A store replaces such payloads with

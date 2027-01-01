@@ -418,6 +418,13 @@ impl AccountTracker {
         self.incoming.watches(tag) || self.change.expected.contains_key(&lookup(tag))
     }
 
+    pub(super) fn address_lookups(&self) -> impl Iterator<Item = Lookup> + '_ {
+        self.incoming
+            .external
+            .iter()
+            .map(|receiver| lookup(&receiver.first_tag))
+    }
+
     /// The halves of tags to look up for this account: every one that [`Self::watches`] accepts.
     pub(super) fn lookups(&self) -> impl Iterator<Item = Lookup> + '_ {
         let change = self.change.expected.keys();
