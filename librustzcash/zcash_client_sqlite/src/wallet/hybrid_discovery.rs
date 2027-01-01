@@ -67,6 +67,26 @@ pub(crate) fn reopen(
     runs(&heights).try_for_each(|range| queue_rescan(conn, range))
 }
 
+/// Forgets which blocks from `birthday` on were searched or scanned in full, after an account's
+/// birthday was lowered to it. Until then, nothing looked for its payments in all of them.
+pub(crate) fn forget_from_birthday(
+    conn: &rusqlite::Transaction<'_>,
+    account: AccountUuid,
+    birthday: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    for table in ["hybrid_scanned_blocks", "hybrid_discovered_blocks"] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE height >= ?1 AND EXISTS (
+                     SELECT 1 FROM switched_ironwood_keys k
+                     JOIN accounts a ON a.id = k.account_id WHERE a.uuid = ?2)"
+            ),
+            params![u32::from(birthday), account.0],
+        )?;
+    }
+    Ok(())
+}
+
 /// The first block that some account's hybrid payments could be in.
 fn first_hybrid_block<P: consensus::Parameters>(
     conn: &rusqlite::Connection,

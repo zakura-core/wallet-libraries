@@ -6,9 +6,8 @@
 //! once it has the payments in it and knows that the server's last block follows.
 //!
 //! This never counts as a full scan. Only a wallet that searches by tag needs [`DiscoveryStore`].
-use std::{collections::HashMap, hash::Hash};
+use std::hash::Hash;
 
-use orchard::keys::FullViewingKey;
 use zcash_primitives::block::BlockHash;
 
 use super::{discovery::AskedAddresses, *};
@@ -69,6 +68,7 @@ impl<A: Copy + Eq + Hash> DiscoverySession<A> {
                 earlier_outputs.push(output);
             }
         }
+        tags.ignore_before_birthdays(|account| db.get_account_birthday(*account))?;
         Ok(Some(Self {
             first,
             predecessor,
@@ -132,8 +132,9 @@ impl DiscoveryAnswer {
     }
 
     /// Whether the chain and earlier payments still match and the search covered all keys
-    /// and addresses watched at `at`. Supply [`DiscoveryStore::discovered_transactions`]
-    /// before [`Self::first`] from the same transaction that queues or records the search.
+    /// and addresses watched at `at`, from each account's birthday on. Supply
+    /// [`DiscoveryStore::discovered_transactions`] before [`Self::first`] from the same
+    /// transaction that queues or records the search.
     pub fn is_current<D: WalletRead>(
         &self,
         db: &D,
@@ -154,20 +155,15 @@ impl DiscoveryAnswer {
             return Ok(false);
         }
         let issued = db.hybrid_address_counts()?;
-        Ok(self.asks_for(&db.get_switched_ironwood_keys()?, &issued, at))
-    }
-
-    fn asks_for<A: Eq + Hash>(
-        &self,
-        keys: &HashMap<A, FullViewingKey>,
-        issued: &HashMap<A, u32>,
-        at: BlockHeight,
-    ) -> bool {
-        keys.iter().all(|(account, key)| {
-            let issued = issued.get(account).copied().unwrap_or_default();
-            let asked = self.asked.iter().find(|asked| asked.key == *key);
-            asked.is_some_and(|asked| asked.covers(issued, at))
-        })
+        for (account, key) in db.get_switched_ironwood_keys()? {
+            let birthday = db.get_account_birthday(account)?;
+            let issued = issued.get(&account).copied().unwrap_or_default();
+            let asked = self.asked.iter().find(|asked| asked.key == key);
+            if !asked.is_some_and(|asked| asked.birthday <= birthday && asked.covers(issued, at)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Records that the wallet searched up to `limit` blocks of `source` from `from_height` on.

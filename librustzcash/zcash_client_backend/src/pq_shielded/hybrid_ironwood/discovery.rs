@@ -103,6 +103,8 @@ pub struct TagDiscovery<A> {
 /// For how many external addresses of an account it asked.
 pub(super) struct AskedAddresses {
     pub(super) key: orchard::keys::FullViewingKey,
+    /// The account's birthday. A scan does not look for its payments in earlier blocks.
+    pub(super) birthday: BlockHeight,
     /// The number from each of these blocks on.
     counts: BTreeMap<BlockHeight, u32>,
 }
@@ -136,6 +138,7 @@ impl<A> TagDiscovery<A> {
             tracker.watch_addresses(window(issued));
             let asked = AskedAddresses {
                 key: fvk,
+                birthday: 0.into(),
                 counts: BTreeMap::from([(0.into(), tracker.watched_addresses())]),
             };
             (account, tracker, asked)
@@ -143,6 +146,18 @@ impl<A> TagDiscovery<A> {
         Self {
             accounts: accounts.collect(),
         }
+    }
+
+    /// From now on, takes no output from before an account's birthday for a payment to it. The
+    /// wallet could never store it, and would search the same blocks forever.
+    pub(super) fn ignore_before_birthdays<E>(
+        &mut self,
+        birthday: impl Fn(&A) -> Result<BlockHeight, E>,
+    ) -> Result<(), E> {
+        for (account, _, asked) in &mut self.accounts {
+            asked.birthday = birthday(account)?;
+        }
+        Ok(())
     }
 
     /// First payments to newly watched addresses can also be in earlier blocks.
@@ -167,7 +182,7 @@ impl<A> TagDiscovery<A> {
         let mut ours = false;
         for (_, tracker, asked) in &mut self.accounts {
             // Two accounts never expect the same tag for one output, but nothing depends on that.
-            if tracker.read_compact(output) {
+            if output.height >= asked.birthday && tracker.read_compact(output) {
                 ours = true;
                 asked
                     .counts

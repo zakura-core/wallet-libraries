@@ -14,7 +14,7 @@ use zcash_client_backend::{
         chain::{self, error::Error as ChainError},
     },
     pq_shielded::hybrid_ironwood::{
-        BlockLink, DiscoveryAnswer, DiscoverySession, SupplementalPayloadError,
+        BlockLink, DiscoveryAnswer, DiscoverySession, SupplementalPayloadError, ViewingKey,
     },
     proto::compact_formats::CompactBlock,
 };
@@ -185,6 +185,58 @@ fn a_block_without_its_payment_is_not_recorded() {
     assert!(search(&mut st, &by_tag, &ordinary, &prior));
     assert_eq!(receipt_count(&st, &tx), 2);
     assert_eq!(first_undiscovered(&st), last + 1);
+}
+
+#[test]
+fn a_payment_from_before_an_accounts_birthday_does_not_stop_the_search() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    let (second, _) = st.create_account_from_test_seed("second");
+    let seed = st.test_seed().unwrap().expose_secret().clone();
+    let index = zip32::AccountId::try_from(1u32).unwrap();
+    let key = SpendingKeys::from_seed(st.network(), &seed, index).unwrap();
+    let key = key.payment_viewing_key().unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.set_switched_ironwood_key(second, &key).unwrap();
+    st.generate_and_scan_empty_blocks(3);
+
+    // One payment to each account, far enough down that a rewind keeps its block.
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let to = ViewingKey::new(key).receiver_at(0u32, zip32::Scope::External);
+    let (tx, _) = mixed_payment(&st, 0, Payment::TwoAccounts(&to), false);
+    let (height, _) = st.generate_next_block_from_tx(1, &tx);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    let mut last = height;
+    for _ in 0..110 {
+        last = empty_block(&mut st).0;
+    }
+    let count = (u32::from(last) - u32::from(height) + 1) as usize;
+    let every = blocks(&st, height, count).0;
+    let ordinary = ordinary_blocks(&st, height, count);
+    // The user gave a birthday that is too late for the second account.
+    let sql = "UPDATE accounts SET birthday_height = ?1 WHERE uuid = ?2";
+    let late = (u32::from(last) + 1, second.expose_uuid());
+    st.wallet().conn().execute(sql, late).unwrap();
+
+    let by_tag = answer(resume(&st), &every);
+    assert_eq!(found(&by_tag), [height]);
+    assert!(queue(&mut st, &by_tag));
+    assert!(search(&mut st, &by_tag, &ordinary, &prior));
+    assert_eq!(first_undiscovered(&st), last + 1);
+    assert_eq!(receipt_count(&st, &tx), 1);
+
+    // With the right birthday, it searches the same blocks again and finds the payment.
+    let db = st.wallet_mut().db_mut();
+    db.rewind_to_chain_state(prior.clone(), [second].into())
+        .unwrap();
+    assert!(!queue(&mut st, &by_tag));
+    assert_eq!(first_undiscovered(&st), height);
+    let by_tag = answer(resume(&st), &every);
+    assert_eq!(found(&by_tag), [height, height]);
+    assert!(queue(&mut st, &by_tag));
+    assert!(search(&mut st, &by_tag, &ordinary, &prior));
+    assert_eq!(first_undiscovered(&st), last + 1);
+    assert_eq!(receipt_count(&st, &tx), 2);
 }
 
 #[test]

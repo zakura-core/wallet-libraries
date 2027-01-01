@@ -21,6 +21,11 @@ and this library adheres to Rust's notion of
   `HybridHistory::hybrid_discovery_coverage` says whether it can send. By default that needs a full
   scan.
 
+### Fixed
+
+- A search by tag ignores payments from before an account's birthday, which a scan never stores. With
+  two accounts, one such payment stopped all progress, and each sync read its block again.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Fixed

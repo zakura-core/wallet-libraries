@@ -527,6 +527,11 @@ search starts after them. A block counts as searched only if all of these hold:
   server can be on another chain. The last block alone is not enough for a wallet that reads blocks
   out of order.
 
+With several accounts, the search starts at the earliest one's start height. Ignore an answer for an
+account from before its own start height. The wallet does not scan those blocks for it, so it would
+never have the payment, and the block would never count as searched. If a start height is lowered,
+search the blocks from there on again.
+
 Read every block that the server answered for again, not only those with a payment. The server of
 the ordinary blocks would otherwise learn where the payments are.
 
