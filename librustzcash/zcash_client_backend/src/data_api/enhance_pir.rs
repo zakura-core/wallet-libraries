@@ -114,7 +114,13 @@ pub enum IronwoodEnhanceDiscoveryResult {
 /// The compact source must include all shielded pools, not filter to Ironwood.
 pub fn is_ironwood_pir_candidate(ironwood: crate::proto::ironwood::ValidatedIronwood<'_>) -> bool {
     let tx = ironwood.transaction();
-    ironwood.is_payment()
+    // Key switches have more inputs than outputs, but their outputs still need
+    // private enhancement. A spend-only projection cannot supply candidates.
+    (ironwood.is_payment()
+        || tx
+            .ironwood_join_splits
+            .iter()
+            .any(|r| !r.outputs.is_empty()))
         && tx.spends.is_empty()
         && tx.outputs.is_empty()
         && tx.actions.is_empty()

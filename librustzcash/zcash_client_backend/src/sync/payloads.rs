@@ -62,6 +62,9 @@ pub fn validate_projection(
             "Incorrect Ironwood payload coverage marker",
         ));
     }
+    if BlockHeight::try_from(block.height).is_err() {
+        return Err(Status::data_loss("Invalid compact block height"));
+    }
     if block.header.is_empty() {
         if block.hash.len() != 32 || block.prev_hash.len() != 32 {
             return Err(Status::data_loss("Invalid compact block hash"));
@@ -335,6 +338,22 @@ mod tests {
                 malformed
                     .validated_ironwood(IronwoodProjection::CompactWithPayloads)
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn every_wire_projection_rejects_heights_that_cannot_be_scanned() {
+        use IronwoodProjection::*;
+        for mode in [Compact, CompactWithPayloads, NullifiersOnly] {
+            let mut b = block(1);
+            b.ironwood_opaque_payloads_included = mode == CompactWithPayloads;
+            b.height = u64::from(u32::MAX);
+            assert!(validate_projection(&b, mode).is_ok());
+            b.height += 1;
+            assert_eq!(
+                validate_projection(&b, mode).unwrap_err().code(),
+                Code::DataLoss
             );
         }
     }
