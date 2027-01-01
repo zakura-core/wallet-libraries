@@ -174,7 +174,7 @@ pub fn take_payloads(compact: &mut CompactTx, transaction: &Transaction) {
     }
 }
 
-#[cfg(feature = "hybrid-kem")]
+#[cfg(any(test, feature = "hybrid-kem"))]
 fn has_payloads_of(view: ValidatedIronwood<'_>, transaction: &Transaction) -> bool {
     view.outputs()
         .zip(tracker::outputs(transaction))

@@ -138,6 +138,16 @@ impl CompactTx {
             )
     }
 
+    /// Whether a scan could try at least one hybrid output in this transaction.
+    pub fn has_ironwood_payloads(&self) -> bool {
+        self.ironwood_join_splits.iter().any(|record| {
+            record
+                .outputs
+                .iter()
+                .any(|out| !out.opaque_payload.is_empty())
+        })
+    }
+
     /// Mutable payload slots in transaction output order, including unknown slots.
     pub fn ironwood_payloads_mut(&mut self) -> impl Iterator<Item = &mut Vec<u8>> {
         self.ironwood_join_splits

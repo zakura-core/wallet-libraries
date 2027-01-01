@@ -4316,8 +4316,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             )?;
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, ..) in &compact {
-            self.read_saved_transaction(*txid, *height)?;
+        for (txid, height, _, _, tx) in &compact {
+            if tx.has_ironwood_payloads() {
+                self.read_saved_transaction(*txid, *height)?;
+            }
         }
         #[cfg(feature = "orchard")]
         for (txid, height, hash, covered, mut tx) in compact {

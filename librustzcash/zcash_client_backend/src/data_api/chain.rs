@@ -932,13 +932,7 @@ fn account_keys_for_range<ParamsT: consensus::Parameters, DbT: WalletRead>(
 /// that is unknown.
 #[cfg(feature = "orchard")]
 fn has_payloads(block: &CompactBlock) -> bool {
-    let mut txs = block.vtx.iter();
-    block.ironwood_opaque_payloads_included
-        || txs.any(|tx| {
-            tx.ironwood_join_splits
-                .iter()
-                .any(|record| record.outputs.iter().any(|o| !o.opaque_payload.is_empty()))
-        })
+    block.ironwood_opaque_payloads_included || block.vtx.iter().any(|tx| tx.has_ironwood_payloads())
 }
 
 /// What the trial decryption of a block depends on besides the viewing keys.
