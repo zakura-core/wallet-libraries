@@ -79,19 +79,23 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 // Match the saved note against this output before letting the usual scan
                 // assign its new position and track spends. This reveals no new addresses.
                 if action.opaque_payload.is_empty()
-                    && let Some(&(account, scope, note)) =
-                        unplaced.get(&txid).and_then(|notes| notes.get(&index))
-                    && windows.iter().any(|(id, _)| *id == account)
+                    && let Some(saved) = unplaced.get(&txid).and_then(|notes| notes.get(&index))
+                    && windows.iter().any(|(id, _)| *id == saved.account)
+                    // Memo recovery needs the original key and ciphertext prefix.
+                    && saved.encryption.is_none_or(|fields| {
+                        action.ephemeral_key == fields.ephemeral_key
+                            && action.ciphertext == fields.compact_ciphertext
+                    })
                     && action.cmx().map_err(|_| invalid(index))?
-                        == orchard::note::ExtractedNoteCommitment::from(note.commitment())
-                    && Rho::from_nf_old(action.nf().map_err(|_| invalid(index))?) == note.rho()
+                        == orchard::note::ExtractedNoteCommitment::from(saved.note.commitment())
+                    && Rho::from_nf_old(action.nf().map_err(|_| invalid(index))?) == saved.note.rho()
                 {
                     self.delivered.entry(txid).or_default().insert(
                         index,
                         DecryptedOutput {
-                            ivk_tag: (account, scope, true),
-                            recipient: note.recipient(),
-                            note,
+                            ivk_tag: (saved.account, saved.scope, true),
+                            recipient: saved.note.recipient(),
+                            note: saved.note,
                             memo: (),
                         },
                     );

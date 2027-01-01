@@ -20,7 +20,7 @@ use zcash_client_backend::{
         BlockLink, DiscoveryAnswer, DiscoverySession, SupplementalPayloadError, ViewingKey,
         enhance_public,
     },
-    proto::compact_formats::CompactBlock,
+    proto::compact_formats::{CompactBlock, CompactIronwoodJoinSplit},
 };
 use zcash_client_sqlite::AccountUuid;
 use zcash_primitives::{block::BlockHash, transaction::Transaction};
@@ -893,6 +893,9 @@ async fn import_after_switches(blocks_on_top: usize, saves: bool) {
     let second = add_account(&mut st, 2, &start);
     let count = sync_by_tag(&mut st, &start);
     assert_eq!(held(&st, old), [10_000, 20_000]);
+    let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
+    let balance = summary.account_balances()[&old].switched_ironwood_balance();
+    assert_eq!(u64::from(balance.total()), 30_000);
     // Only a full scan shows the payment without a tag.
     assert_eq!(held(&st, second), [30_000]);
 
@@ -911,6 +914,13 @@ async fn import_after_switches(blocks_on_top: usize, saves: bool) {
 
 #[test]
 fn a_rescan_only_places_saved_notes_that_match_the_compact_outputs() {
+    rescan_with_change(|split| split.outputs[0].cmx = split.outputs[1].cmx.clone());
+    rescan_with_change(|split| split.nullifiers[0] = vec![9; 32]);
+    rescan_with_change(|split| split.outputs[0].ephemeral_key[0] ^= 1);
+    rescan_with_change(|split| split.outputs[0].ciphertext[0] ^= 1);
+}
+
+fn rescan_with_change(change: impl FnOnce(&mut CompactIronwoodJoinSplit)) {
     let mut st = wallet();
     st.generate_and_scan_empty_blocks(3);
     let start = st.latest_cached_block().unwrap().chain_state().clone();
@@ -929,19 +939,10 @@ fn a_rescan_only_places_saved_notes_that_match_the_compact_outputs() {
 
     add_account(&mut st, 2, &start);
     assert!(held(&st, old).is_empty());
-    // Keep the transaction ID but replace the first commitment. Only the second note matches.
+    // The transaction ID stays the same. Only the second note still matches.
     let mut source = ordinary_blocks(&st, height, 1);
-    let outputs = &mut source.0[0].vtx[0].ironwood_join_splits[0].outputs;
-    outputs[0].cmx = outputs[1].cmx.clone();
+    change(&mut source.0[0].vtx[0].ironwood_join_splits[0]);
     let params = *st.network();
-    chain::scan_cached_blocks(
-        &params,
-        &source,
-        st.wallet_mut().db_mut(),
-        height,
-        &start,
-        1,
-    )
-    .unwrap();
+    chain::scan_cached_blocks(&params, &source, st.wallet_mut(), height, &start, 1).unwrap();
     assert_eq!(held(&st, old), [20_000]);
 }

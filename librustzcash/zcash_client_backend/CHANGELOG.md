@@ -14,6 +14,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletRead::unplaced_hybrid_notes` lets a scan recognize previously received notes after a
+  rewind when neither the full transaction nor the hybrid payload is available. By default
+  it returns no notes.
+
 - `WalletRead::unplaced_hybrid_transactions` returns the saved transactions with a hybrid note that
   the wallet has not seen in a block. Scans add their payloads to the blocks that lack them. By
   default there are none.

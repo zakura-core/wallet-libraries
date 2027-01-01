@@ -3136,10 +3136,22 @@ pub struct ScannedBlockCommitments {
     pub ironwood: Vec<(orchard::tree::MerkleHashOrchard, Retention<BlockHeight>)>,
 }
 
-/// Saved notes by transaction and output index, with the owning account and key scope.
+/// A previously received note whose position needs to be established by a new scan.
 #[cfg(feature = "orchard")]
-pub type UnplacedHybridNotes<A> =
-    HashMap<TxId, HashMap<usize, (A, zip32::Scope, orchard::note::Note)>>;
+pub struct UnplacedHybridNote<A> {
+    /// Account that received the note.
+    pub account: A,
+    /// Scope of the receiving key.
+    pub scope: zip32::Scope,
+    /// The decrypted note.
+    pub note: orchard::note::Note,
+    /// Compact encryption fields retained for memo recovery, if previously scanned.
+    pub encryption: Option<crate::wallet::CompactEncryptionFields>,
+}
+
+/// Saved notes by transaction and output index.
+#[cfg(feature = "orchard")]
+pub type UnplacedHybridNotes<A> = HashMap<TxId, HashMap<usize, UnplacedHybridNote<A>>>;
 
 /// Inputs to recheck and address progress to commit with a compact scan.
 #[cfg(feature = "orchard")]

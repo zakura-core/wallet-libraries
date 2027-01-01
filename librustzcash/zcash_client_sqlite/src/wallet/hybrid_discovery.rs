@@ -119,7 +119,7 @@ pub(crate) fn unplaced_notes(
 ) -> Result<zcash_client_backend::data_api::UnplacedHybridNotes<AccountUuid>, SqliteClientError> {
     let mut saved = conn.prepare_cached(
         "SELECT t.txid, n.action_index, a.uuid, n.recipient_key_scope, n.switched_recipient,
-                n.value, n.rho, n.rseed, n.note_version
+                n.value, n.rho, n.rseed, n.note_version, n.ephemeral_key, n.compact_ciphertext
          FROM ironwood_received_notes n
          JOIN transactions t ON t.id_tx = n.transaction_id
          JOIN accounts a ON a.id = n.account_id
@@ -131,10 +131,25 @@ pub(crate) fn unplaced_notes(
     let mut notes = HashMap::new();
     while let Some(row) = rows.next()? {
         let (scope, note) = super::orchard::unplaced_note(row)?;
+        let encryption = row
+            .get::<_, Option<[u8; 32]>>("ephemeral_key")?
+            .zip(row.get("compact_ciphertext")?)
+            .map(|(ephemeral_key, compact_ciphertext)| {
+                zcash_client_backend::wallet::CompactEncryptionFields {
+                    ephemeral_key,
+                    compact_ciphertext,
+                }
+            });
+        let saved = zcash_client_backend::data_api::UnplacedHybridNote {
+            account: AccountUuid(row.get(2)?),
+            scope,
+            note,
+            encryption,
+        };
         notes
             .entry(TxId::from_bytes(row.get(0)?))
             .or_insert_with(HashMap::new)
-            .insert(row.get(1)?, (AccountUuid(row.get(2)?), scope, note));
+            .insert(row.get(1)?, saved);
     }
     Ok(notes)
 }
