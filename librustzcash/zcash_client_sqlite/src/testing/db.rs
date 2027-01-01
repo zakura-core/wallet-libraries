@@ -593,6 +593,14 @@ impl WalletRead for TestDb {
     }
 
     #[cfg(feature = "orchard")]
+    fn unplaced_hybrid_notes(
+        &self,
+        range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<zcash_client_backend::data_api::UnplacedHybridNotes<AccountUuid>, Self::Error> {
+        self.wallet_db.unplaced_hybrid_notes(range)
+    }
+
+    #[cfg(feature = "orchard")]
     fn unplaced_hybrid_transactions(
         &self,
         range: core::ops::RangeInclusive<BlockHeight>,

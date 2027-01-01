@@ -35,6 +35,48 @@ use super::{
     KeyScope, common::UnspentNoteMeta, get_account, get_account_ref, memo_repr, upsert_address,
 };
 
+fn note_from_row(row: &Row, recipient: orchard::Address) -> Result<Note, SqliteClientError> {
+    let note_value: u64 = row.get::<_, i64>("value")?.try_into().map_err(|_e| {
+        SqliteClientError::CorruptedData("Note values must be nonnegative".to_string())
+    })?;
+
+    let rho = {
+        let rho_bytes: [u8; 32] = row.get("rho")?;
+        Option::from(Rho::from_bytes(&rho_bytes))
+            .ok_or_else(|| SqliteClientError::CorruptedData("Invalid rho.".to_string()))
+    }?;
+
+    let rseed = {
+        let rseed_bytes: [u8; 32] = row.get("rseed")?;
+        Option::from(RandomSeed::from_bytes(rseed_bytes, &rho)).ok_or_else(|| {
+            SqliteClientError::CorruptedData("Invalid Orchard random seed.".to_string())
+        })
+    }?;
+
+    let note_version = {
+        let code: i64 = row.get("note_version")?;
+        parse_note_version(code).ok_or_else(|| {
+            SqliteClientError::CorruptedData(format!("Unrecognized note version code {code}"))
+        })
+    }?;
+
+    Option::from(Note::from_parts(
+        recipient,
+        orchard::value::NoteValue::from_raw(note_value),
+        rho,
+        rseed,
+        note_version,
+    ))
+    .ok_or_else(|| SqliteClientError::CorruptedData("Invalid Orchard note.".to_string()))
+}
+
+pub(super) fn unplaced_note(row: &Row) -> Result<(Scope, Note), SqliteClientError> {
+    let scope = Scope::try_from(KeyScope::decode(row.get("recipient_key_scope")?)?)
+        .map_err(|_| SqliteClientError::CorruptedData("Invalid switched note scope".into()))?;
+    let recipient = super::switched_key::recipient(&row.get("switched_recipient")?)?;
+    Ok((scope, note_from_row(row, recipient)?))
+}
+
 pub(crate) fn to_received_note<P: consensus::Parameters>(
     conn: &Connection,
     params: &P,
@@ -64,30 +106,6 @@ pub(crate) fn to_received_note<P: consensus::Parameters>(
         tmp.copy_from_slice(&d);
         Diversifier::from_bytes(tmp)
     };
-
-    let note_value: u64 = row.get::<_, i64>("value")?.try_into().map_err(|_e| {
-        SqliteClientError::CorruptedData("Note values must be nonnegative".to_string())
-    })?;
-
-    let rho = {
-        let rho_bytes: [u8; 32] = row.get("rho")?;
-        Option::from(Rho::from_bytes(&rho_bytes))
-            .ok_or_else(|| SqliteClientError::CorruptedData("Invalid rho.".to_string()))
-    }?;
-
-    let rseed = {
-        let rseed_bytes: [u8; 32] = row.get("rseed")?;
-        Option::from(RandomSeed::from_bytes(rseed_bytes, &rho)).ok_or_else(|| {
-            SqliteClientError::CorruptedData("Invalid Orchard random seed.".to_string())
-        })
-    }?;
-
-    let note_version = {
-        let code: i64 = row.get("note_version")?;
-        parse_note_version(code).ok_or_else(|| {
-            SqliteClientError::CorruptedData(format!("Unrecognized note version code {code}"))
-        })
-    }?;
 
     let note_commitment_tree_position = Position::from(
         u64::try_from(row.get::<_, i64>("commitment_tree_position")?).map_err(|_| {
@@ -145,14 +163,7 @@ pub(crate) fn to_received_note<P: consensus::Parameters>(
                 None => recipient,
             };
 
-            let note = Option::from(Note::from_parts(
-                recipient,
-                orchard::value::NoteValue::from_raw(note_value),
-                rho,
-                rseed,
-                note_version,
-            ))
-            .ok_or_else(|| SqliteClientError::CorruptedData("Invalid Orchard note.".to_string()))?;
+            let note = note_from_row(row, recipient)?;
 
             let received = ReceivedNote::from_parts(
                 note_id,

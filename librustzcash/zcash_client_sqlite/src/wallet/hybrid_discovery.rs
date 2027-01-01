@@ -112,6 +112,48 @@ pub(crate) fn is_unplaced(
         .query_row([txid.as_ref()], |row| row.get(0))?)
 }
 
+/// See `WalletRead::unplaced_hybrid_notes`. Full transactions supply their own payloads.
+pub(crate) fn unplaced_notes(
+    conn: &rusqlite::Connection,
+    range: RangeInclusive<BlockHeight>,
+) -> Result<zcash_client_backend::data_api::UnplacedHybridNotes<AccountUuid>, SqliteClientError> {
+    let mut saved = conn.prepare_cached(
+        "SELECT t.txid, n.action_index, a.uuid, n.recipient_key_scope, n.switched_recipient,
+                n.value, n.rho, n.rseed, n.note_version, n.ephemeral_key, n.compact_ciphertext
+         FROM ironwood_received_notes n
+         JOIN transactions t ON t.id_tx = n.transaction_id
+         JOIN accounts a ON a.id = n.account_id
+         WHERE n.switched_recipient IS NOT NULL AND n.commitment_tree_position IS NULL
+           AND t.raw IS NULL AND (t.mined_height BETWEEN ?1 AND ?2
+             OR (t.mined_height IS NULL AND (IFNULL(t.expiry_height, 0) = 0 OR t.expiry_height >= ?1)))"
+    )?;
+    let mut rows = saved.query([u32::from(*range.start()), u32::from(*range.end())])?;
+    let mut notes = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let (scope, note) = super::orchard::unplaced_note(row)?;
+        let encryption = row
+            .get::<_, Option<[u8; 32]>>("ephemeral_key")?
+            .zip(row.get("compact_ciphertext")?)
+            .map(|(ephemeral_key, compact_ciphertext)| {
+                zcash_client_backend::wallet::CompactEncryptionFields {
+                    ephemeral_key,
+                    compact_ciphertext,
+                }
+            });
+        let saved = zcash_client_backend::data_api::UnplacedHybridNote {
+            account: AccountUuid(row.get(2)?),
+            scope,
+            note,
+            encryption,
+        };
+        notes
+            .entry(TxId::from_bytes(row.get(0)?))
+            .or_insert_with(HashMap::new)
+            .insert(row.get(1)?, saved);
+    }
+    Ok(notes)
+}
+
 /// See `WalletRead::unplaced_hybrid_transactions`.
 pub(crate) fn unplaced_transactions<P: consensus::Parameters>(
     conn: &rusqlite::Connection,

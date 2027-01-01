@@ -59,6 +59,7 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
         block: &CompactBlock,
         windows: &mut [(A, crate::pq_shielded::hybrid_ironwood::Trials)],
         discovered: &mut HashMap<A, u32>,
+        unplaced: &crate::data_api::UnplacedHybridNotes<A>,
     ) -> Result<(), ScanError> {
         use orchard::{bundle::opaque_payloads::OpaquePayload, note::Rho};
         use zcash_keys::hybrid::delivery::CompactCandidate;
@@ -74,6 +75,30 @@ impl<A: Copy + Eq + Hash + Send + 'static> BatchRunners<super::AccountKeyTag<A>,
                 index,
             };
             for (index, action) in scan_ironwood(block, tx)?.outputs().enumerate() {
+                // Keep a verified match after a rewind even if a supplied payload
+                // fails to decrypt. Still try the payload below so a valid one can
+                // advance the address window and replace this fallback.
+                if let Some(saved) = unplaced.get(&txid).and_then(|notes| notes.get(&index))
+                    && windows.iter().any(|(id, _)| *id == saved.account)
+                    // Memo recovery needs the original key and ciphertext prefix.
+                    && saved.encryption.is_none_or(|fields| {
+                        action.ephemeral_key == fields.ephemeral_key
+                            && action.ciphertext == fields.compact_ciphertext
+                    })
+                    && action.cmx().map_err(|_| invalid(index))?
+                        == orchard::note::ExtractedNoteCommitment::from(saved.note.commitment())
+                    && Rho::from_nf_old(action.nf().map_err(|_| invalid(index))?) == saved.note.rho()
+                {
+                    self.delivered.entry(txid).or_default().insert(
+                        index,
+                        DecryptedOutput {
+                            ivk_tag: (saved.account, saved.scope, true),
+                            recipient: saved.note.recipient(),
+                            note: saved.note,
+                            memo: (),
+                        },
+                    );
+                }
                 if action.opaque_payload.is_empty() {
                     continue;
                 }

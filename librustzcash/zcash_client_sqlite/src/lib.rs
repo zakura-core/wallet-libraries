@@ -2260,6 +2260,14 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
     }
 
     #[cfg(feature = "orchard")]
+    fn unplaced_hybrid_notes(
+        &self,
+        range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<zcash_client_backend::data_api::UnplacedHybridNotes<AccountUuid>, Self::Error> {
+        wallet::hybrid_discovery::unplaced_notes(self.conn.borrow(), range)
+    }
+
+    #[cfg(feature = "orchard")]
     fn unplaced_hybrid_transactions(
         &self,
         range: core::ops::RangeInclusive<BlockHeight>,

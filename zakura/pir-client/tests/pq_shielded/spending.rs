@@ -1,10 +1,10 @@
 //! Payments from a wallet that relies on searches by tag.
 use super::{
     hybrid::{
-        self, NETWORK, Payment, blocks, mixed_payment, ordinary_blocks, payment_pair,
+        self, Delivery, NETWORK, Payment, blocks, mixed_payment, ordinary_blocks, payment_pair,
         scan_without_payloads, store_tree,
     },
-    progress::{answer, empty_block, found, queue, resume, search},
+    progress::{add_account, answer, empty_block, found, mine_payment, queue, resume, search},
     *,
 };
 use zcash_client_backend::{
@@ -430,4 +430,85 @@ fn change_of_a_tagged_payment_that_is_mined_after_a_switch_to_scanning_can_be_sp
     let next = db.get_transaction(id).unwrap().unwrap();
     // It continues the channel, so it has the next counter.
     assert_eq!(delivered(&next), (1, false));
+}
+
+fn untagged_pair(st: &mut Wallet) -> Transaction {
+    let (_, tx) = mine_payment(st, 1, [(0, 50_000, Delivery::Untagged); 2]);
+    let height = st.latest_cached_block().unwrap().height();
+    st.scan_cached_blocks(height, 1);
+    assert!(
+        st.wallet()
+            .db()
+            .get_transaction(tx.txid())
+            .unwrap()
+            .is_none()
+    );
+    tx
+}
+
+fn first_position(st: &Wallet, receipt: &Transaction) -> Option<u32> {
+    st.wallet()
+        .conn()
+        .query_row(
+            "SELECT n.commitment_tree_position FROM ironwood_received_notes n
+             JOIN transactions t ON t.id_tx = n.transaction_id
+             WHERE t.txid = ?1 AND n.action_index = 0",
+            [receipt.txid().as_ref()],
+            |row| row.get::<_, Option<u32>>(0),
+        )
+        .unwrap()
+}
+
+fn spend_recovered_pair(st: &mut Wallet) {
+    let account = st.test_account().unwrap().id();
+    let total = |st: &Wallet| {
+        let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
+        u64::from(
+            summary.account_balances()[&account]
+                .switched_ironwood_balance()
+                .total(),
+        )
+    };
+    assert_eq!(total(st), 100_000);
+    let network = *st.network();
+    let spending = keys(st);
+    let proposal = propose_with_a_pair(st);
+    let tree = store_tree(st);
+    let history = history(st);
+    let db = st.wallet_mut().db_mut();
+    let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
+    let sent = db.get_transaction(id).unwrap().unwrap();
+    let (height, prior) = mine(st, &sent);
+    search_last(st, 1, &prior);
+    assert_eq!(st.wallet().db().get_tx_height(id).unwrap(), Some(height));
+    assert_eq!(total(st), 0);
+}
+
+#[test]
+fn untagged_notes_can_be_spent_after_an_account_import() {
+    let mut st = funded(TestDbFactory::default());
+    let before = st.latest_cached_block().unwrap().chain_state().clone();
+    let receipt = untagged_pair(&mut st);
+    assert_eq!(first_position(&st, &receipt), Some(0));
+    add_account(&mut st, 1, &before);
+    assert_eq!(first_position(&st, &receipt), None);
+    search_last(&mut st, 1, &before);
+    spend_recovered_pair(&mut st);
+}
+
+#[test]
+fn untagged_notes_can_be_spent_at_new_positions_after_a_reorg() {
+    let mut st = funded(TestDbFactory::default());
+    let before = st.latest_cached_block().unwrap().chain_state().clone();
+    let receipt = untagged_pair(&mut st);
+    assert_eq!(first_position(&st, &receipt), Some(0));
+    st.truncate_to_height(before.block_height());
+    assert_eq!(first_position(&st, &receipt), None);
+    // Two unrelated outputs now precede the same transaction on the replacement chain.
+    mine_payment(&mut st, 2, [(1, 50_000, Delivery::Untagged); 2]);
+    let (height, _) = st.generate_next_block_from_tx(1, &receipt);
+    st.wallet_mut().update_chain_tip(height).unwrap();
+    search_last(&mut st, 2, &before);
+    assert_eq!(first_position(&st, &receipt), Some(2));
+    spend_recovered_pair(&mut st);
 }

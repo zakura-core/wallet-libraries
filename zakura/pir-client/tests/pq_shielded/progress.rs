@@ -20,7 +20,7 @@ use zcash_client_backend::{
         BlockLink, DiscoveryAnswer, DiscoverySession, SupplementalPayloadError, ViewingKey,
         enhance_public,
     },
-    proto::compact_formats::CompactBlock,
+    proto::compact_formats::{CompactBlock, CompactIronwoodJoinSplit},
 };
 use zcash_client_sqlite::AccountUuid;
 use zcash_primitives::{block::BlockHash, transaction::Transaction};
@@ -771,7 +771,7 @@ fn an_earlier_block_stays_open_until_a_later_address_is_known() {
 }
 
 /// Adds the next account of the seed, which starts after `prior`. It is the one at `index`.
-fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> AccountUuid {
+pub(super) fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> AccountUuid {
     let seed = SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
     let birthday = AccountBirthday::from_parts(prior.clone(), None);
     let key = account_keys(st, index).payment_viewing_key().unwrap();
@@ -783,7 +783,11 @@ fn add_account(st: &mut Wallet, index: usize, prior: &chain::ChainState) -> Acco
 
 /// Mines a payment of two values, each to an account and with a tag or not. The `seed` also says
 /// which address of the accounts it goes to.
-fn mine_payment(st: &mut Wallet, seed: u8, to: [(usize, u64, Delivery); 2]) -> (TxId, Transaction) {
+pub(super) fn mine_payment(
+    st: &mut Wallet,
+    seed: u8,
+    to: [(usize, u64, Delivery); 2],
+) -> (TxId, Transaction) {
     let addresses = to.map(|(account, ..)| {
         ViewingKey::new(account_keys(st, account).payment_viewing_key().unwrap())
             .receiver_at(u32::from(seed), zip32::Scope::External)
@@ -832,10 +836,8 @@ async fn accounts_imported_after_a_switch_get_their_payments_and_the_others_keep
     import_after_switches(110, false).await;
 }
 
-/// The note comes back with the next full scan. Until then, the balance lacks it.
+/// The wallet must place the old note again even without its full transaction or a tag.
 #[tokio::test]
-#[ignore = "an import rolls back the newest blocks, and a search by tag can't find a payment \
-            without a tag in them again if the wallet did not save its transaction"]
 async fn an_import_while_searching_by_tag_keeps_a_new_payment_without_a_tag() {
     import_after_switches(0, false).await;
 }
@@ -895,6 +897,9 @@ async fn import_after_switches(blocks_on_top: usize, saves: bool) {
     let second = add_account(&mut st, 2, &start);
     let count = sync_by_tag(&mut st, &start);
     assert_eq!(held(&st, old), [10_000, 20_000]);
+    let summary = st.wallet().get_wallet_summary(MIN).unwrap().unwrap();
+    let balance = summary.account_balances()[&old].switched_ironwood_balance();
+    assert_eq!(u64::from(balance.total()), 30_000);
     // Only a full scan shows the payment without a tag.
     assert_eq!(held(&st, second), [30_000]);
 
@@ -909,4 +914,48 @@ async fn import_after_switches(blocks_on_top: usize, saves: bool) {
     assert_eq!(held(&st, old), [10_000, 20_000]);
     assert_eq!(held(&st, second), [30_000, 40_000]);
     assert_eq!(held(&st, third), [50_000, 60_000]);
+}
+
+#[test]
+fn a_rescan_only_places_saved_notes_that_match_the_compact_outputs() {
+    // The transaction ID stays the same. Only the second note still matches.
+    let check = |change: fn(&mut CompactIronwoodJoinSplit)| {
+        assert_eq!(rescan_with_change(change), [20_000]);
+    };
+    check(|split| split.outputs[0].cmx = split.outputs[1].cmx.clone());
+    check(|split| split.nullifiers[0] = vec![9; 32]);
+    check(|split| split.outputs[0].ephemeral_key[0] ^= 1);
+    check(|split| split.outputs[0].ciphertext[0] ^= 1);
+}
+
+#[test]
+fn an_unreadable_payload_does_not_hide_a_saved_note() {
+    let notes = rescan_with_change(|split| split.outputs[0].opaque_payload = vec![0; 1_690]);
+    assert_eq!(notes, [10_000, 20_000]);
+}
+
+fn rescan_with_change(change: impl FnOnce(&mut CompactIronwoodJoinSplit)) -> Vec<u64> {
+    let mut st = wallet();
+    st.generate_and_scan_empty_blocks(3);
+    let start = st.latest_cached_block().unwrap().chain_state().clone();
+    let height = start.block_height() + 1;
+    let old = add_account(&mut st, 1, &start);
+    mine_payment(
+        &mut st,
+        1,
+        [
+            (1, 10_000, Delivery::Untagged),
+            (1, 20_000, Delivery::Untagged),
+        ],
+    );
+    st.scan_cached_blocks(height, 1);
+    assert_eq!(held(&st, old), [10_000, 20_000]);
+
+    add_account(&mut st, 2, &start);
+    assert!(held(&st, old).is_empty());
+    let mut source = ordinary_blocks(&st, height, 1);
+    change(&mut source.0[0].vtx[0].ironwood_join_splits[0]);
+    let params = *st.network();
+    chain::scan_cached_blocks(&params, &source, st.wallet_mut(), height, &start, 1).unwrap();
+    held(&st, old)
 }

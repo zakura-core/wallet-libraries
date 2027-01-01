@@ -14,6 +14,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- Importing an account while searching by tag keeps previously scanned untagged payments
+  even if the wallet did not download their full transactions.
+
 - A wallet that finds its payments by tag no longer keeps spent change in its balance when the change
   has no tag and shows up only in a downloaded transaction. The wallet reads its block again, with the
   other scanned blocks of the same 1,000 heights, and can then also spend the change.
