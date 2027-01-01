@@ -57,6 +57,9 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A restored wallet with Private queries on shows whom it paid after NU9, and with what memo, also
+  when the account's switched key sent the payment.
+
 - A payment to a one-time address that a JoinSplit made, as swaps will after NU9, is no longer
   refused or marked as disputed when the wallet has the whole transaction.
 
