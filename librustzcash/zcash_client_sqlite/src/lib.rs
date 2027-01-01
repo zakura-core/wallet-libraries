@@ -1787,43 +1787,6 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         account: AccountUuid,
         count: u32,
     ) -> Result<(), Self::Error> {
-        self.save_hybrid_addresses(account, count, true)
-    }
-
-    fn reserve_hybrid_addresses(
-        &mut self,
-        account: AccountUuid,
-        count: u32,
-    ) -> Result<(), Self::Error> {
-        self.save_hybrid_addresses(account, count, false)
-    }
-
-    fn claim_hybrid_address(
-        &mut self,
-        account: AccountUuid,
-        index: u32,
-        pir_discovery: bool,
-    ) -> Result<bool, Self::Error> {
-        // An existing row keeps its kind, and the query returns that kind.
-        Ok(self.conn.borrow().query_row(
-            "INSERT INTO hybrid_issued_addresses (account_id, address_index, pir_discovery)
-             VALUES ((SELECT id FROM accounts WHERE uuid = ?1), ?2, ?3)
-             ON CONFLICT (account_id, address_index) DO UPDATE SET pir_discovery = pir_discovery
-             RETURNING pir_discovery = ?3",
-            rusqlite::params![account.0, index, pir_discovery],
-            |row| row.get(0),
-        )?)
-    }
-}
-
-#[cfg(feature = "orchard")]
-impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
-    fn save_hybrid_addresses(
-        &self,
-        account: AccountUuid,
-        count: u32,
-        restoring: bool,
-    ) -> Result<(), SqliteClientError> {
         wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
             let raised = conn.execute(
                 "UPDATE switched_ironwood_keys SET hybrid_address_count = ?2
@@ -1832,18 +1795,8 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
                 rusqlite::params![account.0, count],
             )?;
             if raised == 1 {
-                if restoring {
-                    wallet::hybrid_discovery::reopen_restored_addresses(conn, count)?;
-                }
-                // A note can be spent once every block above it is read. These hold the newest
-                // notes, so they must not wait for the rest of a restore. Each raise reads them
-                // again, so an app that needs many addresses should raise the count once.
-                return wallet::scanning::rescan_above_unread_block(
-                    conn,
-                    &self.params,
-                    None,
-                    ScanPriority::ChainTip,
-                );
+                wallet::hybrid_discovery::reopen_restored_addresses(conn, count)?;
+                return self.rescan_for_new_addresses(conn);
             }
             let known: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM switched_ironwood_keys
@@ -1859,10 +1812,48 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             Ok(())
         })
     }
+
+    fn issue_hybrid_address(&mut self, account: AccountUuid) -> Result<u32, Self::Error> {
+        use rusqlite::OptionalExtension;
+
+        wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
+            // One statement reads and raises the count, so no other connection gets this index.
+            let index = conn
+                .query_row(
+                    "UPDATE switched_ironwood_keys SET hybrid_address_count = hybrid_address_count + 1
+                     WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)
+                     RETURNING hybrid_address_count - 1",
+                    [account.0],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    SqliteClientError::CorruptedData("Missing switched account".into())
+                })?;
+            self.rescan_for_new_addresses(conn)?;
+            Ok(index)
+        })
+    }
 }
 
 #[cfg(feature = "orchard")]
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// Reads the newest blocks again after the wallet got more addresses to look for.
+    fn rescan_for_new_addresses(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<(), SqliteClientError> {
+        // A note can be spent once every block above it is read. These hold the newest notes, so
+        // they must not wait for the rest of a restore. Each raise of the count reads them again,
+        // so an app that restores many addresses should raise it once.
+        wallet::scanning::rescan_above_unread_block(
+            conn,
+            &self.params,
+            None,
+            ScanPriority::ChainTip,
+        )
+    }
+
     /// The first block that can have hybrid payments of an account, and the tip. `None` before
     /// the wallet has scanned every block, or without NU9.
     fn scanned_hybrid_blocks(

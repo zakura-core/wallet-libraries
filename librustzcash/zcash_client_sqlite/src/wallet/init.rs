@@ -1010,7 +1010,6 @@ mod tests {
             db::TABLE_BLOCKS,
             db::TABLE_HYBRID_COMPACT,
             db::TABLE_HYBRID_DISCOVERED,
-            db::TABLE_HYBRID_ISSUED,
             db::TABLE_HYBRID_SCANNED,
             db::TABLE_IRONWOOD_ENHANCE_DISCOVERY_QUEUE,
             db::TABLE_IRONWOOD_ENHANCE_METADATA_QUEUE,

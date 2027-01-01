@@ -257,7 +257,6 @@ mod tests {
             "pq_transparent_transactions",
             "hybrid_compact_transactions",
             "hybrid_discovered_blocks",
-            "hybrid_issued_addresses",
             "hybrid_scanned_blocks",
             "ironwood_journal_coverage",
             "ironwood_nullifier_scan_blocks",

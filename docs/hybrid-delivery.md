@@ -147,18 +147,21 @@ last, also if the app issues one later: a restore can find many addresses, and w
 newest blocks as many times. Watch-list positions are local to a wallet and never enter the
 key schedule. Channel and change counters remain 64-bit integers.
 
-Use `WalletHistory::issue_address` to save the highest issued index plus one in the
-wallet before sharing the address. A payment at index 9 opens index 10, but a
-rollback can erase that payment. The saved count survives and the scanner loads
+`WalletHistory::issue_address` gives out the next unused index, and saves the highest issued
+index plus one in the wallet before it returns the address. A payment at index 9 opens
+index 10, but a rollback can erase that payment. The saved count survives and the scanner loads
 it on restart. Back it up separately from the seed. On a fresh database, call
 `retain_hybrid_addresses` with that count or a trusted larger bound before
 replay. Standalone trackers use `watch_addresses` and the in-memory test wallet
 uses `restore_addresses`. Full scans try every output against watched addresses
 only. The seed alone cannot recover gaps beyond the discovery window.
 
-`issue_address` also saves which kind of address it gave out at each index, and refuses the other
-kind there. It can't know the kind of an address from before this record, or from another copy of
-the wallet.
+Both kinds of address below take their index from this one count, so a wallet never gives out one
+index as both. Whoever sees both kinds at one index can link them. Keep an address to show it again,
+since each call uses up an index. After a restore without the saved count, or in another copy of the
+wallet, an index that was given out but never paid can be given out again, also as the other kind.
+So can a paid one until such a restore has found its payment: finish the restore before giving out an
+address.
 
 The address at `(s, j)` is the Ironwood address of the payment viewing key at diversifier index
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:

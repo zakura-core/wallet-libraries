@@ -152,16 +152,16 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
         self.by_tag
     }
 
-    /// Persist the issued range before returning the receiver to the caller.
+    /// Give out a new address, at the next index that the wallet has not used yet.
     ///
     /// The address asks senders for tags only in a history from [`Self::restore_for_discovery`].
-    /// Refuses an index that the wallet already issued as the other kind of address, because
-    /// whoever sees both can link them. After a change of kind, issue a new index.
+    /// Both kinds take their index from one saved count, because whoever sees both kinds at one
+    /// index can link them. Keep the address to show it again. Each call uses up an index, and a
+    /// wallet restored from its seed alone looks only a few unpaid addresses ahead.
     pub fn issue_address<D: HybridAddressStore<AccountId = A>>(
         &self,
         db: &mut D,
         account: A,
-        index: u32,
     ) -> Result<Address, Error<D::Error>> {
         let tracker = self
             .tracker(account)
@@ -174,19 +174,7 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
         {
             return Err(Error::Invalid("The account key changed"));
         }
-        let count = index
-            .checked_add(1)
-            .ok_or(Error::Invalid("Address index too large"))?;
-        if !db
-            .claim_hybrid_address(account, index, self.by_tag)
-            .map_err(Error::Wallet)?
-        {
-            return Err(Error::Invalid(
-                "This address was already issued as the other kind",
-            ));
-        }
-        db.reserve_hybrid_addresses(account, count)
-            .map_err(Error::Wallet)?;
+        let index = db.issue_hybrid_address(account).map_err(Error::Wallet)?;
         let address = tracker.viewing_key().receiver_at(index, Scope::External);
         Ok(address.with_pir_discovery(self.by_tag))
     }
