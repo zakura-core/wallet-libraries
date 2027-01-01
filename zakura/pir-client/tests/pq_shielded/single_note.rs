@@ -224,12 +224,19 @@ fn store_path_with_frontier(st: &mut Wallet, pool: Pool) -> (TreeState, Recovery
                             a.ciphertext[..].try_into().unwrap(),
                         )
                     })),
-                    Pool::Ironwood => leaves.extend(tx.ironwood_outputs().map(|a| {
-                        Leaf::ironwood(
-                            a.cmx[..].try_into().unwrap(),
-                            a.nullifier[..].try_into().unwrap(),
+                    Pool::Ironwood => leaves.extend(
+                        tx.validated_ironwood(
+                            zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
                         )
-                    })),
+                        .unwrap()
+                        .outputs()
+                        .map(|a| {
+                            Leaf::ironwood(
+                                a.cmx[..].try_into().unwrap(),
+                                a.nullifier[..].try_into().unwrap(),
+                            )
+                        }),
+                    ),
                 }
             }
             Ok(())

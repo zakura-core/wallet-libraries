@@ -9,7 +9,10 @@ use zcash_client_backend::{
         IronwoodEnhanceDiscoveryFailure, IronwoodEnhanceDiscoveryFailureReason,
         IronwoodEnhanceDiscoveryRequest, IronwoodEnhanceDiscoveryResult, is_ironwood_pir_candidate,
     },
-    proto::compact_formats::{CompactBlock, CompactTx},
+    proto::{
+        compact_formats::CompactBlock,
+        ironwood::{IronwoodProjection, ValidatedIronwood},
+    },
     wallet::{IronwoodEnhanceCandidate, IronwoodEnhancementPlan},
 };
 use zcash_primitives::block::BlockHash;
@@ -212,19 +215,19 @@ pub(crate) fn rebuild(
     let mut transactions = HashMap::new();
     let mut previous_index = None;
     for compact_tx in &block.vtx {
-        if compact_tx
-            .validate_ironwood(block.ironwood_opaque_payloads_included, false)
-            .is_err()
-            || compact_tx.txid.len() != 32
+        let Ok(view) = compact_tx.validated_ironwood(IronwoodProjection::for_block(block)) else {
+            return Ok(Rejected);
+        };
+        if compact_tx.txid.len() != 32
             || transactions
-                .insert(compact_tx.txid.as_slice(), (position, compact_tx))
+                .insert(compact_tx.txid.as_slice(), (position, view))
                 .is_some()
             || previous_index.is_some_and(|index| index >= compact_tx.index)
         {
             return Ok(Rejected);
         }
         previous_index = Some(compact_tx.index);
-        position += u32::try_from(compact_tx.ironwood_output_count()).expect("checked total");
+        position += u32::try_from(view.output_count()).expect("checked total");
     }
 
     let mut metadata_plans = vec![];
@@ -252,7 +255,7 @@ pub(crate) fn rebuild(
             // Every action position covers every outgoing candidate, so ownership is checked
             // before mixed transactions discard their candidates. A locally contradictory
             // reconstruction must not change routing to LWD.
-            for index in 0..compact_tx.ironwood_output_count() {
+            for index in 0..compact_tx.output_count() {
                 if outgoing_position_owned_by_other(
                     conn,
                     tx_ref,
@@ -261,8 +264,8 @@ pub(crate) fn rebuild(
                     return Ok(Rejected);
                 }
             }
-            if compact_tx.ironwood_output_count() != 0 {
-                metadata_plans.push((tx_ref, *position, is_ironwood_pir_candidate(compact_tx)));
+            if compact_tx.output_count() != 0 {
+                metadata_plans.push((tx_ref, *position, is_ironwood_pir_candidate(*compact_tx)));
             }
         }
         let reason = match reconstructed {
@@ -272,7 +275,7 @@ pub(crate) fn rebuild(
                 NoFundingAccounts
             }
             Some((_, compact_tx, reconstructed))
-                if !needs_outgoing && compact_tx.ironwood_output_count() != 0 =>
+                if !needs_outgoing && compact_tx.output_count() != 0 =>
             {
                 received_context_plans.push((tx_ref, reconstructed.received_context));
                 metadata_rebuilt += 1;
@@ -370,10 +373,10 @@ fn candidates(
     tx_ref: TxRef,
     expected_index: u64,
     position: u32,
-    compact_tx: &CompactTx,
+    compact_tx: &ValidatedIronwood<'_>,
     funding: &[(AccountUuid, [u8; 32])],
 ) -> Result<Option<ReconstructedCandidates>, SqliteClientError> {
-    if expected_index != compact_tx.index {
+    if expected_index != compact_tx.transaction().index {
         return Ok(None);
     }
     let accounts = funding
@@ -393,7 +396,7 @@ fn candidates(
         })?
         .collect::<Result<HashMap<_, _>, _>>()?;
     if received.iter().any(|(index, (pos, _))| {
-        *index as usize >= compact_tx.ironwood_output_count()
+        *index as usize >= compact_tx.output_count()
             || *pos != Some(u64::from(position) + u64::from(*index))
     }) {
         return Ok(None);
@@ -401,13 +404,13 @@ fn candidates(
     let mut candidates = vec![];
     let mut received_context = vec![];
     let mut nullifiers = HashSet::new();
-    for nf in compact_tx.ironwood_nullifiers() {
+    for nf in compact_tx.nullifiers() {
         let Ok(bytes) = <[u8; 32]>::try_from(nf) else {
             return Ok(None);
         };
         nullifiers.insert(bytes);
     }
-    for (index, raw) in compact_tx.ironwood_outputs().enumerate() {
+    for (index, raw) in compact_tx.outputs().enumerate() {
         let Ok(action) = CompactAction::try_from(raw) else {
             return Ok(None);
         };

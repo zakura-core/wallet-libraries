@@ -112,17 +112,13 @@ pub enum IronwoodEnhanceDiscoveryResult {
 ///
 /// Empty transparent lists are not proof of absence; PIR record flags may still require LWD.
 /// The compact source must include all shielded pools, not filter to Ironwood.
-pub fn is_ironwood_pir_candidate(tx: &CompactTx) -> bool {
-    tx.ironwood_output_count() > 0
-        && tx.validate_ironwood_scan(false).is_ok()
+pub fn is_ironwood_pir_candidate(ironwood: crate::proto::ironwood::ValidatedIronwood<'_>) -> bool {
+    let tx = ironwood.transaction();
+    ironwood.is_payment()
         && tx.spends.is_empty()
         && tx.outputs.is_empty()
         && tx.actions.is_empty()
         && tx.orchard_spend_nullifiers.is_empty()
-        && tx
-            .ironwood_join_splits
-            .iter()
-            .all(|record| record.nullifiers.len() == record.outputs.len())
         && tx.vin.is_empty()
         && tx.vout.is_empty()
 }

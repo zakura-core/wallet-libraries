@@ -17,6 +17,8 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- `CompactTx::validated_ironwood` returns the checked view for iterating Ironwood outputs, counting leaves, and identifying payments. Select `IronwoodProjection` explicitly for compact blocks, full payloads, nullifiers, or locally supplemented scans.
+
 - A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
   instead of 20 in two. The number of proofs is public, so a second one showed that the account held
   more than 10. More notes take more transactions, which `plan_key_switches` lists, and so do those

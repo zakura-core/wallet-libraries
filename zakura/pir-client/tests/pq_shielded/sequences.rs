@@ -345,7 +345,13 @@ impl Chain {
             .orchard()
             .iter()
             .for_each(|note| assert!(orchard.append(*note)));
-        for action in compact.vtx.iter().flat_map(|tx| tx.ironwood_outputs()) {
+        for action in compact.vtx.iter().flat_map(|tx| {
+            tx.validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs()
+        }) {
             assert!(ironwood.append(MerkleHashOrchard::from_cmx(&action.cmx().unwrap())));
         }
         compact.chain_metadata = Some(ChainMetadata {
