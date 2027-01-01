@@ -184,3 +184,72 @@ fn a_one_time_spend_adding_dust_to_the_fee_keeps_its_marker() {
     );
     assert_eq!(balance.fee_required(), Zatoshis::const_from_u64(10_100));
 }
+
+/// Extracting a PCZT that says it spends a one-time note checks the built transaction for
+/// the marker. An ordinary spend may go without one, so it extracts as it is and is
+/// refused once it says so.
+#[cfg(feature = "pczt-tests")]
+#[test]
+fn extracting_a_one_time_spend_without_its_marker_is_refused() {
+    let mut st = ironwood_wallet();
+    let account = st.test_account().cloned().unwrap();
+    let ordinary = parent(&st);
+    pay(&mut st, &ordinary, 2_000_000);
+    st.generate_and_scan_empty_blocks(2);
+
+    let strategy = SingleOutputChangeStrategy::<TestDb>::new(
+        StandardFeeRule::Zip317,
+        None,
+        zcash_protocol::ShieldedPool::Orchard,
+        DustOutputPolicy::default(),
+    );
+    let to = payment(&unified(foreign_receiver()), 1_990_000, None);
+    let proposal = st
+        .propose_transfer(
+            account.id(),
+            &GreedyInputSelector::new(),
+            &strategy,
+            zip321::TransactionRequest::new(vec![to]).unwrap(),
+            ConfirmationsPolicy::MIN,
+        )
+        .unwrap();
+    // The same spend with its zero-value change dropped still balances.
+    let step = &proposal.steps()[0];
+    let proposal = Proposal::single_step(
+        step.transaction_request().clone(),
+        step.payment_pools().clone(),
+        vec![],
+        step.shielded_inputs().cloned(),
+        step.anchor_height().unwrap(),
+        TransactionBalance::new(vec![], step.balance().fee_required()).unwrap(),
+        *proposal.fee_rule(),
+        proposal.min_target_height(),
+        proposal.confirmations_policy(),
+        false,
+        true,
+    )
+    .unwrap();
+    let pczt = st
+        .create_pczt_from_proposal::<Infallible, _, Infallible>(
+            account.id(),
+            OvkPolicy::Sender,
+            &proposal,
+            None,
+        )
+        .unwrap();
+    let flag = "zcash_client_backend:spends_one_time";
+    assert!(!pczt.global().proprietary().contains_key(flag));
+    let unflagged = super::scanning::sign_and_prove(pczt, account.usk());
+    let flagged = pczt::roles::updater::Updater::new(unflagged.clone())
+        .update_global_with(|mut global| global.set_proprietary(flag.into(), vec![]))
+        .finish();
+
+    let refused = st.extract_and_store_transaction_from_pczt(flagged);
+    assert!(
+        matches!(refused, Err(Error::OneTimeSpendWithoutMarker)),
+        "{refused:?}"
+    );
+    // Only the flag differs, and the refusal stored nothing that blocks the same spend.
+    st.extract_and_store_transaction_from_pczt(unflagged)
+        .unwrap();
+}
