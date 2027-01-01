@@ -666,3 +666,71 @@ fn stale_revision_mid_pass_stops_behind_without_refreshing_the_map() {
         "stale revision must not trigger a mid-pass map refresh"
     );
 }
+
+/// A block that arrives during the pass replaces the newest filter, whose URL
+/// names only its shard. Discovery already holds the one its map names. If the
+/// block arrives before that read, it stops before any private retrieval.
+#[test]
+fn a_block_during_the_pass_does_not_stop_discovery() {
+    use zakura_pir_client::transparent::{BoxError, FilterSource};
+
+    struct TailReplaced {
+        inner: HttpFilterSource,
+        tail_shard_id: u64,
+        replaced: bool,
+    }
+
+    impl FilterSource for TailReplaced {
+        fn shard_map(&mut self) -> Result<(Vec<u8>, u64), BoxError> {
+            self.inner.shard_map()
+        }
+        fn filter(&mut self, shard_id: u64) -> Result<(Vec<u8>, u64), BoxError> {
+            let (mut bytes, cost) = self.inner.filter(shard_id)?;
+            if shard_id == self.tail_shard_id {
+                if self.replaced {
+                    bytes.push(0);
+                }
+            } else {
+                self.replaced = true;
+            }
+            Ok((bytes, cost))
+        }
+    }
+
+    let _heavy = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let publication = Publication::start();
+    let options = HttpOptions {
+        timeout: Duration::from_secs(60),
+        ..HttpOptions::default()
+    };
+    let mut seen = 0;
+    for (replaced, active, outcome) in [
+        (false, vec![0, 1], Outcome::Complete),
+        (true, vec![], Outcome::Behind),
+    ] {
+        let mut filters = TailReplaced {
+            inner: HttpFilterSource::new(&publication.url, &options).unwrap(),
+            tail_shard_id: publication.map.shards.last().unwrap().shard_id,
+            replaced,
+        };
+        let mut transport = HttpShardTransport::new(&publication.url, &options).unwrap();
+        let discovery = discover_active_addresses(
+            &[candidate(PAID_SEALED), candidate(PAID_TAIL)],
+            H0,
+            END,
+            &LIMITS,
+            &mut filters,
+            &mut transport,
+        )
+        .unwrap();
+        assert_eq!(
+            (discovery.active, discovery.progress.outcome),
+            (active, outcome)
+        );
+        let queried = publication
+            .take_requests(&mut seen)
+            .iter()
+            .any(|request| request.method == "POST");
+        assert_eq!(queried, !replaced);
+    }
+}
