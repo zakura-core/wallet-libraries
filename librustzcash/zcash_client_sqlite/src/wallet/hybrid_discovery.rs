@@ -155,38 +155,28 @@ pub(crate) fn queue<P: consensus::Parameters>(
         )?
         .query_map(range, |row| row.get(0))?
         .collect::<Result<BTreeSet<u32>, _>>()?;
-    // Pad every stored block due for another read. Otherwise the extra requests
-    // alone would reveal whether the answer contained a payment in that block.
-    let mut padded: BTreeSet<_> = heights.iter().map(|&h| around(h.into())).collect();
     let outputs = answer.payloads().outputs();
     for output in outputs.filter(|output| (first..=last).contains(&output.height)) {
         // A payment in a block that was searched before can belong to a channel that is new.
-        let bucket = around(output.height);
-        if !padded.contains(&bucket)
+        if !heights.contains(&output.height.into())
             && block_is_stored(conn, output.height)?
             && !is_stored(conn, output)?
         {
-            padded.insert(bucket);
+            let [start, end] = around(output.height);
+            let near = [start.max(range[0]), end.min(range[1])];
+            let mut stored =
+                conn.prepare_cached("SELECT height FROM blocks WHERE height BETWEEN ?1 AND ?2")?;
+            for height in stored.query_map(near, |row| row.get(0))? {
+                heights.insert(height?);
+            }
         }
     }
-    let mut stored = conn.prepare_cached(
-        "SELECT height FROM hybrid_discovered_blocks WHERE height BETWEEN ?1 AND ?2",
-    )?;
-    for bucket in padded {
-        for height in stored.query_map(bucket, |row| row.get(0))? {
-            heights.insert(height?);
-        }
-    }
-    for queued in runs(&heights.into_iter().collect::<Vec<_>>()) {
-        // Blocks outside this answer are cover traffic. Keep their progress.
+    for range in runs(&heights.into_iter().collect::<Vec<_>>()) {
         conn.execute(
             "DELETE FROM hybrid_discovered_blocks WHERE height >= ?1 AND height < ?2",
-            [
-                u32::from(queued.start).max(range[0]),
-                u32::from(queued.end).min(range[1].saturating_add(1)),
-            ],
+            [u32::from(range.start), u32::from(range.end)],
         )?;
-        queue_rescan(conn, queued)?;
+        queue_rescan(conn, range)?;
     }
     // The rest of an earlier answer that the wallet did not finish. This one covers it too, but
     // takes over only if the wallet can't reach the end of the earlier one any more. The blocks

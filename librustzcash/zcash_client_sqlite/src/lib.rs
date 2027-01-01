@@ -4196,8 +4196,8 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             // The scan already tried this batch with all addresses that it found, except for the
             // payloads that it did not have. An earlier scan of those had fewer addresses.
             if expanded && let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
-                // A retry can include earlier blocks for privacy. An empty block has
-                // no missing payloads, even when the source omitted the payload flag.
+                // An empty block has no missing payloads, even when the source omitted the
+                // payload flag.
                 for block in blocks.iter().filter(|block| {
                     !block.payloads_covered() && !block.ironwood().commitments().is_empty()
                 }) {
