@@ -47,10 +47,8 @@ pub struct CompactBlock {
     /// information about the state of the chain as of this block
     #[prost(message, optional, tag = "8")]
     pub chain_metadata: ::core::option::Option<ChainMetadata>,
-    /// MUST be true on every block returned by `GetBlockRange` with
-    /// `PoolType.IRONWOOD_OPAQUE_PAYLOADS`, including heights with no matching
-    /// outputs. Servers MUST fail the request if coverage is incomplete.
-    /// False for all other requests, including nullifier streams.
+    /// True on every `GetBlockRange` block when `IRONWOOD_OPAQUE_PAYLOADS` is
+    /// requested; false otherwise.
     #[prost(bool, tag = "9")]
     pub ironwood_opaque_payloads_included: bool,
 }
@@ -126,50 +124,26 @@ pub struct CompactTx {
     /// evidence that the transaction has no PQ outputs.
     #[prost(message, repeated, tag = "11")]
     pub pq_vout: ::prost::alloc::vec::Vec<CompactPqTxOut>,
-    /// Unpaired Orchard spend nullifiers from v7 post-quantum shielded key
-    /// switches, in transaction order. Each entry is a 32-byte canonical
-    /// Orchard nullifier encoding.
-    ///
-    /// Unlike `actions`, these spends do not create Orchard note commitments.
-    /// Clients MUST mark matching notes spent without appending leaves to the
-    /// Orchard note commitment tree. Ordinary Orchard spends appear only in
-    /// `actions`.
-    ///
-    /// Included when `PoolType.ORCHARD` is selected (including default shielded
-    /// requests) and in `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`,
-    /// `GetBlockRangeNullifiers`, and `GetMempoolTx`, when
-    /// `LightdInfo.pqShieldedSupport` is true. Clients MUST check that flag
-    /// before treating an empty list as evidence that a transaction has no
-    /// unpaired Orchard spends. Pre-NU9 clients that ignore unknown fields
-    /// will silently miss these spends.
+    /// \[32\] Unpaired v7 Orchard spend nullifiers (key switches), in transaction
+    /// order. Populated when `LightdInfo.pqShieldedSupport` is true; does not
+    /// append note commitments.
     #[prost(bytes = "vec", repeated, tag = "12")]
     pub orchard_spend_nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// 1 for a selected v7 Hinoki bundle, including a payload-only or
-    /// nullifier-only projection. Zero for legacy, absent or filtered bundles.
-    #[prost(uint32, tag = "15")]
+    /// Ironwood bundle variant when selected (1 for v7 JoinSplits; 0 otherwise).
+    #[prost(uint32, tag = "13")]
     pub ironwood_bundle_variant: u32,
-    /// One entry per variant-1 JoinSplit in transaction order. Clients MUST
-    /// reject unknown variants, variant 1 without records, records under
-    /// variant 0, or a transaction mixing JoinSplits and ironwoodActions.
-    #[prost(message, repeated, tag = "16")]
+    /// v7 Ironwood variant-1 JoinSplits, in transaction order. Populated when
+    /// `LightdInfo.pqShieldedSupport` is true.
+    #[prost(message, repeated, tag = "14")]
     pub ironwood_join_splits: ::prost::alloc::vec::Vec<CompactIronwoodJoinSplit>,
 }
-/// One v7 Ironwood payment or key-switch record. Preserve wire order and
-/// padding within each record. Apply the following projections per record:
-/// - IRONWOOD (including the default shielded selection) includes every
-///    nullifier and compact output. Only outputs append commitment tree leaves.
-/// - IRONWOOD_OPAQUE_PAYLOADS adds opaquePayload to each output. Without
-///    IRONWOOD, omit nullifiers and all output fields except opaquePayload.
-/// - Nullifier RPCs return all nullifiers and omit outputs entirely.
-///
-/// For IRONWOOD scans (with or without payloads), clients MUST validate
-/// the input and output counts against the allowed v7 shapes and verify
-/// field lengths before advancing. Output i uses nullifier i of this record
-/// as rho. Restart indexing at zero for each record. Process every nullifier
-/// for spends, including those beyond the last output.
+/// A compact v7 Ironwood variant-1 JoinSplit record, preserving wire order.
+/// `IRONWOOD` populates `nullifiers` and compact `outputs`;
+/// `IRONWOOD_OPAQUE_PAYLOADS` populates `outputs\[*\].opaquePayload` (omitting
+/// other fields if `IRONWOOD` is not requested); nullifier RPCs omit `outputs`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactIronwoodJoinSplit {
-    /// 32 bytes each, canonical Ironwood encoding.
+    /// \[32\] Input note nullifiers.
     #[prost(bytes = "vec", repeated, tag = "1")]
     pub nullifiers: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
     #[prost(message, repeated, tag = "2")]
@@ -177,17 +151,16 @@ pub struct CompactIronwoodJoinSplit {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactIronwoodOutput {
-    /// 32-byte note commitment x-coordinate.
+    /// \[32\] Note commitment x-coordinate.
     #[prost(bytes = "vec", tag = "1")]
     pub cmx: ::prost::alloc::vec::Vec<u8>,
-    /// 32-byte ephemeral public key.
+    /// \[32\] Ephemeral public key.
     #[prost(bytes = "vec", tag = "2")]
     pub ephemeral_key: ::prost::alloc::vec::Vec<u8>,
-    /// First 52 bytes of encCiphertext.
+    /// \[52\] First 52 bytes of encCiphertext.
     #[prost(bytes = "vec", tag = "3")]
     pub ciphertext: ::prost::alloc::vec::Vec<u8>,
-    /// Exactly 1,690 bytes when requested, otherwise empty. Hybrid outputs
-    /// carry a 1,658-byte compact Kemeleon ciphertext and a 32-byte discovery tag.
+    /// \[1690\] Opaque payload when requested; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub opaque_payload: ::prost::alloc::vec::Vec<u8>,
 }
@@ -279,4 +252,7 @@ pub struct CompactOrchardAction {
     /// \[52\] The first 52 bytes of the encCiphertext field
     #[prost(bytes = "vec", tag = "4")]
     pub ciphertext: ::prost::alloc::vec::Vec<u8>,
+    /// Local acceleration hint for legacy actions.
+    #[prost(bytes = "vec", tag = "5")]
+    pub ephemeral_key_shifted: ::prost::alloc::vec::Vec<u8>,
 }
