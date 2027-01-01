@@ -49,6 +49,15 @@ pub(crate) fn truncate_before_unmine(
     conn: &rusqlite::Transaction,
     truncation_height: BlockHeight,
 ) -> Result<(), SqliteClientError> {
+    // A note of the switched key can be hybrid. A scan without payloads doesn't see it in a block
+    // that comes instead, and must not leave it at a place that may now be another note's. In a
+    // block that stays, the note is still at its place, and such a scan could not find it again.
+    conn.execute(
+        "UPDATE ironwood_received_notes SET commitment_tree_position = NULL
+         WHERE switched_recipient IS NOT NULL AND transaction_id IN
+             (SELECT id_tx FROM transactions WHERE mined_height > :height)",
+        named_params![":height": u32::from(truncation_height)],
+    )?;
     // Routing is durable policy, including while unmined. Preserve reconstruction
     // intent before dropping position claims: retained spend links may be replayed
     // without being newly inserted. Discovery derives its anchor from current mined
