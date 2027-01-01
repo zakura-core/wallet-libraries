@@ -112,13 +112,19 @@ pub enum IronwoodEnhanceDiscoveryResult {
 ///
 /// Empty transparent lists are not proof of absence; PIR record flags may still require LWD.
 /// The compact source must include all shielded pools, not filter to Ironwood.
-pub fn is_ironwood_pir_candidate(tx: &CompactTx) -> bool {
-    !tx.ironwood_actions.is_empty()
+pub fn is_ironwood_pir_candidate(ironwood: crate::proto::ironwood::ValidatedIronwood<'_>) -> bool {
+    let tx = ironwood.transaction();
+    // Key switches have more inputs than outputs, but their outputs still need
+    // private enhancement. A spend-only projection cannot supply candidates.
+    (ironwood.is_payment()
+        || tx
+            .ironwood_join_splits
+            .iter()
+            .any(|r| !r.outputs.is_empty()))
         && tx.spends.is_empty()
         && tx.outputs.is_empty()
         && tx.actions.is_empty()
         && tx.orchard_spend_nullifiers.is_empty()
-        && tx.ironwood_spend_nullifiers.is_empty()
         && tx.vin.is_empty()
         && tx.vout.is_empty()
 }

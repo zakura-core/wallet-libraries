@@ -361,18 +361,23 @@ fn counts<const N: usize>(kinds: [(&str, usize); N]) -> BTreeMap<String, usize> 
 /// What a server indexes of a block.
 fn slots(block: &CompactBlock) -> Vec<Slot> {
     let outputs = block.vtx.iter().flat_map(|tx| {
-        let outputs = tx.ironwood_actions.iter().zip(&tx.ironwood_opaque_payloads);
-        (0u32..).zip(outputs).map(|(n, (action, payload))| {
+        let outputs = tx
+            .validated_ironwood(
+                zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental,
+            )
+            .unwrap()
+            .outputs();
+        (0u32..).zip(outputs).map(|(n, action)| {
             let at = [block.height().into(), tx.index as u32, n];
             let slot = [
-                payload,
+                action.opaque_payload,
                 &at.map(u32::to_le_bytes).concat()[..],
                 // A wallet counts positions itself.
                 &[0; 8],
-                &action.nullifier,
-                &action.cmx,
-                &action.ephemeral_key,
-                &action.ciphertext,
+                action.nullifier,
+                action.cmx,
+                action.ephemeral_key,
+                action.ciphertext,
             ];
             slot.concat()
         })

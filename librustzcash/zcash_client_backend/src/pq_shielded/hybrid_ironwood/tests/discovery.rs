@@ -6,20 +6,33 @@ use crate::proto::compact_formats::CompactBlock;
 
 /// A block with one transaction after its coinbase, with all payloads.
 pub(super) fn compact_block(height: u32, tx: &Transaction) -> CompactBlock {
+    use crate::proto::compact_formats::{CompactIronwoodJoinSplit, CompactIronwoodOutput};
+    let bundle = tx.ironwood_joinsplits().unwrap();
+    let mut payloads = bundle.payloads().iter();
     let compact = CompactTx {
         index: 1,
         txid: tx.txid().as_ref().to_vec(),
         ironwood_bundle_variant: 1,
-        ironwood_actions: outputs(tx)
-            .map(|(_, item)| CompactOrchardAction {
-                nullifier: item.rho.to_bytes().to_vec(),
-                cmx: item.output.cmx().to_bytes().to_vec(),
-                ephemeral_key: item.output.ephemeral_key().0.to_vec(),
-                ciphertext: item.output.enc_ciphertext()[..COMPACT_NOTE_SIZE].to_vec(),
+        ironwood_join_splits: bundle
+            .joinsplits()
+            .iter()
+            .map(|record| CompactIronwoodJoinSplit {
+                nullifiers: record
+                    .nullifiers
+                    .iter()
+                    .map(|nf| nf.to_bytes().to_vec())
+                    .collect(),
+                outputs: record
+                    .outputs
+                    .iter()
+                    .map(|output| CompactIronwoodOutput {
+                        cmx: output.cmx().to_bytes().to_vec(),
+                        ephemeral_key: output.ephemeral_key().0.to_vec(),
+                        ciphertext: output.enc_ciphertext()[..COMPACT_NOTE_SIZE].to_vec(),
+                        opaque_payload: payloads.next().unwrap().as_bytes().to_vec(),
+                    })
+                    .collect(),
             })
-            .collect(),
-        ironwood_opaque_payloads: outputs(tx)
-            .map(|(_, item)| item.payload.as_bytes().to_vec())
             .collect(),
         ..Default::default()
     };
@@ -157,7 +170,7 @@ proptest! {
         for block in blocks.iter().filter(|block| block.height() <= stop) {
             // It has the payloads of its own outputs only.
             let mut tx = block.vtx[0].clone();
-            for (n, payload) in tx.ironwood_opaque_payloads.iter_mut().enumerate() {
+            for (n, payload) in tx.ironwood_payloads_mut().enumerate() {
                 if !first.iter().any(|o| (o.height, o.output_index) == (block.height(), n)) {
                     payload.clear();
                 }

@@ -6,7 +6,7 @@ use prost::Message as _;
 use rusqlite::{OptionalExtension as _, params};
 use zcash_client_backend::{
     pq_shielded::hybrid_ironwood::{ADDRESS_WINDOW, BlockLink, DiscoveryAnswer, TaggedOutput},
-    proto::compact_formats::CompactTx,
+    proto::{compact_formats::CompactTx, ironwood::IronwoodProjection},
 };
 use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
 
@@ -333,6 +333,11 @@ fn is_stored(
         return Ok(false);
     };
     let compact = decode(&compact)?;
-    let payload = compact.ironwood_opaque_payloads.get(output.output_index);
-    Ok(payload.is_some_and(|payload| !payload.is_empty()))
+    let view = compact
+        .validated_ironwood(IronwoodProjection::Supplemental)
+        .map_err(|_| SqliteClientError::CorruptedData("Invalid stored Ironwood records".into()))?;
+    Ok(view
+        .outputs()
+        .nth(output.output_index)
+        .is_some_and(|output| !output.opaque_payload.is_empty()))
 }

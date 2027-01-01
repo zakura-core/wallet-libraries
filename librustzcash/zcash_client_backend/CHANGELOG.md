@@ -12,10 +12,15 @@ and this library adheres to Rust's notion of
 - A tag search must restart if an earlier scan reveals a payment channel while the search is
   in progress, even when the chain and issued addresses stay the same.
 
+- Pure Ironwood key switches remain eligible for private enhancement. Compact block scans
+  reject heights outside the wallet's supported range before caching the block.
+
 - `replay_block` fills the payloads that a block lacks when it has others, and still rejects one that
   conflicts.
 
 ### Changed
+
+- `CompactTx::validated_ironwood` returns the checked view for iterating Ironwood outputs, counting leaves, and identifying payments. Select `IronwoodProjection` explicitly for compact blocks, full payloads, nullifiers, or locally supplemented scans.
 
 - A `pq_shielded` key switch, with or without a payment, now takes up to 10 old notes in one proof
   instead of 20 in two. The number of proofs is public, so a second one showed that the account held
@@ -218,6 +223,12 @@ and this library adheres to Rust's notion of
   recovery methods can reuse the same completed path.
 
 ### Changed
+
+- NU9 sync reads [direct Ironwood JoinSplits](https://github.com/zcashlabs/lightwallet-protocol/pull/6)
+  in `CompactTx::ironwood_join_splits`. Use `ironwood_outputs()` for leaves and
+  `ironwood_nullifiers()` for spends. Each output carries its own optional payload.
+  Replace servers and wallets using the previous unreleased flat encoding together.
+  Rebuild compact caches and rescan NU9 blocks stored in that encoding.
 
 - Experimental typecode 5 addresses now default to full scanning. Reissue older addresses
   and use `with_pir_discovery(true)` to request discovery tags without changing keys.

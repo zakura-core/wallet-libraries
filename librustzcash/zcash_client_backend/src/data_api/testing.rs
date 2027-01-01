@@ -551,7 +551,11 @@ impl CachedBlock {
         let ironwood_final_tree = cb
             .vtx
             .iter()
-            .flat_map(|tx| tx.ironwood_actions.iter())
+            .flat_map(|tx| {
+                tx.validated_ironwood(crate::proto::ironwood::IronwoodProjection::Supplemental)
+                    .unwrap()
+                    .outputs()
+            })
             .fold(
                 self.chain_state.final_ironwood_tree().clone(),
                 |mut acc, c_act| {
@@ -563,7 +567,7 @@ impl CachedBlock {
         let ironwood_end_size = ironwood_final_tree.tree_size() as u32;
         #[cfg(not(feature = "orchard"))]
         let ironwood_end_size = cb.vtx.iter().fold(self.ironwood_end_size, |sz, tx| {
-            sz + (tx.ironwood_actions.len() as u32)
+            sz + (tx.ironwood_output_count() as u32)
         });
 
         Self {
@@ -3042,22 +3046,30 @@ fn fake_compact_block_from_tx(
     #[cfg(feature = "orchard")]
     if let Some(bundle) = tx.ironwood_joinsplits() {
         ctx.ironwood_bundle_variant = 1;
-        ctx.ironwood_opaque_payloads = bundle
-            .outputs()
-            .map(|item| item.payload.as_bytes().to_vec())
-            .collect();
-        for joinsplit in bundle.joinsplits() {
-            let (rhos, others) = joinsplit.nullifiers.split_at(joinsplit.outputs.len());
-            for (nullifier, output) in rhos.iter().zip(&joinsplit.outputs) {
-                ctx.ironwood_actions.push(CompactOrchardAction {
-                    nullifier: nullifier.to_bytes().to_vec(),
-                    cmx: output.cmx().to_bytes().to_vec(),
-                    ephemeral_key: output.ephemeral_key().0.to_vec(),
-                    ciphertext: output.enc_ciphertext()[..52].to_vec(),
+        let mut payloads = bundle.payloads().iter();
+        for record in bundle.joinsplits() {
+            ctx.ironwood_join_splits
+                .push(compact_formats::CompactIronwoodJoinSplit {
+                    nullifiers: record
+                        .nullifiers
+                        .iter()
+                        .map(|nf| nf.to_bytes().to_vec())
+                        .collect(),
+                    outputs: record
+                        .outputs
+                        .iter()
+                        .map(|output| compact_formats::CompactIronwoodOutput {
+                            cmx: output.cmx().to_bytes().to_vec(),
+                            ephemeral_key: output.ephemeral_key().0.to_vec(),
+                            ciphertext: output.enc_ciphertext()[..52].to_vec(),
+                            opaque_payload: payloads
+                                .next()
+                                .expect("one payload per output")
+                                .as_bytes()
+                                .to_vec(),
+                        })
+                        .collect(),
                 });
-            }
-            ctx.ironwood_spend_nullifiers
-                .extend(others.iter().map(|nf| nf.to_bytes().to_vec()));
         }
     }
 
@@ -3196,7 +3208,7 @@ fn fake_compact_block_from_compact_tx(
         ..Default::default()
     };
     cb.prev_hash.extend_from_slice(&prev_hash.0);
-    cb.ironwood_opaque_payloads_included = !ctx.ironwood_opaque_payloads.is_empty();
+    cb.ironwood_opaque_payloads_included = !ctx.ironwood_join_splits.is_empty();
     cb.vtx.push(ctx);
     cb.chain_metadata = Some(compact_formats::ChainMetadata {
         sapling_commitment_tree_size: initial_sapling_tree_size
@@ -3206,7 +3218,7 @@ fn fake_compact_block_from_compact_tx(
         ironwood_commitment_tree_size: initial_ironwood_tree_size
             + cb.vtx
                 .iter()
-                .map(|tx| tx.ironwood_actions.len() as u32)
+                .map(|tx| tx.ironwood_output_count() as u32)
                 .sum::<u32>(),
     });
     cb

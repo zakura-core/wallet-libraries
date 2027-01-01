@@ -112,23 +112,21 @@ pub fn replay_block<'a>(
             return Err(Error::Invalid("Duplicate transaction in replay"));
         }
     }
+    let projection = IronwoodProjection::for_scan(&block);
     for compact in &mut block.vtx {
+        let view = compact
+            .validated_ironwood(projection)
+            .map_err(|_| Error::Invalid("Invalid Ironwood replay records"))?;
         if compact.ironwood_bundle_variant != 1 {
             continue;
         }
         let tx = bodies
             .remove(&compact.txid())
             .ok_or(Error::Invalid("Missing JoinSplit transaction"))?;
-        // A block without payloads has no slots. One with supplemental payloads has them all.
-        if !block.ironwood_opaque_payloads_included && compact.ironwood_opaque_payloads.is_empty() {
-            compact
-                .ironwood_opaque_payloads
-                .resize(tracker::outputs(tx).count(), vec![]);
-        }
-        if !is_compact_form(compact, tx) || !has_payloads_of(compact, tx) {
+        if !matches_transaction(view, tx) || !has_payloads_of(view, tx) {
             return Err(Error::Invalid("Replay does not match the compact block"));
         }
-        let slots = compact.ironwood_opaque_payloads.iter_mut();
+        let slots = compact.ironwood_payloads_mut();
         for (slot, (_, output)) in slots.zip(tracker::outputs(tx)) {
             if slot.is_empty() {
                 slot.extend_from_slice(output.payload.as_bytes());

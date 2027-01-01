@@ -4024,10 +4024,13 @@ fn keep_known_payloads(
     };
     let saved = zcash_client_backend::proto::compact_formats::CompactTx::decode(&*saved)
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
-    let slots = tx.ironwood_opaque_payloads.iter_mut();
-    for (slot, known) in slots.zip(saved.ironwood_opaque_payloads) {
-        if !known.is_empty() {
-            *slot = known;
+    let view = saved
+        .validated_ironwood(zcash_client_backend::proto::ironwood::IronwoodProjection::Supplemental)
+        .map_err(|_| SqliteClientError::CorruptedData("Invalid stored Ironwood records".into()))?;
+    let slots = tx.ironwood_payloads_mut();
+    for (slot, known) in slots.zip(view.outputs()) {
+        if !known.opaque_payload.is_empty() {
+            *slot = known.opaque_payload.to_vec();
         }
     }
     Ok(())
@@ -4313,8 +4316,10 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             )?;
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, ..) in &compact {
-            self.read_saved_transaction(*txid, *height)?;
+        for (txid, height, _, _, tx) in &compact {
+            if tx.has_ironwood_payloads() {
+                self.read_saved_transaction(*txid, *height)?;
+            }
         }
         #[cfg(feature = "orchard")]
         for (txid, height, hash, covered, mut tx) in compact {
