@@ -2,36 +2,48 @@
 use super::{Address, tracker::OutputTags, *};
 use crate::data_api::{HybridHistory, HybridPayment, PendingIronwoodSpends};
 use crate::pq_shielded::{
-    prove::{NoteDelivery, NoteDeliveryContext, OutputRole},
+    prove::{NoteDelivery, NoteDeliveryContext, NoteKey, OutputRole},
     *,
 };
 use orchard::bundle::opaque_payloads::OpaquePayload;
+use rand::rngs::StdRng;
 
 /// Encrypts the payment and the change of one transaction.
-struct HybridDelivery<'a> {
-    key: &'a ViewingKey,
-    to: &'a Address,
+#[derive(Clone)]
+struct HybridDelivery {
+    key: ViewingKey,
+    to: Address,
     change: Address,
     payment_tags: OutputTags,
     change_tags: OutputTags,
 }
 
-impl NoteDelivery for HybridDelivery<'_> {
+impl NoteDelivery for HybridDelivery {
     fn deliver(
         &mut self,
         output: NoteDeliveryContext<'_>,
-    ) -> Result<Option<(JoinSplitOutput, OpaquePayload)>, Error> {
+        rng: &mut StdRng,
+    ) -> Result<Option<(JoinSplitOutput, OpaquePayload, NoteKey)>, Error> {
         let NoteDeliveryContext {
             note, memo, role, ..
         } = output;
         let (to, tags) = match role {
             OutputRole::Padding => return Ok(None),
-            OutputRole::Payment => (self.to, &mut self.payment_tags),
+            OutputRole::Payment => (&self.to, &mut self.payment_tags),
             OutputRole::Change => (&self.change, &mut self.change_tags),
         };
-        tags.encrypt(self.key, note, memo, to, &mut rand::rng())
+        tags.encrypt(&self.key, note, memo, to, rng)
             .map(Some)
             .map_err(Error::HybridEncryption)
+    }
+
+    fn again(&self) -> Box<dyn NoteDelivery> {
+        Box::new(self.clone())
+    }
+
+    fn follows(&self, sender: &AccountTracker) -> bool {
+        let tags = |to| sender.sending.tags_for(&self.key, to);
+        self.payment_tags == tags(&self.to) && self.change_tags == tags(&self.change)
     }
 }
 
@@ -80,7 +92,39 @@ where
         + InputSource<AccountId = A, Error = E>,
     A: Copy + Eq + std::hash::Hash,
 {
-    let Some(IronwoodRecipient::Hybrid(to)) = proposal.recipient.as_ref() else {
+    let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
+    let unsigned = draft(db, params, &viewing, proposal, ironwood, history)?
+        .build(&viewing)
+        .map_err(Error::widen)?;
+    let proven = keys
+        .approve(&unsigned)
+        .and_then(|approval| unsigned.prove(&approval, vec![]))
+        .map_err(Error::widen)?;
+    before_store();
+    store(db, &proven, history)
+}
+
+/// Like [`pq_shielded::draft`](crate::pq_shielded::draft), for a payment to a hybrid address. Its
+/// change is encrypted under both secrets too. The `history` is that of [`create`]. Use [`store`]
+/// for the transaction.
+pub fn draft<D, A, E>(
+    db: &D,
+    params: &impl Parameters,
+    keys: &ViewingKeys,
+    proposal: &Proposal<A>,
+    ironwood: &TreeState,
+    history: &WalletHistory<A>,
+) -> Result<Draft<A>, Error<E>>
+where
+    D: RecoveryTreeRead
+        + RecoveryHeadRead
+        + PendingIronwoodSpends
+        + HybridHistory
+        + WalletRead<AccountId = A, Error = E>
+        + InputSource<AccountId = A, Error = E>,
+    A: Copy + Eq + std::hash::Hash,
+{
+    let [Payee::Hybrid(to)] = &proposal.payees[..] else {
         return Err(Error::Invalid("Expected a hybrid Ironwood payment"));
     };
     if !proposal.readable {
@@ -91,41 +135,43 @@ where
     if tracker.network().kind != params.network_type() {
         return Err(Error::Invalid("The scanner is for another network"));
     }
+    if &keys.switched != key.payment_viewing_key() {
+        return Err(Error::Invalid(WRONG_KEYS));
+    }
     let change = key
         .receiver_at(0u32, Scope::Internal)
         .with_pir_discovery(history.by_tag());
-    let viewing = keys.viewing_keys().ok_or(Error::Invalid(WRONG_KEYS))?;
-    if &viewing.switched != key.payment_viewing_key() {
-        return Err(Error::Invalid(WRONG_KEYS));
-    }
-    let mut delivery = HybridDelivery {
-        key,
-        to,
+    let delivery = HybridDelivery {
+        key: key.clone(),
+        to: (**to).clone(),
         payment_tags: tracker.sending.tags_for(key, to),
         change_tags: tracker.sending.tags_for(key, &change),
         change,
     };
-    let unsigned = prepare_inner(
-        db,
-        params,
-        &viewing,
-        proposal,
-        ironwood,
-        None,
-        Some(&mut delivery),
-    )?;
-    let proven = keys
-        .approve(&unsigned)
-        .and_then(|approval| unsigned.prove(&approval, vec![]))
-        .map_err(Error::widen)?;
-    before_store();
+    let mut draft = draft_inner(db, params, Some(keys), proposal, ironwood, None)?;
+    draft.delivery = Some(Box::new(delivery));
+    Ok(draft)
+}
+
+/// Stores the payment of a [`draft`] as [`Proven::store`] does. Pass the history as of now. The
+/// payment stays valid while the chain grows, but not after another one of the account that takes
+/// its counters.
+pub fn store<D, A, E>(
+    db: &mut D,
+    proven: &Proven<A>,
+    history: &WalletHistory<A>,
+) -> Result<TxId, Error<E>>
+where
+    D: crate::data_api::HybridPaymentStore + WalletRead<AccountId = A, Error = E>,
+    A: Copy + Eq + std::hash::Hash,
+{
     // Sync may have advanced the tip or another sender may have used these
     // counters while we proved. Neither may write between this check and storage.
     db.store_hybrid_payment(PaymentToStore { proven, history })
 }
 
 struct PaymentToStore<'a, A> {
-    proven: Proven<A>,
+    proven: &'a Proven<A>,
     history: &'a WalletHistory<A>,
 }
 
@@ -144,8 +190,13 @@ impl<A: Copy + Eq + std::hash::Hash, E> HybridPayment<A, E> for PaymentToStore<'
             + WalletRead<AccountId = A, Error = E>
             + InputSource<AccountId = A, Error = E>,
     {
-        check_sender(db, self.proven.record.proposal.account, self.history)?;
-        self.proven.store(db)
+        let record = &self.proven.record;
+        let tracker = check_sender(db, record.proposal.account, self.history)?;
+        let delivery = record.delivery.as_ref();
+        if !delivery.is_some_and(|delivery| delivery.follows(tracker)) {
+            return Err(Error::SenderHistoryPending);
+        }
+        self.proven.save(db)
     }
 }
 

@@ -350,7 +350,8 @@ pub(crate) fn scanned_from(
 /// - The transaction in which the note was created has been observed as mined. This does not matter
 ///   for Ironwood: after a rewind, a scan without hybrid payloads sees the spend of a note but not
 ///   the note.
-/// - For Ironwood, the scanner has not recorded the nullifier in a block on this chain.
+/// - For Ironwood, the wallet has not yet linked the note to the transaction that the
+///   scanner recorded as spending its nullifier on this chain.
 ///   For other pools, no spending transaction has been reported mined or has zero expiry.
 ///
 /// This may over-select nullifiers and return those that have been spent in un-mined transactions
@@ -368,7 +369,8 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
     // Get the nullifiers for the notes we are tracking
     let mut stmt_fetch_nullifiers = match query {
         // A status report or a late spend link can precede the scan that records
-        // the outgoing payment. Without change, its input is our only match.
+        // the outgoing payment. Without change, its input is our only match. The scan can
+        // also have recorded it before we had this note, and then there is no link yet.
         #[cfg(feature = "orchard")]
         NullifierQuery::Unspent if protocol == ShieldedPool::Ironwood => conn.prepare(
             "SELECT a.uuid, rn.nf
@@ -376,7 +378,12 @@ pub(crate) fn get_nullifiers<N, F: Fn(&[u8]) -> Result<N, SqliteClientError>>(
              JOIN accounts a ON a.id = rn.account_id
              WHERE rn.nf IS NOT NULL
              AND NOT EXISTS (
-                 SELECT 1 FROM ironwood_spend_journal_nullifiers j WHERE j.nf = rn.nf
+                 SELECT 1 FROM ironwood_spend_journal_nullifiers n
+                 JOIN ironwood_spend_journal j USING (block_height, tx_index)
+                 JOIN transactions stx ON stx.txid = j.txid
+                 JOIN ironwood_received_note_spends s
+                     ON s.transaction_id = stx.id_tx AND s.ironwood_received_note_id = rn.id
+                 WHERE n.nf = rn.nf
              )",
         ),
         NullifierQuery::Unspent => conn.prepare(&format!(

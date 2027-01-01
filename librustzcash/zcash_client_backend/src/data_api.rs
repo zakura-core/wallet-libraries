@@ -1922,6 +1922,23 @@ pub trait InputSource {
         Ok(vec![])
     }
 
+    /// Returns the notes that the switched key of `account` received and that the wallet does not
+    /// know to be spent, whatever their confirmations, except those in `exclude` and those that
+    /// `lock_filter` rules out.
+    ///
+    /// Unlike [`InputSource::select_switched_ironwood_notes`], it includes a note that an unscanned
+    /// block may spend. The caller has to look for such a spend.
+    #[cfg(feature = "orchard")]
+    fn select_unspent_switched_ironwood_notes(
+        &self,
+        _account: Self::AccountId,
+        _target_height: TargetHeight,
+        _exclude: &[Self::NoteRef],
+        _lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        Ok(vec![])
+    }
+
     /// Returns metadata describing the structure of the wallet for the specified account.
     ///
     /// The returned metadata value must exclude:
@@ -2102,21 +2119,31 @@ pub trait HybridAddressStore: WalletRead {
     /// Read the saved count for a switched account.
     fn hybrid_address_count(&self, account: Self::AccountId) -> Result<u32, Self::Error>;
 
-    /// Persist at least this many addresses before handing one out, or restore
-    /// a trusted backup before replay. A smaller count must never shrink the range.
+    /// Restore at least this many addresses from a trusted backup before replay.
+    /// A smaller count must never shrink the range.
     ///
     /// If this raises the count while blocks are still unread, the scanned blocks above the lowest
     /// of them must be queued again. A payment that is still unread may bring a later one within
     /// reach, and with the count already raised, finding it no longer shows that.
     ///
-    /// A count that goes up by more than the addresses that the wallet watches ahead comes from
-    /// elsewhere, such as a backup. A store that records searches by tag, see [`DiscoveryStore`],
-    /// must then drop these records, since the searches did not ask for all of the addresses.
+    /// Reopen both full scans and tag searches that may have missed a restored address.
+    /// Several small increases can together exceed the original lookahead.
     fn retain_hybrid_addresses(
         &mut self,
         account: Self::AccountId,
         count: u32,
     ) -> Result<(), Self::Error>;
+
+    /// Save the range before issuing a new address locally. Only use this when the new
+    /// addresses could not have received earlier payments. Stores may then keep completed
+    /// history. The default uses the same checks and errors as restoring a backup.
+    fn reserve_hybrid_addresses(
+        &mut self,
+        account: Self::AccountId,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        self.retain_hybrid_addresses(account, count)
+    }
 }
 
 /// How many blocks from an account's `recover_until` height on a restored wallet must still scan in

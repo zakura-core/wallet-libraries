@@ -24,20 +24,32 @@ fn around(height: BlockHeight) -> [u32; 2] {
     [first, first.saturating_add(REREAD_BLOCKS - 1)]
 }
 
-/// Forgets which blocks were searched if the wallet is about to have `count` addresses and did not
-/// ask for all of them.
-pub(crate) fn forget_if_unwatched(
+/// All scans tried the first window. Beyond it, the previous issued count says nothing
+/// about which addresses an older scan tried, especially when a backup arrives in parts.
+pub(crate) fn reopen_restored_addresses(
     conn: &rusqlite::Connection,
-    account: AccountUuid,
     count: u32,
 ) -> Result<(), SqliteClientError> {
-    conn.execute(
-        "DELETE FROM hybrid_discovered_blocks WHERE EXISTS (
-             SELECT 1 FROM switched_ironwood_keys k JOIN accounts a ON a.id = k.account_id
-             WHERE a.uuid = ?1 AND k.hybrid_address_count + ?2 < ?3)",
-        params![account.0, ADDRESS_WINDOW as u32, count],
-    )?;
-    Ok(())
+    if count <= ADDRESS_WINDOW as u32 {
+        return Ok(());
+    }
+    // A block known to contain no Ironwood actions cannot hold a missed payment.
+    let heights = conn
+        .prepare_cached(
+            "SELECT height FROM blocks WHERE ironwood_action_count IS NOT 0 AND height IN (
+                 SELECT height FROM hybrid_scanned_blocks
+                 UNION SELECT height FROM hybrid_discovered_blocks
+             ) ORDER BY height",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<u32>, _>>()?;
+    runs(&heights).try_for_each(|range| {
+        super::scanning::queue_hybrid_rescan(
+            conn,
+            range,
+            zcash_client_backend::data_api::scanning::ScanPriority::Historic,
+        )
+    })
 }
 
 /// Reopens the block at `height`, which was searched, and the other searched blocks around it.

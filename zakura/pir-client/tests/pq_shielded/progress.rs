@@ -7,7 +7,7 @@ use super::{
     },
     *,
 };
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 use zcash_client_backend::{
     data_api::{
         DiscoveryStore, HybridAddressStore, HybridHistory,
@@ -71,7 +71,7 @@ pub(super) fn search(
     answer.record(db, source, from, limit).unwrap()
 }
 
-pub(super) fn first_undiscovered(st: &Wallet) -> BlockHeight {
+fn first_undiscovered(st: &Wallet) -> BlockHeight {
     let db = st.wallet().db();
     db.first_undiscovered_block().unwrap().unwrap()
 }
@@ -154,7 +154,7 @@ fn a_search_that_reaches_blocks_with_a_full_scan_reads_them_again() {
 
 #[test]
 fn a_block_without_its_payment_is_not_recorded() {
-    let (mut st, _, height, prior) = paid_wallet();
+    let (mut st, tx, height, prior) = paid_wallet();
     let (last, _) = empty_block(&mut st);
     let by_tag = answer(resume(&st), &blocks(&st, height, 2).0);
     // The app forgot to pass the payloads to the scan.
@@ -182,6 +182,74 @@ fn a_block_without_its_payment_is_not_recorded() {
             .unwrap()
     );
     assert_eq!(first_undiscovered(&st), height);
+    assert!(search(&mut st, &by_tag, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_undiscovered(&st), last + 1);
+}
+
+#[test]
+fn a_new_block_is_read_once_more_whether_or_not_it_has_a_payment() {
+    for found in [true, false] {
+        let mut st = wallet();
+        store_switched_key(&mut st);
+        st.generate_and_scan_empty_blocks(3);
+        let (before, prior) = empty_block(&mut st);
+        let first = answer(resume(&st), &blocks(&st, before, 1).0);
+        let ordinary = ordinary_blocks(&st, before, 1);
+        assert!(search(&mut st, &first, &ordinary, &prior));
+
+        // The wallet reads the next block before the server knows it.
+        let prior = st.latest_cached_block().unwrap().chain_state().clone();
+        let (tx, _) = payment_pair(&st, 0);
+        let (height, _) = st.generate_next_block_from_tx(1, &tx);
+        st.wallet_mut().update_chain_tip(height).unwrap();
+        scan_without_payloads(&mut st, height, 1, &prior);
+        let block = blocks(&st, height, 1);
+        let by_tag = if found {
+            answer(resume(&st), &block.0)
+        } else {
+            resume(&st).answered((height, block.0[0].hash()), [])
+        };
+        assert!(queue(&mut st, &by_tag));
+        // The same request in both cases, so the block server can't tell them apart.
+        assert_eq!(queued(&st), [height..height + 1]);
+        let ordinary = ordinary_blocks(&st, height, 1);
+        assert!(search(&mut st, &by_tag, &ordinary, &prior));
+        assert_eq!(receipt_count(&st, &tx), if found { 2 } else { 1 });
+        assert_eq!(first_undiscovered(&st), height + 1);
+    }
+}
+
+#[test]
+fn an_ordinary_sync_reads_each_new_block_only_once_more() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    let mut priors = BTreeMap::new();
+    for step in 0..30 {
+        // The wallet reads the newest block at once. The server is two blocks behind.
+        let (height, prior) = empty_block(&mut st);
+        scan_without_payloads(&mut st, height, 1, &prior);
+        priors.insert(height, prior);
+        if step < 3 {
+            continue;
+        }
+        let last = height - 2;
+        let session = resume(&st);
+        let unsearched = session.first()..last + 1;
+        let by_tag = session.answered((last, blocks(&st, last, 1).0[0].hash()), []);
+        assert!(queue(&mut st, &by_tag));
+        // None of the blocks that were searched before.
+        assert_eq!(queued(&st), std::slice::from_ref(&unsearched));
+        let count = u32::from(last) + 1 - u32::from(unsearched.start);
+        if step > 3 {
+            assert_eq!(count, 1);
+        }
+        let ordinary = ordinary_blocks(&st, unsearched.start, count as usize);
+        let prior = &priors[&unsearched.start];
+        assert!(search(&mut st, &by_tag, &ordinary, prior));
+        assert_eq!(first_undiscovered(&st), last + 1);
+    }
 }
 
 #[test]
@@ -367,6 +435,49 @@ fn an_address_that_the_server_was_not_asked_for_makes_the_answer_useless() {
 }
 
 #[test]
+fn a_full_scan_that_reveals_an_earlier_channel_invalidates_an_outstanding_search() {
+    let (mut st, first, height, start) = paid_wallet();
+    let account = st.test_account().unwrap().id();
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 1)
+        .unwrap();
+
+    // The first search missed the payment that opens the channel.
+    let hash = blocks(&st, height, 1).0[0].hash();
+    let hidden = resume(&st).answered((height, hash), []);
+    let ordinary = ordinary_blocks(&st, height, 1);
+    assert!(search(&mut st, &hidden, &ordinary, &start));
+    let prior = st.latest_cached_block().unwrap().chain_state().clone();
+    let second = repeat(&st, &first, 1);
+    let (next, _) = st.generate_next_block_from_tx(1, &second);
+    st.wallet_mut().update_chain_tip(next).unwrap();
+    let new = blocks(&st, next, 1);
+    let stale = answer(resume(&st), &new.0);
+    assert_eq!(stale.first(), next);
+    assert!(found(&stale).is_empty());
+    assert!(queue(&mut st, &stale));
+
+    // The same block now reveals the channel, with no reorg or newly issued address.
+    st.scan_cached_blocks(height, 1);
+    let db = st.wallet().db();
+    assert_eq!(db.get_block_hash(height).unwrap(), Some(hash));
+    assert_eq!(db.hybrid_address_count(account).unwrap(), 1);
+    let ordinary = ordinary_blocks(&st, next, 1);
+    assert!(!search(&mut st, &stale, &ordinary, &prior));
+    assert_eq!(first_undiscovered(&st), next);
+    assert!(!queue(&mut st, &stale));
+    assert!(queued(&st).is_empty());
+
+    let fresh = answer(resume(&st), &new.0);
+    assert_eq!(found(&fresh), [next]);
+    assert!(queue(&mut st, &fresh));
+    assert!(search(&mut st, &fresh, &ordinary, &prior));
+    assert_eq!(receipt_count(&st, &second), 2);
+    assert_eq!(first_undiscovered(&st), next + 1);
+}
+
+#[test]
 fn an_answer_from_before_a_reorg_is_useless() {
     let mut st = wallet();
     store_switched_key(&mut st);
@@ -484,6 +595,20 @@ fn a_late_spend_does_not_tell_the_block_server_which_block_has_it() {
 
 #[test]
 fn addresses_from_a_backup_are_searched_for_from_the_start() {
+    restore_addresses(false, &[10, 31]);
+}
+
+#[test]
+fn restoring_a_backup_in_small_steps_reopens_the_original_search() {
+    restore_addresses(false, &[10, 20, 30, 31]);
+}
+
+#[test]
+fn restoring_a_backup_after_a_full_scan_reopens_history_for_tag_search() {
+    restore_addresses(true, &[31]);
+}
+
+fn restore_addresses(full_scan: bool, counts: &[u32]) {
     let mut st = wallet();
     store_switched_key(&mut st);
     st.generate_and_scan_empty_blocks(3);
@@ -495,23 +620,37 @@ fn addresses_from_a_backup_are_searched_for_from_the_start() {
     let ordinary = ordinary_blocks(&st, height, 1);
     let nothing = answer(resume(&st), &blocks(&st, height, 1).0);
     assert!(found(&nothing).is_empty());
-    assert!(search(&mut st, &nothing, &ordinary, &prior));
+    if full_scan {
+        st.scan_cached_blocks(height, 1);
+        assert!(st.wallet().db().hybrid_coverage(account).unwrap());
+    } else {
+        assert!(search(&mut st, &nothing, &ordinary, &prior));
+    }
     assert_eq!(first_undiscovered(&st), height + 1);
 
-    // It was already looking for the first ten.
-    let raise = |st: &mut Wallet, count| {
-        let db = st.wallet_mut().db_mut();
-        db.retain_hybrid_addresses(account, count).unwrap();
-    };
-    raise(&mut st, 10);
-    assert_eq!(first_undiscovered(&st), height + 1);
-    raise(&mut st, 31);
+    for &count in counts {
+        st.wallet_mut()
+            .db_mut()
+            .retain_hybrid_addresses(account, count)
+            .unwrap();
+        if count == 10 {
+            // The original search already covered the first ten addresses.
+            assert_eq!(first_undiscovered(&st), height + 1);
+        }
+    }
     assert_eq!(first_undiscovered(&st), height);
+    assert!(!st.wallet().db().hybrid_coverage(account).unwrap());
     let by_tag = answer(resume(&st), &blocks(&st, height, 1).0);
     assert_eq!(found(&by_tag), [height]);
     assert!(queue(&mut st, &by_tag));
     assert!(search(&mut st, &by_tag, &ordinary, &prior));
     assert_eq!(receipt_count(&st, &tx), 2);
+    assert_eq!(first_undiscovered(&st), height + 1);
+    st.wallet_mut()
+        .db_mut()
+        .retain_hybrid_addresses(account, 31)
+        .unwrap();
+    assert_eq!(first_undiscovered(&st), height + 1);
 }
 
 #[test]
@@ -527,4 +666,49 @@ fn a_wallet_asks_for_ten_addresses_after_the_last_that_it_knows_of() {
         // The rest are the next 20 payments of change.
         assert_eq!(resume(&st).tags.lookups().len(), addresses + 20);
     }
+}
+
+/// A later payment can show that the wallet has addresses that an earlier block pays. The client
+/// goes back for them, but a wallet that reads the blocks one by one does not know them yet when it
+/// reads the earlier block. That block must stay open until the wallet has the payment.
+#[test]
+fn an_earlier_block_stays_open_until_a_later_address_is_known() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    // The wallet watches addresses 0 to 9, and each payment shows the address of the one before.
+    let payments = [20, 10, 9].map(|index| payment_pair(&st, index).0);
+    let mined = payments.each_ref().map(|tx| {
+        let prior = st.latest_cached_block().unwrap().chain_state().clone();
+        (st.generate_next_block_from_tx(1, tx).0, prior)
+    });
+    let [first, second, last] = mined.each_ref().map(|(height, _)| *height);
+    st.wallet_mut().update_chain_tip(last).unwrap();
+    let full = blocks(&st, first, 3).0;
+
+    let mut searches = 0;
+    while first_undiscovered(&st) <= last {
+        searches += 1;
+        assert!(searches < 5, "the search does not end");
+        let mut session = resume(&st);
+        assert_eq!(session.first(), first);
+        let outputs = full.iter().rev().flat_map(tagged_outputs);
+        let ours: Vec<_> = outputs.filter(|o| session.tags.read(o)).collect();
+        let by_tag = session.answered((last, full[2].hash()), ours);
+        let heights: std::collections::BTreeSet<_> = found(&by_tag).into_iter().collect();
+        assert!(heights.into_iter().eq([first, second, last]));
+        assert!(queue(&mut st, &by_tag));
+        for (height, prior) in &mined {
+            let ordinary = ordinary_blocks(&st, *height, 1);
+            search(&mut st, &by_tag, &ordinary, prior);
+        }
+        let all = payments.each_ref().map(|tx| receipt_count(&st, tx)) == [2; 3];
+        assert_eq!(
+            first_undiscovered(&st) > last,
+            all,
+            "after search {searches}"
+        );
+    }
+    assert!(searches > 1);
+    assert_eq!(payments.each_ref().map(|tx| receipt_count(&st, tx)), [2; 3]);
 }

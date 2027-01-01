@@ -357,6 +357,7 @@ pub(crate) fn get_unspent_orchard_notes_at_historical_height<P: consensus::Param
         ValuePool::Orchard,
         account,
         height,
+        false,
     )
 }
 
@@ -365,6 +366,7 @@ pub(crate) fn get_unspent_ironwood_notes_at_historical_height<P: consensus::Para
     params: &P,
     account: AccountUuid,
     height: BlockHeight,
+    switched: bool,
 ) -> Result<Vec<ReceivedNote<ReceivedNoteId, Note>>, SqliteClientError> {
     get_unspent_orchard_shaped_notes_at_historical_height(
         conn,
@@ -372,6 +374,7 @@ pub(crate) fn get_unspent_ironwood_notes_at_historical_height<P: consensus::Para
         ValuePool::Ironwood,
         account,
         height,
+        switched,
     )
 }
 
@@ -381,6 +384,7 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
     pool: ValuePool,
     account: AccountUuid,
     height: BlockHeight,
+    switched: bool,
 ) -> Result<Vec<ReceivedNote<ReceivedNoteId, Note>>, SqliteClientError> {
     let shielded_pool = match pool {
         ValuePool::Orchard => ShieldedPool::Orchard,
@@ -412,7 +416,7 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
          INNER JOIN transactions t ON t.id_tx = rn.transaction_id
          WHERE accounts.uuid = :account_uuid
            AND t.mined_height <= :height
-           AND NOT {switched_note}
+           AND {switched_note} = :switched
            AND rn.nf IS NOT NULL
            AND rn.commitment_tree_position IS NOT NULL
            AND rn.recipient_key_scope IN ({external_scope}, {internal_scope})
@@ -430,6 +434,7 @@ fn get_unspent_orchard_shaped_notes_at_historical_height<P: consensus::Parameter
         named_params![
             ":account_uuid": account.0,
             ":height": u32::from(height),
+            ":switched": switched,
         ],
         |row| to_received_note(conn, params, shielded_pool, row),
     )?;

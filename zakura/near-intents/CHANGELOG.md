@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Changed
+
+- Use the Common 8 protocol types and the matching one-time receiving key library.
+
 ## [0.2.0-rc.7] - 2026-12-16
 
 ### Changed

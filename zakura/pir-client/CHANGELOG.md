@@ -5,7 +5,20 @@
 ### Added
 
 - `discovery`, behind the `discovery` feature: finds a wallet's hybrid payments by their tags
-  through a caller-supplied transport, without everyone's payloads.
+  through a caller-supplied transport, without everyone's payloads. It revisits earlier spans for
+  newly watched addresses and limits historical map downloads to 64 MiB per search.
+
+### Changed
+
+- Enhance accepts Testnet publications in a Testnet wallet. A wallet still refuses a publication of
+  any network but its own, and all of them on Regtest.
+- `TransparentHistoryRecoveryConfig` and `DiscoveryLimits` have a `network` field. Transparent
+  recovery and discovery accept a publication of that network only, where they accepted only
+  mainnet's before.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Added
 
 - Update compact and private recovery paths through a configured Ztreamer channel after scanning.
 

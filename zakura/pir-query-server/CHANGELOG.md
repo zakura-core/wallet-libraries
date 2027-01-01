@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-31
+
 ### Added
 
 - `recovery_witness::server::Server`, behind the `recovery-witness` feature: prepares one table of note

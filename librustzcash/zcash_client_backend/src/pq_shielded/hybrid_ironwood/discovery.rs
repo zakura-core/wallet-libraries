@@ -142,6 +142,15 @@ impl<A> TagDiscovery<A> {
         }
     }
 
+    /// First payments to newly watched addresses can also be in earlier blocks.
+    /// Compare this set before and after a search to find the lookups to backfill.
+    pub fn address_lookups(&self) -> BTreeSet<Lookup> {
+        self.accounts
+            .iter()
+            .flat_map(|(_, t, _)| t.address_lookups())
+            .collect()
+    }
+
     /// The lookups to ask for. They come sorted, which says nothing about their meaning.
     pub fn lookups(&self) -> BTreeSet<Lookup> {
         let trackers = self.accounts.iter();

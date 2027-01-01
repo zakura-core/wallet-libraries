@@ -9,7 +9,18 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
-- Use Common 8.0.0-alpha.6 for transaction assembly. Accept v6 transactions on
+- `v3::IronwoodPayment::check_scripts` also verifies the scripts of PQ transparent coins, including
+  a signature that they share.
+
+### Removed
+
+- `v3::IronwoodPayment::verify_vault_signatures`. `check_scripts` does the same.
+
+## [0.3.0-alpha.1] - 2026-12-31
+
+### Changed
+
+- Use Common 8.0.0-alpha.10 for transaction assembly. Accept v6 transactions on
   NU9 and report invalid shared PQ transparent sections during extraction.
 
 ## [0.2.0-rc.9] - 2026-12-22

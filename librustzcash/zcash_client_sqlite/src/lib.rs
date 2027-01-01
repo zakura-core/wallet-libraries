@@ -1680,6 +1680,30 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
         Ok(notes)
     }
 
+    #[cfg(feature = "orchard")]
+    fn select_unspent_switched_ironwood_notes(
+        &self,
+        account: Self::AccountId,
+        target_height: TargetHeight,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<ReceivedNote<Self::NoteRef, orchard::note::Note>>, Self::Error> {
+        let conn = self.conn.borrow();
+        wallet::common::select_unspent_notes(
+            conn,
+            &self.params,
+            account,
+            target_height,
+            ConfirmationsPolicy::MIN,
+            exclude,
+            ShieldedPool::Ironwood,
+            wallet::common::NoteKeys::Switched,
+            |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
+            wallet::common::NoteRequest::Unspent,
+            lock_filter,
+        )
+    }
+
     /// Returns metadata for the spendable notes in the wallet.
     fn get_account_metadata(
         &self,
@@ -1763,8 +1787,27 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         account: AccountUuid,
         count: u32,
     ) -> Result<(), Self::Error> {
+        self.save_hybrid_addresses(account, count, true)
+    }
+
+    fn reserve_hybrid_addresses(
+        &mut self,
+        account: AccountUuid,
+        count: u32,
+    ) -> Result<(), Self::Error> {
+        self.save_hybrid_addresses(account, count, false)
+    }
+}
+
+#[cfg(feature = "orchard")]
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    fn save_hybrid_addresses(
+        &self,
+        account: AccountUuid,
+        count: u32,
+        restoring: bool,
+    ) -> Result<(), SqliteClientError> {
         wallet::transparent_ledger::in_transaction(self.conn.borrow(), |conn| {
-            wallet::hybrid_discovery::forget_if_unwatched(conn, account, count)?;
             let raised = conn.execute(
                 "UPDATE switched_ironwood_keys SET hybrid_address_count = ?2
                  WHERE account_id = (SELECT id FROM accounts WHERE uuid = ?1)
@@ -1772,6 +1815,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
                 rusqlite::params![account.0, count],
             )?;
             if raised == 1 {
+                if restoring {
+                    wallet::hybrid_discovery::reopen_restored_addresses(conn, count)?;
+                }
                 // A note can be spent once every block above it is read. These hold the newest
                 // notes, so they must not wait for the rest of a restore. Each raise reads them
                 // again, so an app that needs many addresses should raise the count once.
@@ -1901,7 +1947,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         answer: &zcash_client_backend::pq_shielded::hybrid_ironwood::DiscoveryAnswer,
     ) -> Result<bool, SqliteClientError> {
         self.transactionally(|wdb| {
-            let current = answer.is_current(wdb, answer.first())?;
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, answer.first(), &earlier)?;
             if current {
                 wallet::hybrid_discovery::queue(wdb.conn.0, &wdb.params, answer)?;
             }
@@ -1919,7 +1967,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         };
         self.transactionally(|wdb| {
             // The blocks can have shown addresses that the server was asked for from there on.
-            let current = answer.is_current(wdb, last.height + 1)?;
+            let earlier =
+                wallet::hybrid_discovery::discovered_transactions(wdb.conn.0, answer.first())?;
+            let current = answer.is_current(wdb, last.height + 1, &earlier)?;
             if current {
                 wallet::hybrid_discovery::store_progress(wdb.conn.0, answer, blocks)?;
             }
@@ -4185,7 +4235,11 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             // The scan already tried this batch with all addresses that it found, except for the
             // payloads that it did not have. An earlier scan of those had fewer addresses.
             if expanded && let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
-                for block in blocks.iter().filter(|block| !block.payloads_covered()) {
+                // An empty block has no missing payloads, even when the source omitted the
+                // payload flag.
+                for block in blocks.iter().filter(|block| {
+                    !block.payloads_covered() && !block.ironwood().commitments().is_empty()
+                }) {
                     for table in ["hybrid_scanned_blocks", "hybrid_discovered_blocks"] {
                         self.conn.0.execute(
                             &format!("DELETE FROM {table} WHERE height = ?1"),
@@ -6037,6 +6091,31 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<
             &self.params,
             account,
             height,
+            false,
+        )
+    }
+
+    /// Returns only notes received by the account's switched Ironwood key by
+    /// `height` and unspent at that height, in commitment tree order.
+    ///
+    /// Use [`WalletRead::get_switched_ironwood_keys`] for the corresponding viewing
+    /// key. Like [`Self::get_unspent_ironwood_notes_at_historical_height`], this
+    /// does not check witness availability or apply transaction construction filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a note cannot be reconstructed.
+    pub fn get_unspent_switched_ironwood_notes_at_historical_height(
+        &self,
+        account: AccountUuid,
+        height: BlockHeight,
+    ) -> Result<Vec<ReceivedNote<ReceivedNoteId, orchard::note::Note>>, SqliteClientError> {
+        wallet::orchard::get_unspent_ironwood_notes_at_historical_height(
+            self.conn.borrow(),
+            &self.params,
+            account,
+            height,
+            true,
         )
     }
 

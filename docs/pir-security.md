@@ -88,13 +88,19 @@ payload finds it then.
 Queries hide which tags a wallet asks for. Every table of a span gets a query for each of them, and
 their number is rounded up to a multiple of 32. The server still sees when a wallet asks, for which
 spans and in how many rounds. A further round for a span suggests that the wallet found a payment
-there. This assumes an honest server. A dishonest one can give each wallet its own table, or put a
+there. Returning to older spans can also reveal that the wallet started watching more addresses.
+This assumes an honest server. A dishonest one can give each wallet its own table, or put a
 forged payment to an address that it knows into one and see from a further round that the wallet has
 that address. After a bad row, the wallet goes on with the search as if the row were empty and only
 then reports it, so the search looks the same. A table that returns more outputs than it has counts
 as bad too, since a server could otherwise make up payments that keep the wallet asking. How much
-there is to fetch is still up to the server, so an app limits the time of a search. The next search
-after a bad row asks for everything again, which a server that placed the bad row can see.
+there is to fetch is still up to the server, so an app limits the time of a search. The client
+limits older map chunks to 64 MiB in total, separate from the inline map and payment data.
+
+The client remembers a malformed row with the table's answers. Repeating the same search with
+the same client and map returns the error without querying those rows again. Replacing the table
+or clearing the cache allows a fresh query. A reply that fails the header or decoding checks
+instead invalidates the entire answer cache, so the next search retries all tables together.
 
 ## Application transports
 

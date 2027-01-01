@@ -1,7 +1,7 @@
 //! Payments from a wallet that relies on searches by tag.
 use super::{
     hybrid::{
-        NETWORK, Payment, blocks, fund_and_propose, mixed_payment, ordinary_blocks, payment_pair,
+        self, NETWORK, Payment, blocks, mixed_payment, ordinary_blocks, payment_pair,
         scan_without_payloads, store_tree,
     },
     progress::{answer, empty_block, found, queue, resume, search},
@@ -14,7 +14,7 @@ use zcash_client_backend::{
     pq_shielded::{
         self,
         hybrid_ironwood::{
-            AccountTracker, ViewingKey, WalletHistory, create, create_with_before_store,
+            AccountTracker, Address, ViewingKey, WalletHistory, create, create_with_before_store,
         },
     },
 };
@@ -39,6 +39,18 @@ fn funded(factory: TestDbFactory) -> Wallet {
     store_switched_key(&mut st);
     st.generate_and_scan_empty_blocks(3);
     st
+}
+
+/// An address of a stranger, who finds payments by their tags.
+fn recipient(st: &Wallet) -> Address {
+    ViewingKey::new(stranger(st).payment_viewing_key().unwrap())
+        .receiver_at(0u32, zip32::Scope::External)
+        .with_pir_discovery(true)
+}
+
+fn fund_and_propose(st: &mut Wallet, amount: u64) -> pq_shielded::Proposal<AccountUuid> {
+    let to = recipient(st);
+    hybrid::fund_and_propose(st, &to, amount)
 }
 
 /// Mines a transaction in a block that the wallet reads without payloads.
@@ -106,13 +118,10 @@ fn a_wallet_that_searches_by_tag_waits_for_its_own_payment_before_the_next_one()
 fn propose_with_a_pair(st: &Wallet) -> pq_shielded::Proposal<AccountUuid> {
     let network = *st.network();
     let account = st.test_account().unwrap().id();
-    let to = ViewingKey::new(stranger(st).payment_viewing_key().unwrap())
-        .receiver_at(0u32, zip32::Scope::External)
-        .with_pir_discovery(true)
-        .encode(network.network_type());
+    let to = recipient(st).encode(network.network_type());
     let amount = Zatoshis::const_from_u64(36_000);
     let payment = pq_shielded::Payment::without_memo(to.parse().unwrap(), amount);
-    let request = Request::IronwoodPayment(payment);
+    let request = Request::IronwoodPayment(vec![payment]);
     let proposal = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
     assert_eq!(proposal.terms().outputs(), &[36_000, 0]);
     proposal

@@ -183,25 +183,43 @@ pub(in crate::wallet::one_time_ivk) fn queue_payment<P: Parameters>(
 }
 
 /// Whether `tx`'s action `action_index` is exactly the action `note` describes: the same
-/// action nullifier, note commitment, ephemeral key and ciphertext prefix. A directory
-/// authenticates a note and its position but not the transaction or action it names, so
-/// every check of that claim against raw bytes uses this, whether the raw transaction
-/// arrives before admission or after it.
+/// action nullifier, note commitment, ephemeral key and ciphertext prefix. A JoinSplit output
+/// with the nullifier it is paired with counts as an action, numbered across all of the
+/// transaction's JoinSplits. A directory authenticates a note and its position but not the
+/// transaction or action it names, so every check of that claim against raw bytes uses this,
+/// whether the raw transaction arrives before admission or after it.
 pub(in crate::wallet::one_time_ivk) fn action_holds(
     tx: &zcash_primitives::transaction::Transaction,
     action_index: u32,
     note: &EncryptedNote,
 ) -> bool {
+    let Ok(index) = usize::try_from(action_index) else {
+        return false;
+    };
+    let holds = |nullifier, cmx, ephemeral_key, enc_ciphertext: &[u8; 580]| {
+        let prefix = enc_ciphertext[..52].try_into().expect("52-byte prefix");
+        note.matches_compact(nullifier, cmx, ephemeral_key, prefix)
+    };
+    if let Some(bundle) = tx.ironwood_joinsplits() {
+        return bundle.outputs().nth(index).is_some_and(|item| {
+            let output = item.output;
+            holds(
+                item.rho.to_bytes(),
+                output.cmx().to_bytes(),
+                output.ephemeral_key().0,
+                output.enc_ciphertext(),
+            )
+        });
+    }
     tx.ironwood_bundle()
-        .and_then(|b| b.actions().get(usize::try_from(action_index).ok()?))
+        .and_then(|b| b.actions().get(index))
         .is_some_and(|a| {
-            note.matches_compact(
+            let encrypted = a.encrypted_note();
+            holds(
                 a.nullifier().to_bytes(),
                 a.cmx().to_bytes(),
-                a.encrypted_note().epk_bytes,
-                a.encrypted_note().enc_ciphertext[..52]
-                    .try_into()
-                    .expect("52-byte prefix"),
+                encrypted.epk_bytes,
+                &encrypted.enc_ciphertext,
             )
         })
 }

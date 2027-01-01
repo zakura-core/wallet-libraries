@@ -30,7 +30,7 @@ const FINAL_RECIPIENT_SEED: u8 = 9;
 const TWO_NOTE_PAYMENT_FEE: u64 = 64_000;
 const FIVE_NOTE_PAYMENT_FEE: u64 = 80_000;
 /// How many old Orchard notes the account starts with.
-const ORCHARD_NOTES: usize = 21;
+const ORCHARD_NOTES: usize = 11;
 
 pub(super) async fn run(
     phase: Phase,
@@ -153,7 +153,8 @@ fn payment(network: &LocalNetwork, seed: u8, amount: u64) -> Request {
     let to = to.to_zcash_address(network.network_type());
     let amount = Some(Zatoshis::from_u64(amount).unwrap());
     let memo = Some("Lunch".parse::<Memo>().unwrap().into());
-    Request::IronwoodPayment(Payment::new(to, amount, memo, None, None, vec![]).unwrap())
+    let payment = Payment::new(to, amount, memo, None, None, vec![]).unwrap();
+    Request::IronwoodPayment(vec![payment])
 }
 
 /// The keys of the first account of the wallet whose seed repeats `seed`.

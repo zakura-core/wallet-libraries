@@ -1,7 +1,7 @@
 //! A standalone consumer: opens and reopens a companion with no wallet backend.
 //! An empty watch set needs no publication I/O and grants no financial authority.
 use zakura_pir_client::transparent::{
-    BatchState, HttpExchange, HttpFailure, HttpReply, HttpRequest, Outcome,
+    BatchState, HttpExchange, HttpFailure, HttpReply, HttpRequest, NetworkType, Outcome,
     TransparentHistoryRecovery, TransparentHistoryRecoveryConfig,
     engine::{Acceptance, Anchor, ChainView},
     recovery_types::{AccountLifecycle, ChainPoint, RecoveryBlockHash, TransparentAddressWatchSet},
@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir(&directory)?;
     let path = directory.join("companion.sqlite");
     let config = TransparentHistoryRecoveryConfig {
+        network: NetworkType::Main,
         source: b"standalone-example".to_vec(),
         account_binding: vec![1],
         origin: "https://example.invalid".into(),
