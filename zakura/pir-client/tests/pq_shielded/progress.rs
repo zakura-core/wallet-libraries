@@ -528,3 +528,48 @@ fn a_wallet_asks_for_ten_addresses_after_the_last_that_it_knows_of() {
         assert_eq!(resume(&st).tags.lookups().len(), addresses + 20);
     }
 }
+
+/// A later payment can show that the wallet has addresses that an earlier block pays. The client
+/// goes back for them, but a wallet that reads the blocks one by one does not know them yet when it
+/// reads the earlier block. That block must stay open until the wallet has the payment.
+#[test]
+fn an_earlier_block_stays_open_until_a_later_address_is_known() {
+    let mut st = wallet();
+    store_switched_key(&mut st);
+    st.generate_and_scan_empty_blocks(3);
+    // The wallet watches addresses 0 to 9, and each payment shows the address of the one before.
+    let payments = [20, 10, 9].map(|index| payment_pair(&st, index).0);
+    let mined = payments.each_ref().map(|tx| {
+        let prior = st.latest_cached_block().unwrap().chain_state().clone();
+        (st.generate_next_block_from_tx(1, tx).0, prior)
+    });
+    let [first, second, last] = mined.each_ref().map(|(height, _)| *height);
+    st.wallet_mut().update_chain_tip(last).unwrap();
+    let full = blocks(&st, first, 3).0;
+
+    let mut searches = 0;
+    while first_undiscovered(&st) <= last {
+        searches += 1;
+        assert!(searches < 5, "the search does not end");
+        let mut session = resume(&st);
+        assert_eq!(session.first(), first);
+        let outputs = full.iter().rev().flat_map(tagged_outputs);
+        let ours: Vec<_> = outputs.filter(|o| session.tags.read(o)).collect();
+        let by_tag = session.answered((last, full[2].hash()), ours);
+        let heights: std::collections::BTreeSet<_> = found(&by_tag).into_iter().collect();
+        assert!(heights.into_iter().eq([first, second, last]));
+        assert!(queue(&mut st, &by_tag));
+        for (height, prior) in &mined {
+            let ordinary = ordinary_blocks(&st, *height, 1);
+            search(&mut st, &by_tag, &ordinary, prior);
+        }
+        let all = payments.each_ref().map(|tx| receipt_count(&st, tx)) == [2; 3];
+        assert_eq!(
+            first_undiscovered(&st) > last,
+            all,
+            "after search {searches}"
+        );
+    }
+    assert!(searches > 1);
+    assert_eq!(payments.each_ref().map(|tx| receipt_count(&st, tx)), [2; 3]);
+}
