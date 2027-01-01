@@ -72,8 +72,10 @@ pub fn apply_public_transaction<D: EnhancementStore>(
         return Err(Mismatch(id));
     }
     let height = context.mined.map(|(height, _)| height);
-    // A spend-only record preserves history, but no hybrid note has a scanned position yet.
-    let hybrid = compact.is_some_and(CompactTx::has_ironwood_payloads)
+    // The block may have come without payloads, or none of them had a tag that the wallet knows. The
+    // transaction then still shows what it sent and its change. A scan finds the place of such a
+    // note later, see `WalletRead::unplaced_hybrid_transactions`.
+    let hybrid = compact.is_some()
         && height.is_some_and(|h| {
             params.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu9, h)
         });

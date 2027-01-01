@@ -2558,6 +2558,17 @@ pub trait WalletRead {
         Ok(HashMap::new())
     }
 
+    /// The saved transactions that may be mined in these blocks and have a hybrid note whose place in
+    /// the note commitment tree is unknown, since the wallet read them without their block. A scan
+    /// uses their payloads, so that it finds the note in a block that comes without payloads.
+    #[cfg(feature = "orchard")]
+    fn unplaced_hybrid_transactions(
+        &self,
+        _range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<TxId, Transaction>, Self::Error> {
+        Ok(HashMap::new())
+    }
+
     /// Returns the memo for a note.
     ///
     /// Returns `Ok(None)` if the note is known to the wallet but memo data has not yet been

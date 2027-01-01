@@ -592,6 +592,14 @@ impl WalletRead for TestDb {
         self.wallet_db.known_ironwood_spends(range)
     }
 
+    #[cfg(feature = "orchard")]
+    fn unplaced_hybrid_transactions(
+        &self,
+        range: core::ops::RangeInclusive<BlockHeight>,
+    ) -> Result<HashMap<TxId, Transaction>, Self::Error> {
+        self.wallet_db.unplaced_hybrid_transactions(range)
+    }
+
     fn get_memo(&self, note_id: NoteId) -> Result<Option<Memo>, Self::Error> {
         self.wallet_db.get_memo(note_id)
     }

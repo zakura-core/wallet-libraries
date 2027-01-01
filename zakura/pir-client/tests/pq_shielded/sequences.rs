@@ -615,16 +615,6 @@ struct Seen {
     spent_by: Option<TxId>,
 }
 
-impl Seen {
-    /// Whether the wallet only knows the note from its whole transaction. A search by tag leads to
-    /// that if the transaction has another note of the wallet, or spends one. Until a full scan,
-    /// the wallet can't spend the note and doesn't see that it was spent. See
-    /// `a_restore_by_tag_sees_that_untagged_change_was_spent`.
-    fn is_unplaced(&self) -> bool {
-        self.position.is_none() && self.nullifier.is_none()
-    }
-}
-
 /// The history of both accounts. Transactions are named by where they are mined, since changing the
 /// encryption of a payment changes its ID.
 type History = [Vec<(TransactionSummary, AccountActivity)>; 2];
@@ -1139,6 +1129,7 @@ impl App {
         let ledger = chain.ledger();
         let notes = self.notes();
         let full = self.read_in_full();
+        let up_to_date = self.up_to_date(chain);
         let tagged = within_reach_of_tags(chain.txs().map(|(_, tx)| tx), self.restored);
         let undiscovered = first_undiscovered(&self.st).into();
         for (id, seen) in &notes {
@@ -1160,11 +1151,17 @@ impl App {
                 let by_tag = tagged.contains(id) && !self.misled && expected.height < undiscovered;
                 let in_full = full.contains(&expected.height);
                 assert!(coin.hybrid && !by_tag && !in_full, "{id:?}: {expected:?}");
+                let downloaded = self.bodies.contains(&id.0);
                 if seen.nullifier.is_some() {
                     assert_eq!(seen.nullifier, coin.nullifier, "{id:?}");
                 } else {
-                    assert!(self.bodies.contains(&id.0), "{id:?}: {expected:?}");
+                    assert!(downloaded, "{id:?}: {expected:?}");
                 }
+                // It reads the block of a transaction that it has again.
+                assert!(
+                    !(downloaded && up_to_date),
+                    "nothing leads to the place of {id:?}"
+                );
             }
             assert!(
                 seen.spent_by.is_none() || seen.spent_by == expected.spent_by,
@@ -1184,7 +1181,6 @@ impl App {
             );
         }
 
-        let up_to_date = self.up_to_date(chain);
         let all_payloads = self.has_all_payloads();
         for (index, account) in self.accounts.into_iter().enumerate() {
             let sent: HashSet<_> = (chain.txs())
@@ -1210,7 +1206,7 @@ impl App {
             if self.can_send_by_tag(account) {
                 // Nobody else has its seed, so it can only have spent notes that it knew of.
                 let known = notes.iter();
-                let known = known.filter(|(_, seen)| seen.account == index && !seen.is_unplaced());
+                let known = known.filter(|(_, seen)| seen.account == index);
                 let known = known.filter_map(|(id, _)| ledger[id].spent_by);
                 let missing = known.filter(|tx| sent.contains(tx) && !self.bodies.contains(tx));
                 assert_eq!(missing.count(), 0, "relies on tags without what it sent");
@@ -1235,10 +1231,6 @@ impl App {
             let has_place = notes.get(id).is_some_and(|seen| seen.position.is_some());
             if coin.kind.pool().is_some() {
                 match notes.get(id) {
-                    Some(seen) if seen.is_unplaced() => {
-                        balances[coin.account][coin.kind as usize] += coin.value;
-                        continue;
-                    }
                     Some(seen) => assert_eq!(seen.spent_by, expected.spent_by, "{id:?}"),
                     // Without payloads the wallet can't find hybrid notes.
                     None => {
@@ -1295,16 +1287,19 @@ impl App {
         self.receive_records(chain);
         self.check(chain, tip);
         self.deliver(bodies, usize::MAX).await;
-        // A whole transaction can show more of its notes, and so more blocks to read.
-        self.search_all(chain, Order::Random, rng);
-        self.deliver(bodies, usize::MAX).await;
+        // A whole transaction can show more of its notes, and so more blocks to read and more
+        // transactions to download.
+        while !self.up_to_date(chain) {
+            self.search_all(chain, Order::Random, rng);
+            self.deliver(bodies, usize::MAX).await;
+        }
         self.check(chain, tip);
     }
 
     fn has_every_note(&self, chain: &Chain) -> bool {
         let (ledger, notes) = (chain.ledger(), self.notes());
         let mut ids = ledger.keys().filter(|id| id.1.pool().is_some());
-        ids.all(|id| notes.get(id).is_some_and(|seen| !seen.is_unplaced()))
+        ids.all(|id| notes.contains_key(id))
     }
 
     /// Reads everything and checks it.
@@ -1928,11 +1923,13 @@ async fn check_case(case: &Case) {
         "a restored wallet shows something else"
     );
 
-    // They also restore every payment that has a tag, without the payloads of the others. The
-    // history can still lack what the wallet sent in a payment without a tag of its own. A full scan
-    // then adds the rest.
+    // They also restore every payment that has a tag, without the payloads of the others. If all
+    // hybrid payments do, that is everything. A full scan then adds the rest.
     let mut by_tag = App::restored(&world.app);
     by_tag.restore_by_tag(chain, &world.bodies, rng).await;
+    if by_tag.has_every_note(chain) {
+        assert_eq!(by_tag.history(chain), history, "tags show something else");
+    }
     by_tag
         .catch_up((chain, &world.bodies), Order::Random, rng)
         .await;
@@ -2082,7 +2079,6 @@ fn a_seed_restores_every_kind_of_payment_over_private_queries() {
 /// the payment for the note that it spent, and sees the change in it. It must also see that the
 /// change was spent later.
 #[test]
-#[ignore = "the wallet misses such change, or stores it without its nullifier"]
 fn a_restore_by_tag_sees_that_untagged_change_was_spent() {
     let mut world = World::new(0, false);
     world.pay_ironwood(

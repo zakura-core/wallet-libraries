@@ -14,6 +14,13 @@ and this library adheres to Rust's notion of
 
 ### Fixed
 
+- A wallet that finds its payments by tag no longer keeps spent change in its balance when the change
+  has no tag and shows up only in a downloaded transaction. The wallet reads its block again, with the
+  other scanned blocks of the same 1,000 heights, and can then also spend the change.
+
+- A downloaded transaction again shows the hybrid payments that the wallet sent in it, and its change,
+  if the wallet read the block without payloads or found no tag of its own there.
+
 - After a rewind, a scan recognizes the spend of an Ironwood note before it finds the note again.
 
 - Lowering the birthday of an account that has hybrid addresses makes the wallet search the blocks
