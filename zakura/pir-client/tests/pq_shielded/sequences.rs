@@ -57,7 +57,7 @@ use zcash_client_backend::{
         },
     },
     pq_shielded::hybrid_ironwood::{
-        Address, DiscoveryAnswer, EnhancementError, TagDiscovery, ViewingKey, WalletHistory,
+        Address, DiscoveryAnswer, DiscoverySession, EnhancementError, ViewingKey, WalletHistory,
         enhance_public,
     },
     proto::compact_formats::{ChainMetadata, CompactBlock, CompactTx},
@@ -968,14 +968,8 @@ impl App {
 
     /// The notes that a new search of all blocks since NU9 finds. This changes nothing.
     fn search_from_the_start(&self, chain: &Chain) -> BTreeSet<CoinId> {
-        let db = self.st.wallet().db();
-        let issued = db.hybrid_address_counts().unwrap();
-        let keys = db.get_switched_ironwood_keys().unwrap();
-        let accounts = keys.into_iter().map(|(account, key)| {
-            let issued = issued.get(&account).copied().unwrap_or_default();
-            (account, key, issued)
-        });
-        let mut tags = TagDiscovery::new(NETWORK, accounts);
+        let session = DiscoverySession::from_block(self.st.wallet().db(), NETWORK, NU9.into());
+        let mut tags = session.unwrap().tags;
         let mut found = BTreeSet::new();
         for block in chain.serve(&(NU9..chain.height() + 1), true).0 {
             for output in tagged_outputs(&block) {
