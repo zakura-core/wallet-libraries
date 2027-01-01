@@ -570,7 +570,10 @@ fn channel_and_change_keep_only_twenty_skipped_counters() {
         assert_eq!(incoming.read_tagged(&chain[n]).len(), 1);
         assert_eq!(change.read_tagged(&chain[n]).received.len(), 1);
         if n != 0 {
-            assert!(!watched(n, &incoming, &change));
+            let mut tags = outputs(&chain[n]).map(|(_, item)| tag(item.payload));
+            // The channel keeps its last two counters, and 2 is older.
+            assert_eq!(incoming.watches(&tags.next().unwrap()), n != 2);
+            assert!(!change.watches(&tags.next().unwrap()));
         }
         match n {
             22 => assert!(watched(1, &incoming, &change)),
@@ -585,6 +588,28 @@ fn channel_and_change_keep_only_twenty_skipped_counters() {
     assert!(incoming.read_tagged(&chain[44]).is_empty());
     assert_eq!(incoming.read(&chain[44])[0].note.value().inner(), 45);
     assert_eq!(incoming.read_tagged(&chain[45])[0].note.value().inner(), 46);
+}
+
+/// Two wallets with one seed don't know of each other's payments, so both use the same counters.
+/// The recipient finds them by tags while the counters are among the last two of the channel.
+#[test]
+fn payments_with_a_recent_counter_used_twice_are_found() {
+    let rng = &mut StdRng::seed_from_u64(75);
+    let [alice, bob] = [1, 2].map(account);
+    let mut desktop = AccountTracker::new(NETWORK, alice.clone());
+    let mut chain = vec![pay(&mut desktop, payment(&alice, &bob, 1), rng)];
+    let mut phone = desktop.clone();
+    for value in 2..=4 {
+        chain.push(pay(&mut desktop, payment(&alice, &bob, value), rng));
+    }
+    // These use counters 1 and 2, when the last one was 3.
+    for value in [100, 200] {
+        chain.push(pay(&mut phone, payment(&alice, &bob, value), rng));
+    }
+    let values = |found: Notes| found.into_iter().map(|n| n.2).collect::<Vec<_>>();
+    let all = [1, 2, 3, 4, 100, 200];
+    assert_eq!(values(scan(&bob, &chain).0), all);
+    assert_eq!(values(scan_tags(&bob, &chain).0), [1, 2, 3, 4, 200]);
 }
 
 /// Payments continue through a restore from any height without using a counter twice.

@@ -11,6 +11,9 @@ and this library adheres to Rust's notion of
 
 - `data_api::HybridPayment::store` also requires `HybridHistory` of the store, and so do the
   functions that create a hybrid payment.
+- Hybrid trackers keep looking for the last two counters of each channel, so a search by tag finds
+  a payment whose counter was used twice, as two wallets with one seed can do. Blocks that were
+  searched before are not searched again.
 
 ### Added
 
