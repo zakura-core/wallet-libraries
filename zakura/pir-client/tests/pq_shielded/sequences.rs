@@ -12,7 +12,8 @@
 //!
 //! After every step, the wallet must still show all that it showed before, except for what a rewind
 //! drops. A second random test has a user who changes how the wallet finds payments, and copies
-//! addresses that ask senders for tags or not, as that setting says.
+//! addresses that ask senders for tags or not, as that setting says. In a third one, two wallets
+//! with the same seed do so next to each other.
 //!
 //! Two limits: Sapling, Orchard and ordinary transparent coins are received but never spent, and
 //! balances aren't checked from a rewind until the end of the case, since the wallet waits for
@@ -242,6 +243,8 @@ enum Step {
         batches: usize,
     },
     ChangeMode(Mode),
+    /// The user goes on with the other wallet that has the same seed, if there is one.
+    OtherWallet,
     /// Copies the first hybrid address of an account, in the form that fits the mode.
     CopyAddress {
         account: usize,
@@ -352,6 +355,23 @@ fn cases() -> impl Strategy<Value = Case> {
 /// Cases in which the user changes the mode and copies addresses. They start as an app without the
 /// setting does, and go back to that whenever the mode is [`Mode::Scanning`].
 fn mode_cases() -> impl Strategy<Value = Case> {
+    cases_of(mode_step().boxed())
+}
+
+/// The same with two wallets, which the user turns to again and again.
+fn shared_seed_cases() -> impl Strategy<Value = Case> {
+    cases_of(prop_oneof![5 => mode_step(), 1 => Just(Step::OtherWallet)].boxed())
+}
+
+fn cases_of(step: BoxedStrategy<Step>) -> impl Strategy<Value = Case> {
+    (any::<u64>().no_shrink(), prop::collection::vec(step, 6..32)).prop_map(|(seed, steps)| Case {
+        seed,
+        all_tagged: false,
+        steps,
+    })
+}
+
+fn mode_step() -> impl Strategy<Value = Step> {
     let flag = any::<bool>;
     let order = || {
         prop_oneof![
@@ -365,7 +385,7 @@ fn mode_cases() -> impl Strategy<Value = Case> {
         3 => Just(Mode::Pir),
         2 => Just(Mode::Both),
     ];
-    let step = prop_oneof![
+    prop_oneof![
         4 => mode.prop_map(Step::ChangeMode),
         3 => (0..2usize).prop_map(|account| Step::CopyAddress { account }),
         9 => (any::<[u8; 2]>(), prop::bool::weighted(0.15), flag())
@@ -403,12 +423,7 @@ fn mode_cases() -> impl Strategy<Value = Case> {
                 old_answer,
                 batches,
             }),
-    ];
-    (any::<u64>().no_shrink(), prop::collection::vec(step, 6..32)).prop_map(|(seed, steps)| Case {
-        seed,
-        all_tagged: false,
-        steps,
-    })
+    ]
 }
 
 /// The tag of a hybrid note.
@@ -756,6 +771,8 @@ struct App {
     mode: Mode,
     /// Whether it ever searched by tag.
     searched: bool,
+    /// The payments that this wallet made itself.
+    sent: HashSet<TxId>,
     /// The last answer of a tag server.
     answer: Option<DiscoveryAnswer>,
     /// Whether a tag server hid a payment from it.
@@ -793,6 +810,7 @@ impl App {
             shown: BTreeMap::new(),
             mode: Mode::Scanning,
             searched: false,
+            sent: HashSet::new(),
             answer: None,
             misled: false,
             restored: None,
@@ -1438,7 +1456,7 @@ impl App {
                  all payloads: {all_payloads}"
             );
             if self.can_send_by_tag(account) {
-                // Nobody else has its seed, so it can only have spent notes that it knew of.
+                // A wallet with the same seed may have spent others, which this one can't know.
                 let known = notes.iter();
                 let known = known.filter(|(_, seen)| seen.account == index);
                 let known = known.filter_map(|(id, _)| ledger[id].spent_by);
@@ -1625,6 +1643,9 @@ pub(super) fn account_keys(st: &Wallet, index: usize) -> SpendingKeys {
 struct World {
     chain: Chain,
     app: App,
+    /// Another wallet with the same seed. It also follows the chain, but neither knows what the
+    /// other one does except from the chain.
+    other: Option<App>,
     /// Payments that wait for the next block.
     waiting: Vec<Tx>,
     /// Every full transaction ever made, for the wallet to download.
@@ -1668,6 +1689,7 @@ impl World {
                 tip: start.unwrap_or_else(chain_start),
             },
             app,
+            other: None,
             waiting: vec![],
             mixed_funding: funding.txid(),
             bodies: HashMap::from([(funding.txid(), funding)]),
@@ -1691,8 +1713,10 @@ impl World {
         let txs = std::mem::take(&mut self.waiting);
         self.chain.mine(txs, &mut self.rng);
         let tip = self.chain.height().into();
-        self.app.st.wallet_mut().update_chain_tip(tip).unwrap();
-        self.app.has_records = false;
+        for app in [&mut self.app].into_iter().chain(&mut self.other) {
+            app.st.wallet_mut().update_chain_tip(tip).unwrap();
+            app.has_records = false;
+        }
     }
 
     fn mine_waiting(&mut self) {
@@ -1739,6 +1763,17 @@ impl World {
     /// are on the chain or may still get there. A first payment gets its secret from encryption.
     fn next_tag(&self, from: usize, to: usize, address: Option<u32>) -> Tag {
         let txs = self.chain.txs().map(|(_, tx)| tx).chain(&self.waiting);
+        // One of two wallets may not know what the other one sent.
+        let mut known: Option<HashSet<_>> = None;
+        if self.other.is_some() && from < 2 {
+            let spenders = self
+                .app
+                .notes()
+                .into_values()
+                .filter_map(|seen| seen.spent_by);
+            known = Some(spenders.chain(self.app.sent.iter().copied()).collect());
+        }
+        let txs = txs.filter(|tx| known.as_ref().is_none_or(|known| known.contains(&tx.id)));
         let coins = txs.flat_map(|tx| &tx.coins);
         let to_it =
             coins.filter(|coin| (coin.from, coin.account, coin.address) == (from, to, address));
@@ -1922,6 +1957,9 @@ impl World {
         let spends = spends.into_iter().map(|(id, _)| id).collect();
         let compact = Some(self.compact(&tx));
         self.bodies.insert(tx.txid(), tx.clone());
+        if from < 2 {
+            self.app.sent.insert(tx.txid());
+        }
         self.waiting.push(Tx {
             id: tx.txid(),
             compact,
@@ -1982,7 +2020,9 @@ impl World {
             return;
         }
         let dropped = self.chain.rewind(old_tip - count as u32);
-        self.app.rewind(&self.chain.tip, &mut self.scan_rng);
+        for app in [&mut self.app].into_iter().chain(&mut self.other) {
+            app.rewind(&self.chain.tip, &mut self.scan_rng);
+        }
         let known: HashSet<_> = self
             .chain
             .txs()
@@ -2147,6 +2187,7 @@ impl World {
                 }
             }
             Step::ChangeMode(mode) => self.app.mode = *mode,
+            Step::OtherWallet => self.turn_to_other_wallet(),
             Step::CopyAddress { account } => self.copy_address(*account),
             Step::PayCopied { picks, ignores, .. } => {
                 if self.copied.is_empty() {
@@ -2178,7 +2219,15 @@ impl World {
                 }
             }
         }
-        self.app.check(&self.chain, self.forgotten_at);
+        for app in [&mut self.app].into_iter().chain(&mut self.other) {
+            app.check(&self.chain, self.forgotten_at);
+        }
+    }
+
+    fn turn_to_other_wallet(&mut self) {
+        if let Some(other) = &mut self.other {
+            std::mem::swap(&mut self.app, other);
+        }
     }
 
     fn copy_address(&mut self, account: usize) {
@@ -2311,6 +2360,31 @@ async fn check_mode_case(case: &Case) {
     }
 }
 
+/// Runs the steps with two wallets that have the same seed. Neither shows what was never paid, counts
+/// a note twice or forgets one. After a full scan, both show the same.
+async fn check_shared_seed_case(case: &Case) {
+    let mut world = World::new(case.seed, false);
+    world.has_modes = true;
+    let mut other = App::new(TestDbFactory::file_backed());
+    let tip = world.chain.height().into();
+    other.st.wallet_mut().update_chain_tip(tip).unwrap();
+    world.other = Some(other);
+    let history = world.run_all(&case.steps).await;
+    world.turn_to_other_wallet();
+    let (chain, rng) = (&world.chain, &mut world.scan_rng);
+    let all = (chain, &world.bodies);
+    world.app.catch_up(all, Order::Random, rng).await;
+    assert_eq!(world.app.history(chain), history, "the wallets disagree");
+    for mode in [Mode::Pir, Mode::Scanning] {
+        world.mine();
+        for _ in 0..2 {
+            world.change_mode(mode).await;
+            assert_eq!(world.app.history(&world.chain), history, "{mode:?}");
+            world.turn_to_other_wallet();
+        }
+    }
+}
+
 #[test]
 fn a_wallet_shows_what_the_chain_pays_it() {
     try_cases(cases(), check_case);
@@ -2321,6 +2395,13 @@ fn a_wallet_shows_what_the_chain_pays_it() {
 #[test]
 fn changing_modes_never_forgets_a_payment() {
     try_cases(mode_cases(), check_mode_case);
+}
+
+/// The user has the seed in two wallets, such as on a desktop and a phone, each of which finds
+/// payments in its own way.
+#[test]
+fn two_wallets_with_one_seed_agree_after_a_full_scan() {
+    try_cases(shared_seed_cases(), check_shared_seed_case);
 }
 
 fn try_cases(cases: impl Strategy<Value = Case>, check: impl AsyncFn(&Case)) {
@@ -2535,6 +2616,40 @@ fn a_balance_stays_when_the_mode_changes() {
             world.change_mode(mode).await;
             assert_eq!(balance(&world), 10, "{mode:?}");
         }
+    });
+}
+
+/// Two wallets with one seed each pay the same address and don't know of each other's payment, so
+/// both payments have the same tag number.
+#[test]
+#[ignore = "a search by tag stops looking for a number once it has found a payment with it"]
+fn a_search_finds_both_payments_with_the_same_tag_number() {
+    let mut world = World::new(0, false);
+    world.has_modes = true;
+    let pay = |world: &mut World| {
+        let to = To {
+            tagged: true,
+            ..To::new(0, 0, true)
+        };
+        let other = To::new(2, 0, false);
+        let to = [(to, Scope::External, 100_000), (other, Scope::External, 1)];
+        world.pay_ironwood(vec![], 2, to);
+        world.waiting.pop().unwrap()
+    };
+    let opens_channel = pay(&mut world);
+    world.waiting.push(opens_channel);
+    world.mine();
+    let payments = [pay(&mut world), pay(&mut world)];
+    futures::executor::block_on(async {
+        for payment in payments {
+            world.waiting.push(payment);
+            world.mine();
+            world.change_mode(Mode::Pir).await;
+        }
+        let by_tag = world.app.notes().len();
+        world.change_mode(Mode::Scanning).await;
+        assert_eq!(world.app.notes().len(), 3, "a full scan finds all");
+        assert_eq!(by_tag, 3, "a search misses a payment");
     });
 }
 
