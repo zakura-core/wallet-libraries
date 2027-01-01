@@ -102,7 +102,10 @@ python3 scripts/dev.py test --config hybrid-kem -p zakura-client-backend \
 
 `pq_shielded::sequences` does the same for a SQLite wallet and every type of
 payment. Its wallets also switch between full scans, scans without payloads and
-searches by tag. A case takes seconds, so use fewer:
+searches by tag. After each step they must still show every payment that they
+showed before. In `changing_modes_never_forgets_a_payment`, a user changes the
+mode of a wallet and copies addresses that ask senders for tags or not. A case
+takes seconds, so use fewer:
 
 ```sh
 python3 scripts/dev.py test --config pq-shielded-regtest pq_shielded::sequences --cases 100
