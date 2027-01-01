@@ -19,7 +19,10 @@ use zcash_client_backend::{
         },
         wallet::ConfirmationsPolicy,
     },
-    proto::compact_formats::{CompactBlock, CompactOrchardAction, CompactTx},
+    proto::compact_formats::{
+        CompactBlock, CompactIronwoodJoinSplit, CompactIronwoodOutput, CompactOrchardAction,
+        CompactTx,
+    },
 };
 use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::builder::PRE_NU7_DEFAULT_TX_EXPIRY_DELTA;
@@ -668,7 +671,7 @@ fn joinsplit_output(
     ovk: &OutgoingViewingKey,
     value: u64,
     memo: &MemoBytes,
-) -> (CompactOrchardAction, EnhanceRecord) {
+) -> (CompactIronwoodOutput, EnhanceRecord) {
     let rho = Rho::from_bytes(&nf).unwrap();
     let note = Note::from_parts(
         recipient,
@@ -680,11 +683,11 @@ fn joinsplit_output(
     .unwrap();
     let output = JoinSplitOutput::rebuild(ovk, note, *memo.as_array()).unwrap();
     let (compact, suffix) = output.enc_ciphertext().split_at(52);
-    let action = CompactOrchardAction {
-        nullifier: nf.to_vec(),
+    let compact = CompactIronwoodOutput {
         cmx: output.cmx().to_bytes().to_vec(),
         ephemeral_key: output.ephemeral_key().0.to_vec(),
         ciphertext: compact.to_vec(),
+        ..Default::default()
     };
     let record = EnhanceRecord::from_parts(EnhanceRecordParts {
         enc_ciphertext_suffix: suffix.try_into().unwrap(),
@@ -698,7 +701,7 @@ fn joinsplit_output(
         )
         .unwrap(),
     });
-    (action, record)
+    (compact, record)
 }
 
 /// A restored wallet learns whom its switched key paid in a JoinSplit, and with what memo. The
@@ -733,8 +736,11 @@ fn a_joinsplit_payment_is_recovered_and_its_filler_retired() {
     block.vtx = vec![CompactTx {
         txid: vec![42; 32],
         index: 1,
-        ironwood_actions: vec![payment, filler],
         ironwood_bundle_variant: 1,
+        ironwood_join_splits: vec![CompactIronwoodJoinSplit {
+            nullifiers: vec![nf.to_bytes().to_vec(), vec![9; 32]],
+            outputs: vec![payment, filler],
+        }],
         ..Default::default()
     }];
     let replaced = st.cache().0.execute(
