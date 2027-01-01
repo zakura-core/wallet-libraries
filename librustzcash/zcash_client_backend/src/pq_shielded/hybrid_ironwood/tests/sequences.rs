@@ -348,7 +348,7 @@ fn check_tag_server(world: &World, who: usize) {
         let filled = payloads.fill::<()>(&bare(block)).unwrap();
         assert!(is_compact_form(&filled.vtx[0], &mined.tx));
         let view = filled.vtx[0]
-            .validated_ironwood(IronwoodProjection::CompactWithPayloads)
+            .validated_ironwood(IronwoodProjection::for_scan(&filled))
             .unwrap();
         assert!(has_payloads_of(view, &mined.tx));
         let known = view.outputs().map(|o| o.opaque_payload);
