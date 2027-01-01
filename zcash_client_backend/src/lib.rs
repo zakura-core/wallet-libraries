@@ -97,6 +97,9 @@
 #![cfg_attr(docsrs, doc(auto_cfg))]
 // Catch documentation errors caused by code changes.
 #![deny(rustdoc::broken_intra_doc_links)]
+// To check that a future of the Tor HTTP client is `Send`, the compiler recurses through every
+// future nested in it. That recursion is deeper than the default limit of 128.
+#![recursion_limit = "256"]
 
 // `test-dependencies` enables `zcash_proofs` for the test helpers that create proofs, and
 // those helpers also need the `pczt` feature. Cargo cannot enable a dependency only when two
@@ -123,8 +126,11 @@ pub mod serialization;
 #[cfg(feature = "sync-decryptor")]
 mod task;
 
-#[cfg(feature = "tor")]
+#[cfg(feature = "tor-custom-provider")]
 pub mod tor;
+
+#[cfg(zcash_unrecognized_consensus_branch = "allow")]
+compile_error!("zcash_client_backend does not yet support unrecognized consensus branches");
 
 pub use decrypt::{DecryptedOutput, TransferType, decrypt_transaction};
 

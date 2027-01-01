@@ -41,8 +41,10 @@ pub(crate) const DEFAULT_LOCK_TIME: u32 = 0;
 /// ZIP 248 variant 0 signature indices include every u16 value.
 pub(crate) const MAX_V7_SIGNATURE_COUNT: usize = u16::MAX as usize + 1;
 
-/// Governs whether a non-empty shielded bundle's `anchor` must be set in order to parse
-/// it into the form used by the payment protocol crates.
+/// Governs whether a shielded bundle's `anchor` must be set in order to parse it
+/// into the form used by the payment protocol crates. With [`AnchorRequirement::Required`],
+/// parsing fails if the anchor is absent from a bundle that contains a Sapling spend or
+/// an Orchard-protocol action, because those items depend on the anchor.
 ///
 /// [ZIP 374](https://zips.z.cash/zip-0374) makes Sapling and Orchard-family bundle anchors
 /// deferrable in V6 and later transactions, so operations that do not depend on the
@@ -63,8 +65,8 @@ pub(crate) enum AnchorRequirement {
     /// Only constructed when the `orchard` or `sapling` feature is enabled, as those
     /// are the only operations lenient enough to use it.
     NotRequired,
-    /// The operation requires the anchor's real value; parsing fails if it is absent
-    /// from a non-empty bundle.
+    /// The operation requires the anchor's real value. Parsing fails if the anchor is
+    /// absent from a bundle that contains a Sapling spend or an Orchard-protocol action.
     Required,
 }
 
@@ -95,13 +97,16 @@ impl AnchorRequirement {
     /// its anchor absent.
     ///
     /// - Preconditions: none.
-    /// - Inputs: `bundle_is_empty` is `true` when the bundle has no transaction items
-    ///   (no Sapling spends or outputs, or no Orchard-protocol actions).
+    /// - Inputs: `bundle_depends_on_anchor` is `true` when the bundle contains an item
+    ///   that depends on its anchor ([ZIP 374]): a Sapling spend, or an Orchard-protocol
+    ///   action. A Sapling output does not depend on the anchor.
     /// - Outputs: `true` if the requirement is [`AnchorRequirement::NotRequired`], or if
-    ///   the bundle is empty, because an empty bundle has nothing to prove or extract.
+    ///   the bundle does not depend on its anchor.
     /// - Side effects: none.
-    pub(crate) fn permits_absent_anchor(self, bundle_is_empty: bool) -> bool {
-        matches!(self, AnchorRequirement::NotRequired) || bundle_is_empty
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374#anchorsandpre-authorization
+    pub(crate) fn permits_absent_anchor(self, bundle_depends_on_anchor: bool) -> bool {
+        matches!(self, AnchorRequirement::NotRequired) || !bundle_depends_on_anchor
     }
 }
 
@@ -756,7 +761,7 @@ mod tests {
 
     use proptest::prelude::*;
     use zcash_protocol::{
-        consensus::BranchId,
+        consensus::{BlockHeight, BranchId},
         constants::{V5_TX_VERSION, V5_VERSION_GROUP_ID, mainnet},
     };
 
@@ -765,7 +770,7 @@ mod tests {
         FLAG_SHIELDED_MODIFIABLE, FLAG_TRANSPARENT_INPUTS_MODIFIABLE, Global, LOCK_TIME_THRESHOLD,
         MODIFIABLE_FLAGS,
     };
-    use crate::roles::creator::Creator;
+    use crate::testing::empty_pczt;
 
     use zcash_protocol::constants::{V6_TX_VERSION, V7_TX_VERSION};
 
@@ -823,22 +828,8 @@ mod tests {
             time: Some(REQUIRED_TIME),
             height: None,
         };
-        let consensus_branch_id = BranchId::Nu6_3.into();
-        let expiry_height = EXPIRY_DISABLED;
-        let coin_type = mainnet::COIN_TYPE;
-        let sapling_anchor = None;
-        let orchard_anchor = None;
-        let mut global = Creator::new(
-            consensus_branch_id,
-            expiry_height,
-            coin_type,
-            sapling_anchor,
-            orchard_anchor,
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-        .global;
+        let expiry_height = BlockHeight::from_u32(EXPIRY_DISABLED);
+        let mut global = empty_pczt(expiry_height).global;
         for version in [V5_TX_VERSION, V6_TX_VERSION, V7_TX_VERSION] {
             global.tx_version = version;
             for (inputs, expected) in [
@@ -1053,22 +1044,8 @@ mod tests {
     }
 
     fn global_with_flags(tx_version: u32, tx_modifiable: u8) -> Global {
-        let consensus_branch_id = BranchId::Nu6_3.into();
-        let expiry_height = EXPIRY_DISABLED;
-        let coin_type = mainnet::COIN_TYPE;
-        let sapling_anchor = None;
-        let orchard_anchor = None;
-        let mut global = Creator::new(
-            consensus_branch_id,
-            expiry_height,
-            coin_type,
-            sapling_anchor,
-            orchard_anchor,
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-        .global;
+        let expiry_height = BlockHeight::from_u32(EXPIRY_DISABLED);
+        let mut global = empty_pczt(expiry_height).global;
         global.tx_version = tx_version;
         global.tx_modifiable = tx_modifiable;
         global

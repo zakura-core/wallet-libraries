@@ -13,7 +13,7 @@ use shardtree::error::ShardTreeError;
 
 #[cfg(feature = "transparent-key-import")]
 use uuid::Uuid;
-use zcash_address::ParseError;
+use zcash_address::{ParseError, unified::Typecode};
 use zcash_client_backend::data_api::NoteFilter;
 use zcash_client_backend::data_api::PutBlocksError as WalletPutBlocksError;
 use zcash_client_backend::data_api::error::RewindError;
@@ -22,7 +22,7 @@ use zcash_client_backend::data_api::ll::wallet::PutBlocksError;
 use zcash_client_backend::wallet::OutputRef;
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::encoding::UnifiedEncodingError;
-use zcash_keys::keys::AddressGenerationError;
+use zcash_keys::keys::{AddressGenerationError, IncomingViewingKeyError};
 #[cfg(feature = "zip-48")]
 use zcash_keys::keys::{DerivationError, transparent::zip48::MultipathDescriptorError};
 use zcash_protocol::{PoolType, ShieldedPool, TxId, consensus::BlockHeight, value::BalanceError};
@@ -41,9 +41,11 @@ use {
     zcash_keys::{
         address::TransparentReceiver,
         encoding::{TransparentCodecError, UnifiedDecodingError},
-        keys::transparent::{
-            TransparentKeyScope, gap_limits::GapAddressesError, pq::PqKeyIndex,
-            window::SETTLEMENT_DEPTH,
+        keys::{
+            transparent::{
+                TransparentKeyScope, gap_limits::GapAddressesError, window::SETTLEMENT_DEPTH,
+            },
+            zip273::PqKeyIndex,
         },
     },
 };
@@ -128,12 +130,29 @@ pub enum SqliteClientError {
     /// A unified address or viewing key could not be encoded for storage.
     UnifiedEncoding(UnifiedEncodingError),
 
+    /// `zcash_keys` cannot derive an incoming viewing key from the full viewing key of an
+    /// account, so the wallet cannot detect every payment to the account.
+    UnsupportedViewingKey(IncomingViewingKeyError),
+
+    /// The viewing key of an account holds an item with this typecode, and the wallet database
+    /// cannot store the item. The item is a post-quantum P2SH item of a full viewing key, or an
+    /// index mapping of post-quantum P2SH receivers.
+    UnsupportedViewingKeyItem(Typecode),
+
     /// The account for which information was requested does not belong to the wallet.
     AccountUnknown,
 
     /// The account being added collides with an existing account in the wallet with the given ID.
     /// The collision can be on the seed and ZIP-32 account index, or a shared IVK component.
     AccountCollision(AccountUuid),
+
+    /// The account would begin scanning after the viewing key's birthday.
+    AccountBirthdayAfterKeyBirthday {
+        /// The supplied or retained account birthday.
+        account_birthday: BlockHeight,
+        /// The first block the viewing key recommends scanning.
+        key_birthday: BlockHeight,
+    },
 
     /// The account was imported, and ZIP-32 derivation information is not known for it.
     UnknownZip32Derivation,
@@ -464,6 +483,11 @@ pub enum Zip48Error {
     /// The stored descriptor of the account does not match the account's unified full viewing
     /// key.
     DescriptorMismatch(AccountUuid),
+    /// The full viewing key to import has no key with the chain code, public key and derivation
+    /// path of the given cosigner's key.
+    CosignerNotParticipant,
+    /// The stored cosigner of the account is not a key of the account's stored descriptor.
+    InvalidStoredCosigner(AccountUuid),
 }
 
 #[cfg(feature = "zip-48")]
@@ -486,6 +510,14 @@ impl fmt::Display for Zip48Error {
                 f,
                 "The stored ZIP 48 descriptor of account {account:?} does not match its viewing key"
             ),
+            Zip48Error::CosignerNotParticipant => write!(
+                f,
+                "The ZIP 48 full viewing key does not hold the key of the cosigner at its derivation path"
+            ),
+            Zip48Error::InvalidStoredCosigner(account) => write!(
+                f,
+                "The stored cosigner of account {account:?} is not a key of its ZIP 48 descriptor"
+            ),
         }
     }
 }
@@ -497,7 +529,9 @@ impl error::Error for Zip48Error {
             Zip48Error::ForeignNetwork(e) => Some(e),
             Zip48Error::ViewingKey(e) => Some(e),
             Zip48Error::UnparsableDescriptor(_, e) => Some(e),
-            Zip48Error::DescriptorMismatch(_) => None,
+            Zip48Error::DescriptorMismatch(_)
+            | Zip48Error::CosignerNotParticipant
+            | Zip48Error::InvalidStoredCosigner(_) => None,
         }
     }
 }
@@ -534,6 +568,7 @@ impl error::Error for SqliteClientError {
             SqliteClientError::BalanceError(e) => Some(e),
             SqliteClientError::AddressGeneration(e) => Some(e),
             SqliteClientError::UnifiedEncoding(e) => Some(e),
+            SqliteClientError::UnsupportedViewingKey(e) => Some(e),
             #[cfg(feature = "orchard")]
             SqliteClientError::HistoricalFrontierInvalid(e) => Some(e),
             #[cfg(feature = "transparent-inputs")]
@@ -608,6 +643,11 @@ impl fmt::Display for SqliteClientError {
             ),
             SqliteClientError::AddressGeneration(e) => write!(f, "{e}"),
             SqliteClientError::UnifiedEncoding(e) => write!(f, "{e}"),
+            SqliteClientError::UnsupportedViewingKey(e) => write!(f, "{e}"),
+            SqliteClientError::UnsupportedViewingKeyItem(t) => write!(
+                f,
+                "The wallet database cannot store a viewing key with an item of type {t:?}"
+            ),
             SqliteClientError::AccountUnknown => write!(
                 f,
                 "The account with the given ID does not belong to this wallet."
@@ -649,6 +689,13 @@ impl fmt::Display for SqliteClientError {
             SqliteClientError::Zip32AccountIndexOutOfRange => write!(
                 f,
                 "ZIP 32 account identifiers must be less than 0x7FFFFFFF."
+            ),
+            SqliteClientError::AccountBirthdayAfterKeyBirthday {
+                account_birthday,
+                key_birthday,
+            } => write!(
+                f,
+                "Account birthday {account_birthday} is later than viewing key birthday {key_birthday}."
             ),
             SqliteClientError::AccountCollision(account_uuid) => write!(
                 f,

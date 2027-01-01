@@ -70,7 +70,7 @@ macro_rules! migration_modules {
         $(mod $migration;)+
 
         /// The identifiers of all migrations in the dependency graph.
-        const ALL_MIGRATION_IDS: &[Uuid] = &[$($migration::MIGRATION_ID),+];
+        pub(super) const ALL_MIGRATION_IDS: &[Uuid] = &[$($migration::MIGRATION_ID),+];
 
         /// The dependencies of each migration, in the same order as [`ALL_MIGRATION_IDS`].
         const ALL_DEPENDENCIES: &[&[Uuid]] = &[$($migration::DEPENDENCIES),+];
@@ -126,6 +126,7 @@ migration_modules!(
     ensure_default_transparent_address,
     ensure_orchard_ua_receiver,
     ephemeral_addresses,
+    expose_default_addresses,
     fix_bad_change_flagging,
     fix_bad_ironwood_change_flagging,
     fix_broken_commitment_trees,
@@ -134,6 +135,7 @@ migration_modules!(
     fix_v_transactions_multi_account_totals,
     full_account_ids,
     initial_setup,
+    ironwood_birthday_tree_size,
     ironwood_pool_code_views,
     ironwood_received_notes,
     ironwood_shardtree,
@@ -143,7 +145,9 @@ migration_modules!(
     orchard_ironwood_broadcast_binding,
     orchard_ironwood_migration_anchor_interval,
     orchard_ironwood_migration_history,
+    orchard_ironwood_migration_minted_outputs,
     orchard_ironwood_migration_planned_state,
+    orchard_ironwood_migration_source_change,
     orchard_ironwood_migration_txid_blob,
     orchard_ironwood_migration_tables,
     orchard_ironwood_migration_transfer_change,
@@ -155,10 +159,12 @@ migration_modules!(
     pq_external_addresses,
     pq_spending_keys,
     pq_transparent_coins,
+    pq_transparent_pool_code,
     received_notes_nullable_nf,
     receiving_key_scopes,
     repair_funding_attribution,
     restore_ua_transparent_receivers,
+    sapling_ironwood_migration_tables,
     sapling_memo_consistency,
     sent_notes_to_internal,
     shardtree_support,
@@ -201,6 +207,7 @@ migration_modules!(
     witness_stabilized_notes,
     zip318_classification,
     zip48_account_descriptors,
+    zip48_cosigners,
 );
 
 #[cfg(all(test, feature = "transparent-inputs"))]
@@ -214,14 +221,16 @@ use schemerz_rusqlite::RusqliteMigration;
 use secrecy::SecretVec;
 use uuid::Uuid;
 use zcash_address::unified::{Encoding as _, Ufvk, Uivk};
-use zcash_protocol::consensus;
+use zcash_protocol::{consensus, zip315};
 
+#[cfg(feature = "transparent-inputs")]
+use crate::GapLimits;
 use crate::util::Clock;
 
 use super::WalletMigrationError;
 
 pub(super) fn all_migrations<
-    P: consensus::Parameters + 'static,
+    P: consensus::Parameters + zip315::Parameters + 'static,
     C: Clock + Clone + 'static,
     R: Rng + Clone + 'static,
 >(
@@ -229,6 +238,7 @@ pub(super) fn all_migrations<
     clock: C,
     rng: R,
     seed: Option<Rc<SecretVec<u8>>>,
+    #[cfg(feature = "transparent-inputs")] gap_limits: GapLimits,
 ) -> Vec<Box<dyn RusqliteMigration<Error = WalletMigrationError>>> {
     // Edges implied by transitivity may be omitted. A node whose parents cannot be reached by a
     // drawn edge names them in `(<- parent, ...)`.
@@ -352,6 +362,17 @@ pub(super) fn all_migrations<
     //                                                                                                                               |
     //                                                                                                                             /   \
     //                                                                                                          v_transactions_pq        pq_address_history
+    //                                                                                                                             \   /
+    //                                                                                                           orchard_ironwood_migration_minted_outputs
+    //                                                                                                                               |
+    //                                                                                                           orchard_ironwood_migration_source_change
+    //                                                                                                                               |
+    //                                                                                                              sapling_ironwood_migration_tables
+    //
+    // zip48_cosigners (<- zip48_account_descriptors)
+    // ironwood_birthday_tree_size (<- ivk_item_cache)
+    // expose_default_addresses (<- zip48_cosigners, pq_transparent_pool_code,
+    //     sapling_ironwood_migration_tables)
     //
     // `transparent_tx_address_observations` depends on every leaf of the graph above it, not
     // only on `orchard_ironwood_migration_planned_state`, and so it follows all of them.
@@ -478,6 +499,8 @@ pub(super) fn all_migrations<
         Box::new(standalone_address::Migration),
         Box::new(fix_v_transactions_multi_account_totals::Migration),
         Box::new(zip48_account_descriptors::Migration),
+        Box::new(zip48_cosigners::Migration),
+        Box::new(ironwood_birthday_tree_size::Migration),
         Box::new(restore_ua_transparent_receivers::Migration {
             params: params.clone(),
         }),
@@ -498,7 +521,16 @@ pub(super) fn all_migrations<
         Box::new(pq_transparent_coins::Migration),
         Box::new(v_transactions_pq::Migration),
         Box::new(pq_address_history::Migration),
+        Box::new(orchard_ironwood_migration_minted_outputs::Migration),
+        Box::new(orchard_ironwood_migration_source_change::Migration),
+        Box::new(sapling_ironwood_migration_tables::Migration),
         Box::new(pq_spending_keys::Migration),
+        Box::new(pq_transparent_pool_code::Migration),
+        Box::new(expose_default_addresses::Migration {
+            params: params.clone(),
+            #[cfg(feature = "transparent-inputs")]
+            gap_limits,
+        }),
     ]
 }
 
@@ -875,7 +907,10 @@ pub(crate) mod tests {
     use tempfile::NamedTempFile;
     use uuid::Uuid;
     use zcash_keys::keys::{UnifiedAddressRequest, UnifiedIncomingViewingKey, UnifiedSpendingKey};
-    use zcash_protocol::consensus::{BlockHeight, Network, NetworkUpgrade, Parameters};
+    use zcash_protocol::{
+        consensus::{BlockHeight, Network, NetworkUpgrade, Parameters},
+        zip315::Epoch,
+    };
 
     #[cfg(feature = "transparent-inputs")]
     use zcash_keys::{
@@ -900,8 +935,14 @@ pub(crate) mod tests {
     /// between the two views of the graph.
     #[test]
     fn current_leaf_migrations_are_the_dag_leaves() {
-        let migrations =
-            super::all_migrations(&Network::TestNetwork, test_clock(), test_rng(), None);
+        let migrations = super::all_migrations(
+            &Network::TestNetwork,
+            test_clock(),
+            test_rng(),
+            None,
+            #[cfg(feature = "transparent-inputs")]
+            crate::GapLimits::default(),
+        );
 
         let all_ids: HashSet<Uuid> = migrations.iter().map(|m| m.id()).collect();
         let depended: HashSet<Uuid> = migrations.iter().flat_map(|m| m.dependencies()).collect();
@@ -917,8 +958,14 @@ pub(crate) mod tests {
     /// registered without its module being declared.)
     #[test]
     fn all_migrations_registers_every_module() {
-        let migrations =
-            super::all_migrations(&Network::TestNetwork, test_clock(), test_rng(), None);
+        let migrations = super::all_migrations(
+            &Network::TestNetwork,
+            test_clock(),
+            test_rng(),
+            None,
+            #[cfg(feature = "transparent-inputs")]
+            crate::GapLimits::default(),
+        );
 
         let runtime_ids: HashSet<Uuid> = migrations.iter().map(|m| m.id()).collect();
         let listed_ids: HashSet<Uuid> = super::ALL_MIGRATION_IDS.iter().copied().collect();
@@ -936,8 +983,14 @@ pub(crate) mod tests {
     /// added to the dependencies of the migrations checked here.
     #[test]
     fn migrations_running_wallet_code_are_ordered_against_every_migration() {
-        let migrations =
-            super::all_migrations(&Network::TestNetwork, test_clock(), test_rng(), None);
+        let migrations = super::all_migrations(
+            &Network::TestNetwork,
+            test_clock(),
+            test_rng(),
+            None,
+            #[cfg(feature = "transparent-inputs")]
+            crate::GapLimits::default(),
+        );
         let dependencies: HashMap<Uuid, HashSet<Uuid>> = migrations
             .iter()
             .map(|m| (m.id(), m.dependencies()))
@@ -961,6 +1014,7 @@ pub(crate) mod tests {
         for id in [
             super::transparent_tx_address_observations::MIGRATION_ID,
             super::repair_funding_attribution::MIGRATION_ID,
+            super::expose_default_addresses::MIGRATION_ID,
         ] {
             let applied_before = transitive_dependencies(id);
             let unordered: Vec<Uuid> = dependencies
@@ -1116,7 +1170,7 @@ pub(crate) mod tests {
             &db.params,
             "",
             &source,
-            crate::wallet::ViewingKey::Full(Box::new(usk.to_unified_full_viewing_key())),
+            crate::wallet::ViewingKey::full(usk.to_unified_full_viewing_key()).unwrap(),
             &birthday,
             &db.gap_limits,
         )
@@ -1242,7 +1296,8 @@ pub(crate) mod tests {
             UnifiedSpendingKey::from_seed(&Network::TestNetwork, &seed, zip32::AccountId::ZERO)
                 .unwrap()
                 .to_unified_full_viewing_key()
-                .to_unified_incoming_viewing_key();
+                .to_unified_incoming_viewing_key()
+                .unwrap();
 
         let birthday_height = Network::TestNetwork
             .activation_height(NetworkUpgrade::Sapling)
@@ -1263,7 +1318,7 @@ pub(crate) mod tests {
         // of the migrations still pending at V_0_22_0_RC6, rebuilds the `addresses` table
         // and copies every existing row through tightened CHECK constraints.
         let (address, d_idx) = uivk
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .unwrap();
 
         // Mirrors the transparent bookkeeping in `wallet::upsert_address`, which upholds the
@@ -1379,11 +1434,11 @@ pub(crate) mod tests {
     /// uses the wallet's own [`consensus::Parameters`]), and the schema version the row is
     /// written against. The IVK-cache and birthday-tree-size columns are left `NULL`; nothing
     /// under test reads them, so this is not a faithful general-purpose account fixture.
-    fn insert_uivk_only_account(
+    pub(crate) fn insert_uivk_only_account(
         conn: &Connection,
         uuid: [u8; 16],
         uivk: &UnifiedIncomingViewingKey,
-        uivk_network: &Network,
+        uivk_network: &impl Parameters,
         birthday_height: BlockHeight,
     ) -> i64 {
         conn.query_row(
@@ -1429,7 +1484,8 @@ pub(crate) mod tests {
             UnifiedSpendingKey::from_seed(&Network::MainNetwork, &seed, zip32::AccountId::ZERO)
                 .unwrap()
                 .to_unified_full_viewing_key()
-                .to_unified_incoming_viewing_key();
+                .to_unified_incoming_viewing_key()
+                .unwrap();
         insert_uivk_only_account(
             &db_data.conn,
             [7; 16],

@@ -48,13 +48,12 @@ use {
         address::{Script, TransparentAddress},
         bundle::{OutPoint, pq::bonsai},
     },
-    zcash_address::unified::PqP2shReceiver,
+    zcash_address::unified::Zip273Receiver,
     zcash_keys::{
         address::TransparentReceiver,
-        keys::transparent::{
-            TransparentKeyScope,
-            gap_limits::GapLimits,
-            pq::{PqKeyIndex, PqKeyOrigin},
+        keys::{
+            transparent::{TransparentKeyScope, gap_limits::GapLimits},
+            zip273::{self, PqKeyIndex},
         },
     },
     zcash_protocol::value::BalanceError,
@@ -157,7 +156,10 @@ use crate::{
 };
 
 #[cfg(feature = "zip-48")]
-use zcash_keys::keys::transparent::{NonHardenedChildIndex, zip48};
+use {
+    super::Zip48Cosigner,
+    zcash_keys::keys::transparent::{NonHardenedChildIndex, zip48},
+};
 
 pub mod pool;
 pub mod sapling;
@@ -1995,6 +1997,38 @@ pub struct TestBuilder<Cache, DataStoreFactory> {
     gap_limits: Option<GapLimits>,
 }
 
+/// [`TestBuilder::DEFAULT_NETWORK`] with every network upgrade through NU6.3, which activates
+/// the Ironwood pool, active from the Sapling activation height.
+pub fn ironwood_active_network() -> LocalNetwork {
+    let sapling = TestBuilder::DEFAULT_NETWORK
+        .activation_height(NetworkUpgrade::Sapling)
+        .expect("the default test network activates Sapling");
+    TestBuilder::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, sapling)
+        .expect("the activation heights are in activation order")
+}
+
+/// A network with the Overwinter and Sapling activation heights of
+/// [`TestBuilder::DEFAULT_NETWORK`], on which every network upgrade from Blossom through NU8
+/// activates in the block after Sapling.
+///
+/// A wallet with a note from the Sapling activation block can spend it in a version 7
+/// transaction.
+pub fn nu8_network() -> LocalNetwork {
+    let overwinter = TestBuilder::DEFAULT_NETWORK
+        .activation_height(NetworkUpgrade::Overwinter)
+        .expect("the default test network activates Overwinter");
+    let sapling = TestBuilder::DEFAULT_NETWORK
+        .activation_height(NetworkUpgrade::Sapling)
+        .expect("the default test network activates Sapling");
+    LocalNetwork::new(&[
+        (NetworkUpgrade::Overwinter, overwinter),
+        (NetworkUpgrade::Sapling, sapling),
+        (NetworkUpgrade::Nu8, sapling + 1),
+    ])
+    .expect("the activation heights are in activation order")
+}
+
 impl TestBuilder<(), ()> {
     /// The default network used by [`TestBuilder::new`].
     ///
@@ -2547,10 +2581,12 @@ impl TestFvk for DiversifiableFullViewingKey {
         initial_sapling_tree_size: u32,
         rng: &mut R,
     ) -> Self::Nullifier {
-        let recipient = match recipient_address_type {
-            AddressType::DefaultExternal => self.default_address().1,
-            AddressType::DiversifiedExternal(idx) => self.find_address(idx).unwrap().1,
-            AddressType::Internal => self.change_address().1,
+        let (recipient, scope) = match recipient_address_type {
+            AddressType::DefaultExternal => (self.default_address().1, zip32::Scope::External),
+            AddressType::DiversifiedExternal(idx) => {
+                (self.find_address(idx).unwrap().1, zip32::Scope::External)
+            }
+            AddressType::Internal => (self.change_address().1, zip32::Scope::Internal),
         };
 
         let position = initial_sapling_tree_size + ctx.outputs.len() as u32;
@@ -2559,7 +2595,8 @@ impl TestFvk for DiversifiableFullViewingKey {
             compact_sapling_output(params, height, recipient, value, sender_ovk.copied(), rng);
         ctx.outputs.push(cout);
 
-        note.nf(self.fvk().vk.nk(), u64::from(position))
+        let nk = self.to_nk(scope);
+        note.nf(&nk, u64::from(position))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2817,6 +2854,22 @@ pub enum AddressType {
     /// Such outputs are treated as "wallet-internal". A "recipient address" is **NEVER**
     /// exposed to users.
     Internal,
+}
+
+/// An address and a value for a note that an account receives, as arguments of
+/// [`TestState::generate_next_block`]. The address is the default external address or the internal
+/// receiver, and the value is from `min_value` to `max_value`, both included.
+pub fn arb_received_note(
+    min_value: Zatoshis,
+    max_value: Zatoshis,
+) -> impl Strategy<Value = (AddressType, Zatoshis)> {
+    let address_type = prop_oneof![
+        Just(AddressType::DefaultExternal),
+        Just(AddressType::Internal)
+    ];
+    let value = (u64::from(min_value)..=u64::from(max_value))
+        .prop_map(|value| Zatoshis::from_u64(value).expect("the bounds are valid amounts"));
+    (address_type, value)
 }
 
 /// Creates a `CompactSaplingOutput` at the given height paying the given recipient.
@@ -3440,7 +3493,8 @@ impl InputSource for MockWalletDb {
     fn get_change_receivers(&self, account: Self::AccountId) -> Result<ChangeReceivers, ()> {
         self.ufvks_by_account
             .get(&account)
-            .map(|ufvk| ChangeReceivers::from_uivk(&ufvk.to_unified_incoming_viewing_key()))
+            .and_then(|ufvk| ufvk.to_unified_incoming_viewing_key().ok())
+            .map(|uivk| ChangeReceivers::from_uivk(&uivk))
             .ok_or(())
     }
 
@@ -3513,6 +3567,14 @@ impl WalletRead for MockWalletDb {
         Ok(None)
     }
 
+    #[cfg(feature = "zip-48")]
+    fn get_zip48_cosigner(
+        &self,
+        _account: Self::AccountId,
+    ) -> Result<Option<Zip48Cosigner>, Self::Error> {
+        Ok(None)
+    }
+
     fn list_addresses(&self, account: Self::AccountId) -> Result<Vec<AddressInfo>, Self::Error> {
         Ok(self
             .addresses_by_account
@@ -3535,6 +3597,22 @@ impl WalletRead for MockWalletDb {
         _account: Self::AccountId,
         _request: UnifiedAddressRequest,
     ) -> Result<Option<UnifiedAddress>, Self::Error> {
+        Ok(None)
+    }
+
+    fn get_default_address(
+        &self,
+        _account: Self::AccountId,
+        _height: BlockHeight,
+    ) -> Result<Option<Address>, Self::Error> {
+        Ok(None)
+    }
+
+    fn get_last_generated_address(
+        &self,
+        _account: Self::AccountId,
+        _height: BlockHeight,
+    ) -> Result<Option<Address>, Self::Error> {
         Ok(None)
     }
 
@@ -3665,7 +3743,7 @@ impl WalletRead for MockWalletDb {
         &self,
         _account: Self::AccountId,
         _index: PqKeyIndex,
-    ) -> Result<Option<PqP2shReceiver>, Self::Error> {
+    ) -> Result<Option<Zip273Receiver>, Self::Error> {
         Ok(None)
     }
 
@@ -3673,7 +3751,7 @@ impl WalletRead for MockWalletDb {
     fn get_pq_spending_key_origins(
         &self,
         _account: Self::AccountId,
-    ) -> Result<Vec<(bonsai::PublicKey, PqKeyOrigin)>, Self::Error> {
+    ) -> Result<Vec<(bonsai::PublicKey, zip273::KeyOrigin)>, Self::Error> {
         Ok(vec![])
     }
 
@@ -3825,6 +3903,7 @@ impl WalletWrite for MockWalletDb {
         _fvk: &zip48::FullViewingKey,
         _birthday: &AccountBirthday,
         _key_source: Option<&str>,
+        _cosigner: Option<&Zip48Cosigner>,
     ) -> Result<Self::Account, <Self as WalletRead>::Error> {
         // The mock wallet stores no accounts.
         Err(())
@@ -3911,6 +3990,15 @@ impl WalletWrite for MockWalletDb {
         Ok(())
     }
 
+    fn queue_recovery(
+        &mut self,
+        _pool: ShieldedPool,
+        _from: BlockHeight,
+        _to: Option<BlockHeight>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        Ok(())
+    }
+
     fn store_decrypted_tx(
         &mut self,
         _received_tx: DecryptedTransaction<Transaction, <Self as WalletRead>::AccountId>,
@@ -3990,7 +4078,7 @@ impl WalletWrite for MockWalletDb {
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         _start: PqKeyIndex,
-        _receivers: &[PqP2shReceiver],
+        _receivers: &[Zip273Receiver],
     ) -> Result<(), <Self as WalletRead>::Error> {
         Ok(())
     }
@@ -4580,7 +4668,7 @@ impl InputSource for FixedNotes {
                 break;
             }
             if output.recipient_account() == Some(&account)
-                && matches!(output.recipient(), TransparentReceiver::PqP2sh(_))
+                && matches!(output.recipient(), TransparentReceiver::Zip273(_))
                 && receivers.is_none_or(|allowed| allowed.contains(&output.recipient()))
                 && !exclude.contains(output.outpoint())
                 && let transparent_fees::InputSize::Pq(size) =

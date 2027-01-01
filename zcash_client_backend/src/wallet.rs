@@ -8,18 +8,15 @@ use ::transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut, pq},
 };
-use zcash_address::{ZcashAddress, unified::PqP2shReceiver};
+use zcash_address::{ZcashAddress, unified::Zip273Receiver};
 use zcash_keys::{
     address::{Receiver, TransparentReceiver},
-    keys::{
-        OutgoingViewingKey,
-        transparent::{TransparentKeyScope, pq::output_receiver},
-    },
+    keys::{OutgoingViewingKey, transparent::TransparentKeyScope, zip273::output_receiver},
 };
 use zcash_note_encryption::EphemeralKeyBytes;
 use zcash_primitives::transaction::{TxId, fees::transparent as transparent_fees};
 use zcash_protocol::{
-    PoolType, ShieldedPool,
+    PoolType, ShieldedPool, TransparentPool,
     consensus::{BlockHeight, TxIndex},
     value::{BalanceError, Zatoshis},
 };
@@ -38,7 +35,7 @@ use crate::fees::orchard as orchard_fees;
 use {
     ::transparent::{builder::PqInputInfo, bundle::pq::bonsai},
     std::time::SystemTime,
-    zcash_keys::keys::transparent::{NonHardenedChildIndex, pq::pq_receiver},
+    zcash_keys::keys::{transparent::NonHardenedChildIndex, zip273::public_key_receiver},
     zcash_primitives::transaction::TxVersion,
     zcash_script::script,
 };
@@ -179,7 +176,7 @@ pub enum Recipient<AccountId> {
     #[cfg(feature = "transparent-inputs")]
     InternalPq {
         receiving_account: AccountId,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
     },
     /// A shielded output recorded against a wallet account. Used for
     /// same-account outputs such as change (`external_address` is `None`) and
@@ -343,6 +340,14 @@ pub enum WalletTransparentCoin {
 }
 
 impl WalletTransparentCoin {
+    /// Returns the kind of transparent value that the coin holds.
+    pub fn pool(&self) -> TransparentPool {
+        match self {
+            Self::Legacy(_) => TransparentPool::Legacy,
+            Self::Pq(_) => TransparentPool::Zip273,
+        }
+    }
+
     /// Returns the coin's value.
     pub fn value(&self) -> Zatoshis {
         match self {
@@ -407,7 +412,7 @@ impl<AccountId> WalletTransparentOutput<AccountId> {
     pub fn from_pq_parts(
         outpoint: OutPoint,
         coin: pq::Output<Zatoshis>,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
         mined_height: Option<BlockHeight>,
         recipient_account: Option<AccountId>,
         recipient_key_scope: Option<TransparentKeyScope>,
@@ -421,7 +426,7 @@ impl<AccountId> WalletTransparentOutput<AccountId> {
             mined_height,
             recipient_account,
             recipient_key_scope,
-            recipient: TransparentReceiver::PqP2sh(receiver),
+            recipient: TransparentReceiver::Zip273(receiver),
             funding_account,
             known_input_size: None,
             #[cfg(feature = "transparent-inputs")]
@@ -447,7 +452,7 @@ impl<AccountId> WalletTransparentOutput<AccountId> {
             mined_height,
             recipient_account,
             recipient_key_scope,
-            recipient: TransparentReceiver::PqP2sh(receiver),
+            recipient: TransparentReceiver::Zip273(receiver),
             funding_account,
             known_input_size: None,
             #[cfg(feature = "transparent-inputs")]
@@ -498,7 +503,7 @@ impl<AccountId> WalletTransparentOutput<AccountId> {
         public_key: bonsai::PublicKey,
         mode: bonsai::KeyMode,
     ) -> Option<Self> {
-        if self.recipient != TransparentReceiver::from(pq_receiver(&public_key)) {
+        if self.recipient != TransparentReceiver::from(public_key_receiver(&public_key)) {
             return None;
         }
         self.pq_spending_key = Some((public_key, mode));
@@ -557,6 +562,14 @@ impl<AccountId> WalletTransparentOutput<AccountId> {
     #[cfg(feature = "transparent-inputs")]
     pub(crate) fn is_known_non_coinbase(&self) -> bool {
         self.known_non_coinbase
+    }
+
+    /// Returns the reference to this coin: the transaction that created it, the pool of its
+    /// value, and its outpoint index.
+    pub(crate) fn output_ref(&self) -> OutputRef {
+        let txid = TxId::from_bytes(*self.outpoint.hash());
+        let pool = PoolType::Transparent(self.coin.pool());
+        OutputRef::new(txid, pool, self.outpoint.n())
     }
 
     /// Returns the [`OutPoint`] corresponding to the output.
@@ -1038,7 +1051,7 @@ mod transparent_coin_tests {
         bundle::{TxOut, pq, testing::arb_outpoint},
     };
     use proptest::prelude::*;
-    use zcash_address::unified::{PqP2shReceiver, PqScheme, testing::arb_pq_p2sh_receiver};
+    use zcash_address::unified::{Zip273Receiver, Zip273Scheme, testing::arb_zip273_receiver};
     use zcash_keys::address::{Address, TransparentReceiver};
     use zcash_primitives::transaction::{
         TxVersion,
@@ -1088,7 +1101,7 @@ mod transparent_coin_tests {
 
         #[test]
         fn pq_coin_requires_matching_receiver(
-            receiver in arb_pq_p2sh_receiver(),
+            receiver in arb_zip273_receiver(),
             value in arb_zatoshis(),
             outpoint in arb_outpoint(),
         ) {
@@ -1104,11 +1117,11 @@ mod transparent_coin_tests {
                     outpoint.clone(), coin.clone(), receiver, None, None, None, None,
                 )
             };
-            let wrong_scheme = PqScheme::from_u8(scheme.to_u8().wrapping_add(1));
+            let wrong_scheme = Zip273Scheme::from_u8(scheme.to_u8().wrapping_add(1));
             let mut wrong_commitment = commitment;
             wrong_commitment[0] ^= 1;
-            prop_assert!(make(PqP2shReceiver::from_parts(wrong_scheme, commitment)).is_none());
-            prop_assert!(make(PqP2shReceiver::from_parts(scheme, wrong_commitment)).is_none());
+            prop_assert!(make(Zip273Receiver::from_parts(wrong_scheme, commitment)).is_none());
+            prop_assert!(make(Zip273Receiver::from_parts(scheme, wrong_commitment)).is_none());
             let output = make(receiver).unwrap();
             prop_assert_eq!(output.coin(), &WalletTransparentCoin::Pq(coin));
             prop_assert_eq!(output.value(), value);
@@ -1126,7 +1139,7 @@ mod transparent_coin_tests {
             value in arb_zatoshis(),
             outpoint in arb_outpoint(),
         ) {
-            let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, commitment);
+            let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, commitment);
             let coin = pq::Output::new(value, pq::Scheme::BONSAI, pq::Commitment::from_bytes(commitment));
             let output = WalletTransparentOutput::<u32>::from_pq_parts(
                 outpoint, coin, receiver, None, None, None, None,
@@ -2001,7 +2014,7 @@ impl TransparentAddressSource {
 #[cfg(test)]
 mod output_ref_tests {
     use proptest::prelude::*;
-    use zcash_protocol::{PoolType, ShieldedPool, TxId};
+    use zcash_protocol::{PoolType, ShieldedPool, TxId, testing::arb_pool_type};
 
     use super::{NoteId, OutputRef};
 
@@ -2010,13 +2023,6 @@ mod output_ref_tests {
             Just(ShieldedPool::Sapling),
             Just(ShieldedPool::Orchard),
             Just(ShieldedPool::Ironwood),
-        ]
-    }
-
-    fn arb_pool_type() -> impl Strategy<Value = PoolType> {
-        prop_oneof![
-            Just(PoolType::Transparent),
-            arb_shielded_pool().prop_map(PoolType::Shielded),
         ]
     }
 
@@ -2064,8 +2070,8 @@ mod output_ref_tests {
             let other_pool = OutputRef::new(
                 *a.txid(),
                 match a.pool() {
-                    PoolType::Transparent => PoolType::SAPLING,
-                    PoolType::Shielded(_) => PoolType::Transparent,
+                    PoolType::Transparent(_) => PoolType::SAPLING,
+                    PoolType::Shielded(_) => PoolType::LEGACY_TRANSPARENT,
                 },
                 a.output_index(),
             );

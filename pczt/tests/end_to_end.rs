@@ -9,7 +9,9 @@ use ::transparent::{
     builder::PqInputInfo,
     bundle::pq::{self, verification::BonsaiSignatureChecker},
 };
+use incrementalmerkletree::{Hashable, MerklePath, Position, Retention};
 use orchard::{
+    note::NoteVersion,
     primitives::redpallas::{self, SpendAuth},
     tree::MerkleHashOrchard,
 };
@@ -20,7 +22,7 @@ use pczt::{
         creator::Creator,
         io_finalizer::IoFinalizer,
         low_level_signer,
-        prover::Prover,
+        prover::{Prover, SaplingError},
         redactor::Redactor,
         signer::{
             Error as SignerError, OutputIndex, Signer, UserAddressError,
@@ -31,10 +33,12 @@ use pczt::{
         updater::{SpendWitnessUpdateError, Updater},
         verifier::Verifier,
     },
+    sapling::ParseError as SaplingParseError,
     v1, v2,
 };
 use rand::{SeedableRng, rand_core::UnwrapErr, rngs::SysRng};
 use rand_chacha::ChaCha20Rng;
+use sapling::builder::Padding;
 use shardtree::{ShardTree, store::memory::MemoryShardStore};
 use zcash_keys::{
     address::Receiver,
@@ -43,15 +47,16 @@ use zcash_keys::{
 use zcash_note_encryption::try_note_decryption;
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, DeferredPcztBuilder, PcztResult},
-    fees::{FeeRule, zip317},
+    fees::{FeeRule, transparent::InputSize, zip317},
     sighash::{PrecomputedSighashData, SignableInput, V7SighashData},
     txid::to_txid,
 };
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
     consensus::{BlockHeight, NetworkType, NetworkUpgrade},
+    local_consensus::{LocalNetwork, testing::one_upgrade_per_height},
     memo::{Memo, MemoBytes},
-    value::Zatoshis,
+    value::{ZatBalance, Zatoshis},
 };
 use zcash_script::script::{self, Evaluable};
 
@@ -76,9 +81,9 @@ use {
 use {
     ::transparent::pczt::PqKeyOrigin as PcztPqKeyOrigin,
     pczt::zip48::pq::{PqPolicyInput, PqPolicyOutput, verify_pq_policy},
-    zcash_keys::keys::transparent::pq::{
-        PqKeyIndex, PqKeyOrigin,
-        zip48::{CosignerId, PqWalletPolicy, testing::key_batch},
+    zcash_keys::keys::zip273::{
+        self, PqKeyIndex,
+        zip48::{CosignerId, WalletPolicy, testing::key_batch},
     },
     zcash_protocol::consensus::{NetworkConstants, Parameters},
     zip32::{AccountId, fingerprint::SeedFingerprint},
@@ -100,6 +105,103 @@ fn post_nu6_3_orchard_proving_key() -> &'static orchard::circuit::ProvingKey {
     POST_NU6_3_ORCHARD_PROVING_KEY.get_or_init(|| {
         orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
     })
+}
+
+/// Returns the Sapling note that `recipient` received with the given value.
+fn received_sapling_note(
+    recipient: sapling::PaymentAddress,
+    value: Zatoshis,
+    rseed: [u8; 32],
+) -> sapling::Note {
+    let value = sapling::value::NoteValue::from_raw(value.into_u64());
+    let rseed = sapling::Rseed::AfterZip212(rseed);
+    sapling::Note::from_parts(recipient, value, rseed)
+}
+
+/// Returns the note, in the Orchard or the Ironwood pool as `version` says, that `recipient`
+/// received with the given value.
+fn received_orchard_note(
+    recipient: orchard::Address,
+    value: Zatoshis,
+    rho: [u8; 32],
+    version: NoteVersion,
+) -> orchard::Note {
+    let value = orchard::value::NoteValue::from_raw(value.into_u64());
+    let rho = orchard::note::Rho::from_bytes(&rho).unwrap();
+    let rseed = (0u8..=255)
+        .find_map(|b| orchard::note::RandomSeed::from_bytes([b; 32], &rho).into_option())
+        .expect("at least one test rseed is valid");
+    orchard::Note::from_parts(recipient, value, rho, rseed, version).unwrap()
+}
+
+/// Appends the leaves to an empty note commitment tree, in order from position 0. Returns the
+/// root of the tree and the witness of each leaf. Panics if there are no leaves.
+fn witnessed_leaves<H, const N: usize>(leaves: [H; N]) -> (H, [MerklePath<H, 32>; N])
+where
+    H: Hashable + Clone + PartialEq,
+{
+    /// The most checkpoints that the tree keeps. Only one is made.
+    const MAX_CHECKPOINTS: usize = 1;
+    const CHECKPOINT_ID: u32 = 0;
+    const LATEST_CHECKPOINT: usize = 0;
+
+    let store = MemoryShardStore::<H, u32>::empty();
+    let mut tree = ShardTree::<_, 32, 16>::new(store, MAX_CHECKPOINTS);
+    for leaf in &leaves {
+        tree.append(leaf.clone(), Retention::Marked).unwrap();
+    }
+    tree.checkpoint(CHECKPOINT_ID).unwrap();
+
+    let merkle_paths = core::array::from_fn(|index| {
+        let position = Position::try_from(index).unwrap();
+        tree.witness_at_checkpoint_depth(position, LATEST_CHECKPOINT)
+            .unwrap()
+            .unwrap()
+    });
+    let [first_leaf, ..] = &leaves[..] else {
+        panic!("a tree without leaves has no witness");
+    };
+    let root = merkle_paths[0].root(first_leaf.clone());
+    (root, merkle_paths)
+}
+
+/// Returns the anchor of the Sapling tree that holds these notes, and the witness of each. See
+/// [`witnessed_leaves`].
+fn witnessed_sapling_notes<const N: usize>(
+    notes: [&sapling::Note; N],
+) -> (sapling::Anchor, [sapling::MerklePath; N]) {
+    let leaves = notes.map(|note| sapling::Node::from_cmu(&note.cmu()));
+    let (root, merkle_paths) = witnessed_leaves(leaves);
+    (sapling::Anchor::from(root), merkle_paths)
+}
+
+/// Returns the anchor of the Orchard or Ironwood tree that holds these notes, and the witness of
+/// each. See [`witnessed_leaves`].
+fn witnessed_orchard_notes<const N: usize>(
+    notes: [&orchard::Note; N],
+) -> (orchard::Anchor, [orchard::tree::MerklePath; N]) {
+    let leaves = notes.map(|note| MerkleHashOrchard::from_cmx(&note.commitment().into()));
+    let (root, merkle_paths) = witnessed_leaves(leaves);
+    let merkle_paths = merkle_paths.map(orchard::tree::MerklePath::from);
+    (orchard::Anchor::from(root), merkle_paths)
+}
+
+/// Gives a Sapling spend the proof generation key that the Signer checks it against.
+fn set_sapling_proof_generation_key(
+    pczt: Pczt,
+    index: usize,
+    extsk: &sapling::zip32::ExtendedSpendingKey,
+) -> Pczt {
+    let proof_generation_key = extsk.expsk().proof_generation_key();
+    Updater::new(pczt)
+        .expect("valid PCZT")
+        .update_sapling_with(|mut updater| {
+            updater.update_spend_with(index, |mut spend| {
+                spend.set_proof_generation_key(proof_generation_key)
+            })
+        })
+        .unwrap()
+        .finish()
 }
 
 fn check_round_trip(pczt: &Pczt) {
@@ -537,6 +639,155 @@ fn transparent_p2sh_multisig_to_orchard() {
         .eval(zcash_script::interpreter::Flags::all(), &checker),
         Ok(true)
     );
+}
+
+#[test]
+fn transparent_to_sapling_via_v1() {
+    let params = pre_nu6_3_test_network();
+    let rng = UnwrapErr(SysRng);
+
+    // Create a transparent account to send funds from.
+    let transparent_account_sk =
+        AccountPrivKey::from_seed(&params, &[1; 32], zip32::AccountId::ZERO).unwrap();
+    let (transparent_addr, address_index) = transparent_account_sk
+        .to_account_pubkey()
+        .derive_external_ivk()
+        .unwrap()
+        .default_address();
+    let transparent_sk = transparent_account_sk
+        .derive_external_secret_key(address_index)
+        .unwrap();
+    let transparent_pubkey = transparent_sk.public_key();
+
+    // Create a Sapling account to receive funds.
+    let sapling_extsk = sapling::zip32::ExtendedSpendingKey::master(&[1; 32])
+        .expect("the derivation path yields a valid key");
+    let sapling_dfvk = sapling_extsk.to_diversifiable_full_viewing_key();
+    let sapling_ovk = sapling_dfvk.to_ovk(zip32::Scope::External);
+    let recipient = sapling_dfvk.default_address().1;
+
+    // Pretend we already have a transparent coin.
+    let utxo = transparent::OutPoint::fake();
+    let coin = transparent::TxOut::new(
+        Zatoshis::const_from_u64(1_000_000),
+        transparent_addr.script().into(),
+    );
+
+    // Create the transaction's I/O. The Sapling bundle is output-only: the v5
+    // transaction format only carries `anchorSapling` when the bundle has Sapling
+    // spends, so this bundle does not require an anchor at all.
+    let mut builder = Builder::new(
+        params,
+        10_000_000.into(),
+        BuildConfig::Standard {
+            sapling_anchor: Some(sapling::Anchor::empty_tree()),
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
+    builder
+        .add_transparent_p2pkh_input(transparent_pubkey, utxo, coin)
+        .unwrap();
+    builder
+        .add_sapling_output::<zip317::FeeRule>(
+            Some(sapling_ovk),
+            recipient,
+            Zatoshis::const_from_u64(100_000),
+            MemoBytes::empty(),
+        )
+        .unwrap();
+    builder
+        .add_sapling_output::<zip317::FeeRule>(
+            Some(sapling_ovk),
+            recipient,
+            Zatoshis::const_from_u64(885_000),
+            MemoBytes::empty(),
+        )
+        .unwrap();
+    let PcztResult { pczt_parts, .. } = builder
+        .build_for_pczt(rng, &zip317::FeeRule::standard())
+        .unwrap();
+
+    // Create the base PCZT, and drop the builder's anchor from the output-only
+    // bundle: a spend-less Sapling bundle carries no anchor in the v5 format.
+    let pczt = Creator::build_from_parts(pczt_parts).unwrap();
+    let pczt = Redactor::new(pczt)
+        .expect("valid PCZT")
+        .redact_sapling_with(|mut sapling| sapling.clear_anchor())
+        .finish();
+    assert!(pczt.sapling().anchor().is_none());
+    check_round_trip(&pczt);
+
+    // Finalize the I/O. This parses the bundle with the anchor required (the v5
+    // signature hash commits to shielded anchors), so it also depends on a
+    // spend-less bundle parsing without an anchor.
+    let pczt = IoFinalizer::new(pczt)
+        .finalize_io(UnwrapErr(SysRng))
+        .unwrap();
+    check_round_trip(&pczt);
+    assert!(pczt.sapling().anchor().is_none());
+
+    // Pass the PCZT to the prover and signer through a v1 serialization cycle,
+    // emulating passing it to devices that only understand the v1 format. The v1
+    // encoding's anchor field is mandatory, so the encoder substitutes its
+    // placeholder for the bundle's absent anchor; parsing must undo that
+    // substitution, restoring the absent anchor.
+    let encoded = v1::Pczt::try_from(pczt).unwrap().serialize();
+    let pczt = Pczt::parse(&encoded).unwrap();
+    assert!(pczt.sapling().anchor().is_none());
+
+    // Create proofs. The bundle has no spends, so the Prover does not consume the
+    // anchor; it must parse the bundle despite the anchor being absent.
+    let sapling_prover = LocalTxProver::bundled();
+    let pczt = Prover::new(pczt)
+        .expect("valid PCZT")
+        .create_sapling_proofs(UnwrapErr(SysRng), &sapling_prover, &sapling_prover)
+        .unwrap()
+        .finish();
+    check_round_trip(&pczt);
+
+    // The v5 signature hash commits to the Sapling anchor only through the
+    // spends digest (ZIP 244 T.3a.ii). With no spends, we can sign the
+    // transparent input without a Sapling anchor.
+    let mut signer = Signer::new(pczt, NetworkType::Regtest).unwrap();
+    signer.sign_transparent(0, &transparent_sk).unwrap();
+    let pczt = signer.finish();
+    check_round_trip(&pczt);
+
+    // Finalize spends.
+    let pczt = SpendFinalizer::new(pczt).finalize_spends().unwrap();
+    check_round_trip(&pczt);
+
+    // We should now be able to extract the fully authorized transaction.
+    let (spend_vk, output_vk) = sapling_prover.verifying_keys();
+    let tx = TransactionExtractor::new(pczt)
+        .with_sapling(&spend_vk, &output_vk)
+        .extract(UnwrapErr(SysRng))
+        .unwrap();
+
+    assert_eq!(u32::from(tx.expiry_height()), 10_000_040);
+    assert_eq!(tx.transparent_bundle().unwrap().vin().len(), 1);
+    assert_eq!(tx.sapling_bundle().unwrap().shielded_outputs().len(), 2);
+
+    // The outputs are real Sapling notes, decryptable by the recipient.
+    let domain = sapling::note_encryption::SaplingDomain::new(
+        sapling::note_encryption::Zip212Enforcement::On,
+    );
+    let values: Vec<_> = tx
+        .sapling_bundle()
+        .unwrap()
+        .shielded_outputs()
+        .iter()
+        .map(|output| {
+            try_note_decryption(&domain, &sapling_dfvk.to_external_ivk().prepare(), output)
+                .map(|(note, _, _)| note.value())
+                .expect("both outputs are sent to the recipient's external address")
+        })
+        .collect();
+    assert!(values.contains(&sapling::value::NoteValue::from_raw(100_000)));
+    assert!(values.contains(&sapling::value::NoteValue::from_raw(885_000)));
 }
 
 #[test]
@@ -1335,7 +1586,10 @@ fn v7_pq_policy_spend_checked_and_signed_by_each_cosigner_finalizes() {
         .iter()
         .map(|(_, key, id)| key_batch(*id, 0, &[*key]))
         .collect::<Vec<_>>();
-    let policy = PqWalletPolicy::new(2, &batches).unwrap();
+    let policy = WalletPolicy::new(network, 2, &[cosigners[0].2, cosigners[1].2])
+        .unwrap()
+        .extend(&batches)
+        .unwrap();
     let body = policy.threshold_body(PqKeyIndex::ZERO).unwrap();
     let coin = pq::Output::new(
         Zatoshis::const_from_u64(800_000),
@@ -1379,7 +1633,7 @@ fn v7_pq_policy_spend_checked_and_signed_by_each_cosigner_finalizes() {
         .update_transparent_with(|mut bundle| {
             bundle.update_pq_input_with(0, |mut input| {
                 for (_, key, id) in &cosigners {
-                    let origin = PqKeyOrigin::zip48_threshold(
+                    let origin = zip273::KeyOrigin::zip48_threshold(
                         network,
                         id.account(),
                         PqKeyIndex::ZERO,
@@ -1479,22 +1733,7 @@ fn sapling_to_orchard() {
     };
 
     // Use the tree with a single leaf.
-    let (anchor, merkle_path) = {
-        let cmu = note.cmu();
-        let leaf = sapling::Node::from_cmu(&cmu);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<sapling::Node, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path)
-    };
+    let (anchor, [merkle_path]) = witnessed_sapling_notes([&note]);
 
     // Build the Orchard bundle we'll be using.
     let mut builder = Builder::new(
@@ -1547,15 +1786,7 @@ fn sapling_to_orchard() {
 
     // Update the Sapling bundle with its proof generation key.
     let index = sapling_meta.spend_index(0).unwrap();
-    let pczt = Updater::new(pczt)
-        .expect("valid PCZT")
-        .update_sapling_with(|mut updater| {
-            updater.update_spend_with(index, |mut spend_updater| {
-                spend_updater.set_proof_generation_key(sapling_extsk.expsk().proof_generation_key())
-            })
-        })
-        .unwrap()
-        .finish();
+    let pczt = set_sapling_proof_generation_key(pczt, index, &sapling_extsk);
 
     // To test the Combiner, we will create the Sapling proofs, Sapling signatures, and
     // Orchard proof "in parallel".
@@ -1649,22 +1880,7 @@ fn orchard_to_orchard() {
     };
 
     // Use the tree with a single leaf.
-    let (anchor, merkle_path) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
 
     // Build the Orchard bundle we'll be using.
     let mut builder = Builder::new(
@@ -1838,56 +2054,19 @@ fn assert_valid_spend_auth_sig(rk: &[u8; 32], sighash: [u8; 32], sig: [u8; 64]) 
 
 #[test]
 fn orchard_low_level_signer_uses_preverified_signing_parse() {
-    let mut rng = UnwrapErr(SysRng);
-
     // Create an Orchard account to send funds from.
     let orchard_sk = orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap();
     let orchard_ask = orchard::keys::SpendAuthorizingKey::from(&orchard_sk);
     let orchard_fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
-    let orchard_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::External);
     let orchard_ovk = orchard_fvk.to_ovk(orchard::keys::Scope::External);
     let recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::External);
 
     // Pretend we already received a note.
-    let value = orchard::value::NoteValue::from_raw(1_000_000);
-    let note = {
-        let mut orchard_builder = orchard::builder::Builder::new(
-            orchard::builder::BundleType::DEFAULT,
-            orchard::bundle::BundleVersion::orchard_v2(),
-            orchard::bundle::BundleVersion::orchard_v2().default_flags(),
-            orchard::Anchor::empty_tree(),
-        )
-        .unwrap();
-        orchard_builder
-            .add_output(None, recipient, value, Memo::Empty.encode().into_bytes())
-            .unwrap();
-        let (bundle, meta) = orchard_builder.build::<i64>(&mut rng).unwrap().unwrap();
-        let action = bundle
-            .actions()
-            .get(meta.output_action_index(0).unwrap())
-            .unwrap();
-        let domain = orchard::note_encryption::OrchardDomain::for_action(action);
-        let (note, _, _) = try_note_decryption(&domain, &orchard_ivk.prepare(), action).unwrap();
-        note
-    };
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let note = received_orchard_note(recipient, value, [1; 32], NoteVersion::V2);
 
     // Use the tree with a single leaf.
-    let (anchor, merkle_path) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
 
     // Build the Orchard bundle we'll be using.
     let mut builder = Builder::new(
@@ -2241,8 +2420,6 @@ fn redacted_sapling_anchor_round_trips_v2() {
 
 #[test]
 fn redacted_sapling_anchor_can_be_restored_after_signing() {
-    let mut rng = UnwrapErr(SysRng);
-
     let sapling_extsk = sapling::zip32::ExtendedSpendingKey::master(&[1; 32])
         .expect("the derivation path yields a valid key");
     let sapling_dfvk = sapling_extsk.to_diversifiable_full_viewing_key();
@@ -2252,54 +2429,10 @@ fn redacted_sapling_anchor_can_be_restored_after_signing() {
         .to_diversifiable_full_viewing_key();
     let sapling_recipient = sapling_dfvk.default_address().1;
 
-    let value = sapling::value::NoteValue::from_raw(1_000_000);
-    let note = {
-        let mut sapling_builder = sapling::builder::Builder::new(
-            sapling::note_encryption::Zip212Enforcement::On,
-            sapling::builder::BundleType::DEFAULT,
-            sapling::Anchor::empty_tree(),
-        );
-        sapling_builder
-            .add_output(
-                None,
-                sapling_recipient,
-                value,
-                Memo::Empty.encode().into_bytes(),
-            )
-            .unwrap();
-        let (bundle, meta) = sapling_builder
-            .build::<LocalTxProver, LocalTxProver, _, i64>(&[], &mut rng)
-            .unwrap()
-            .unwrap();
-        let output = bundle
-            .shielded_outputs()
-            .get(meta.output_index(0).unwrap())
-            .unwrap();
-        let domain = sapling::note_encryption::SaplingDomain::new(
-            sapling::note_encryption::Zip212Enforcement::On,
-        );
-        let (note, _, _) =
-            try_note_decryption(&domain, &sapling_dfvk.to_external_ivk().prepare(), output)
-                .unwrap();
-        note
-    };
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let note = received_sapling_note(sapling_recipient, value, [1; 32]);
 
-    let (anchor, merkle_path) = {
-        let cmu = note.cmu();
-        let leaf = sapling::Node::from_cmu(&cmu);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<sapling::Node, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path)
-    };
+    let (anchor, [merkle_path]) = witnessed_sapling_notes([&note]);
 
     let mut builder = Builder::new(
         nu6_3_test_network(),
@@ -2335,15 +2468,7 @@ fn redacted_sapling_anchor_can_be_restored_after_signing() {
         .finalize_io(UnwrapErr(SysRng))
         .unwrap();
     let index = sapling_meta.spend_index(0).unwrap();
-    let pczt = Updater::new(pczt)
-        .expect("valid PCZT")
-        .update_sapling_with(|mut updater| {
-            updater.update_spend_with(index, |mut spend_updater| {
-                spend_updater.set_proof_generation_key(sapling_extsk.expsk().proof_generation_key())
-            })
-        })
-        .unwrap()
-        .finish();
+    let pczt = set_sapling_proof_generation_key(pczt, index, &sapling_extsk);
     check_v2_round_trip(&pczt);
 
     // A spend whose witness and anchor are absent keeps its `position`, so both signing
@@ -2486,8 +2611,6 @@ fn redacted_sapling_anchor_can_be_restored_after_signing() {
 
 #[test]
 fn wallet_can_set_sapling_witness_after_signing() {
-    let mut rng = UnwrapErr(SysRng);
-
     // Create a Sapling account to spend from and send back to.
     let sapling_extsk = sapling::zip32::ExtendedSpendingKey::master(&[1; 32])
         .expect("the derivation path yields a valid key");
@@ -2499,55 +2622,11 @@ fn wallet_can_set_sapling_witness_after_signing() {
     let sapling_recipient = sapling_dfvk.default_address().1;
 
     // Pretend we already received a Sapling note.
-    let value = sapling::value::NoteValue::from_raw(1_000_000);
-    let note = {
-        let mut sapling_builder = sapling::builder::Builder::new(
-            sapling::note_encryption::Zip212Enforcement::On,
-            sapling::builder::BundleType::DEFAULT,
-            sapling::Anchor::empty_tree(),
-        );
-        sapling_builder
-            .add_output(
-                None,
-                sapling_recipient,
-                value,
-                Memo::Empty.encode().into_bytes(),
-            )
-            .unwrap();
-        let (bundle, meta) = sapling_builder
-            .build::<LocalTxProver, LocalTxProver, _, i64>(&[], &mut rng)
-            .unwrap()
-            .unwrap();
-        let output = bundle
-            .shielded_outputs()
-            .get(meta.output_index(0).unwrap())
-            .unwrap();
-        let domain = sapling::note_encryption::SaplingDomain::new(
-            sapling::note_encryption::Zip212Enforcement::On,
-        );
-        let (note, _, _) =
-            try_note_decryption(&domain, &sapling_dfvk.to_external_ivk().prepare(), output)
-                .unwrap();
-        note
-    };
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let note = received_sapling_note(sapling_recipient, value, [1; 32]);
 
     // Use the Sapling tree with a single leaf.
-    let (anchor, merkle_path) = {
-        let cmu = note.cmu();
-        let leaf = sapling::Node::from_cmu(&cmu);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<sapling::Node, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path)
-    };
+    let (anchor, [merkle_path]) = witnessed_sapling_notes([&note]);
     let merkle_path_for_update = merkle_path.clone();
     let merkle_path_for_invalid_index = merkle_path.clone();
     let merkle_path_after_proof = merkle_path.clone();
@@ -2587,15 +2666,7 @@ fn wallet_can_set_sapling_witness_after_signing() {
         .finalize_io(UnwrapErr(SysRng))
         .unwrap();
     let index = sapling_meta.spend_index(0).unwrap();
-    let pczt = Updater::new(pczt)
-        .expect("valid PCZT")
-        .update_sapling_with(|mut updater| {
-            updater.update_spend_with(index, |mut spend_updater| {
-                spend_updater.set_proof_generation_key(sapling_extsk.expsk().proof_generation_key())
-            })
-        })
-        .unwrap()
-        .finish();
+    let pczt = set_sapling_proof_generation_key(pczt, index, &sapling_extsk);
     check_round_trip(&pczt);
 
     let mut signer = Signer::new(pczt, NetworkType::Regtest).unwrap();
@@ -2670,36 +2741,13 @@ fn wallet_can_set_sapling_witness_after_signing() {
 /// A regtest network on which NU6.2 is the most recent network upgrade, for exercising
 /// pre-Ironwood (V5 transaction) flows independently of the mainnet NU6.3 activation
 /// height.
-fn pre_nu6_3_test_network() -> zcash_protocol::local_consensus::LocalNetwork {
-    zcash_protocol::local_consensus::LocalNetwork::new(&[
-        (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
-        (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
-        (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
-        (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
-        (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
-        (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
-        (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
-        (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
-        (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
-    ])
-    .expect("the activation heights are in activation order")
+fn pre_nu6_3_test_network() -> LocalNetwork {
+    one_upgrade_per_height(NetworkUpgrade::Nu6_2)
 }
 
 /// A regtest network with NU6.3 activated, for exercising the Ironwood pool.
-fn nu6_3_test_network() -> zcash_protocol::local_consensus::LocalNetwork {
-    zcash_protocol::local_consensus::LocalNetwork::new(&[
-        (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
-        (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
-        (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
-        (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
-        (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
-        (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
-        (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
-        (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
-        (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
-        (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10)),
-    ])
-    .expect("the activation heights are in activation order")
+fn nu6_3_test_network() -> LocalNetwork {
+    one_upgrade_per_height(NetworkUpgrade::Nu6_3)
 }
 
 /// A regtest network with NU7 activated at height 11 and NU8 at height 12,
@@ -2779,18 +2827,8 @@ fn orchard_to_ironwood_pczt(
         &orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap(),
     );
     let recipient = spend_fvk.address_at(0u32, orchard::keys::Scope::External);
-    let rho = orchard::note::Rho::from_bytes(&[1; 32]).unwrap();
-    let rseed = (0u8..=255)
-        .find_map(|b| orchard::note::RandomSeed::from_bytes([b; 32], &rho).into_option())
-        .expect("at least one test rseed is valid");
-    let note = orchard::Note::from_parts(
-        recipient,
-        orchard::value::NoteValue::from_raw(100_000),
-        rho,
-        rseed,
-        orchard::note::NoteVersion::V2,
-    )
-    .unwrap();
+    let value = Zatoshis::const_from_u64(100_000);
+    let note = received_orchard_note(recipient, value, [1; 32], NoteVersion::V2);
     let zero = MerkleHashOrchard::from_bytes(&[0; 32]).unwrap();
     let merkle_path = orchard::tree::MerklePath::from_parts(0, [zero; 32]);
     let orchard_anchor = merkle_path.root(note.commitment().into());
@@ -2885,47 +2923,18 @@ fn v7_pczt_signs_each_action_and_binding_over_its_own_digest() {
     let spend_fvk = orchard::keys::FullViewingKey::from(&sk);
     let recipient = spend_fvk.address_at(0u32, orchard::keys::Scope::External);
     // Two notes from the same account, each spent by its own action.
-    let notes = [1u8, 2].map(|rho_byte| {
-        let rho = orchard::note::Rho::from_bytes(&[rho_byte; 32]).unwrap();
-        let rseed = (0u8..=255)
-            .find_map(|b| orchard::note::RandomSeed::from_bytes([b; 32], &rho).into_option())
-            .expect("at least one test rseed is valid");
-        orchard::Note::from_parts(
-            recipient,
-            orchard::value::NoteValue::from_raw(100_000),
-            rho,
-            rseed,
-            orchard::note::NoteVersion::V2,
-        )
-        .unwrap()
-    });
+    let value = Zatoshis::const_from_u64(100_000);
+    let notes =
+        [[1; 32], [2; 32]].map(|rho| received_orchard_note(recipient, value, rho, NoteVersion::V2));
     // Both notes share one anchor and have their own witness.
-    let mut tree =
-        ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-    for note in &notes {
-        tree.append(
-            MerkleHashOrchard::from_cmx(&note.commitment().into()),
-            incrementalmerkletree::Retention::Marked,
-        )
-        .unwrap();
-    }
-    tree.checkpoint(9_999_999).unwrap();
-    let (orchard_anchor, merkle_paths) = {
-        let paths = [0u64, 1].map(|position| {
-            tree.witness_at_checkpoint_depth(position.into(), 0)
-                .unwrap()
-                .unwrap()
-        });
-        let anchor = paths[0].root(MerkleHashOrchard::from_cmx(&notes[0].commitment().into()));
-        (anchor, paths)
-    };
+    let (orchard_anchor, merkle_paths) = witnessed_orchard_notes(notes.each_ref());
 
     let mut builder = Builder::new(
         nu8_test_network(),
         BlockHeight::from_u32(12),
         BuildConfig::Standard {
             sapling_anchor: None,
-            orchard_anchor: Some(orchard_anchor.into()),
+            orchard_anchor: Some(orchard_anchor),
             ironwood_anchor: Some(orchard::Anchor::empty_tree()),
             orchard_padding: BundlePadding::DEFAULT,
             ironwood_padding: BundlePadding::UNPADDED,
@@ -2936,7 +2945,7 @@ fn v7_pczt_signs_each_action_and_binding_over_its_own_digest() {
         .unwrap();
     for (note, merkle_path) in notes.iter().zip(merkle_paths) {
         builder
-            .add_orchard_spend::<zip317::FeeRule>(spend_fvk.clone(), *note, merkle_path.into())
+            .add_orchard_spend::<zip317::FeeRule>(spend_fvk.clone(), *note, merkle_path)
             .unwrap();
     }
     builder
@@ -3106,55 +3115,16 @@ fn redacted_orchard_anchor_round_trips_v2() {
 
 #[test]
 fn redacted_orchard_anchor_can_be_restored_after_signing() {
-    let mut rng = UnwrapErr(SysRng);
-
     let orchard_sk = orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap();
     let orchard_ask = orchard::keys::SpendAuthorizingKey::from(&orchard_sk);
     let orchard_fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
-    let orchard_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::External);
     let orchard_ovk = orchard_fvk.to_ovk(orchard::keys::Scope::External);
     let recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::External);
 
-    let value = orchard::value::NoteValue::from_raw(1_000_000);
-    let note = {
-        let orchard_bundle_version = orchard::bundle::BundleVersion::orchard_v2();
-        let mut orchard_builder = orchard::builder::Builder::new(
-            orchard::builder::BundleType::DEFAULT,
-            orchard_bundle_version,
-            orchard_bundle_version.default_flags(),
-            orchard::Anchor::empty_tree(),
-        )
-        .unwrap();
-        orchard_builder
-            .add_output(None, recipient, value, Memo::Empty.encode().into_bytes())
-            .unwrap();
-        let (bundle, meta) = orchard_builder.build::<i64>(&mut rng).unwrap().unwrap();
-        let action = bundle
-            .actions()
-            .get(meta.output_action_index(0).unwrap())
-            .unwrap();
-        let domain = orchard::note_encryption::OrchardDomain::for_action(action);
-        let (note, _, _) = try_note_decryption(&domain, &orchard_ivk.prepare(), action).unwrap();
-        assert_eq!(note.version(), orchard::note::NoteVersion::V2);
-        note
-    };
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let note = received_orchard_note(recipient, value, [1; 32], NoteVersion::V2);
 
-    let (anchor, merkle_path): (orchard::Anchor, orchard::tree::MerklePath) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
 
     let mut builder = Builder::new(
         nu6_3_test_network(),
@@ -3290,56 +3260,19 @@ fn redacted_orchard_anchor_can_be_restored_after_signing() {
 
 #[test]
 fn wallet_can_set_orchard_witness_after_signing() {
-    let mut rng = UnwrapErr(SysRng);
-
     // Create an Orchard account to spend from and send back to.
     let orchard_sk = orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap();
     let orchard_ask = orchard::keys::SpendAuthorizingKey::from(&orchard_sk);
     let orchard_fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
-    let orchard_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::External);
     let orchard_ovk = orchard_fvk.to_ovk(orchard::keys::Scope::External);
     let recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::External);
 
     // Pretend we already received an Orchard note.
-    let value = orchard::value::NoteValue::from_raw(1_000_000);
-    let note = {
-        let mut orchard_builder = orchard::builder::Builder::new(
-            orchard::builder::BundleType::DEFAULT,
-            orchard::bundle::BundleVersion::orchard_v2(),
-            orchard::bundle::BundleVersion::orchard_v2().default_flags(),
-            orchard::Anchor::empty_tree(),
-        )
-        .unwrap();
-        orchard_builder
-            .add_output(None, recipient, value, Memo::Empty.encode().into_bytes())
-            .unwrap();
-        let (bundle, meta) = orchard_builder.build::<i64>(&mut rng).unwrap().unwrap();
-        let action = bundle
-            .actions()
-            .get(meta.output_action_index(0).unwrap())
-            .unwrap();
-        let domain = orchard::note_encryption::OrchardDomain::for_action(action);
-        let (note, _, _) = try_note_decryption(&domain, &orchard_ivk.prepare(), action).unwrap();
-        note
-    };
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let note = received_orchard_note(recipient, value, [1; 32], NoteVersion::V2);
 
     // Use the Orchard tree with a single leaf.
-    let (anchor, merkle_path): (orchard::Anchor, orchard::tree::MerklePath) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
     let merkle_path_for_update = merkle_path.clone();
     let merkle_path_for_invalid_index = merkle_path.clone();
     let merkle_path_after_proof = merkle_path.clone();
@@ -3513,22 +3446,7 @@ fn wallet_can_set_ironwood_witness_after_signing() {
     };
 
     // Use the Ironwood tree with a single leaf.
-    let (anchor, merkle_path): (orchard::Anchor, orchard::tree::MerklePath) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
     let merkle_path_for_update = merkle_path.clone();
     let merkle_path_for_invalid_index = merkle_path.clone();
     let merkle_path_after_proof = merkle_path.clone();
@@ -3673,58 +3591,19 @@ fn anchor_setters_reject_unsupported_transaction_formats() {
 
 #[test]
 fn ironwood_low_level_signer_uses_preverified_signing_parse() {
-    let mut rng = UnwrapErr(SysRng);
-
     // Create an Orchard account to send funds from.
     let orchard_sk = orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap();
     let orchard_ask = orchard::keys::SpendAuthorizingKey::from(&orchard_sk);
     let orchard_fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
-    let orchard_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::External);
     let orchard_ovk = orchard_fvk.to_ovk(orchard::keys::Scope::External);
     let recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::External);
 
     // Pretend we already received an Ironwood note.
-    let value = orchard::value::NoteValue::from_raw(1_000_000);
-    let note = {
-        let ironwood_bundle_version = orchard::bundle::BundleVersion::ironwood_v3();
-        let mut orchard_builder = orchard::builder::Builder::new(
-            orchard::builder::BundleType::DEFAULT,
-            ironwood_bundle_version,
-            ironwood_bundle_version.default_flags(),
-            orchard::Anchor::empty_tree(),
-        )
-        .unwrap();
-        orchard_builder
-            .add_output(None, recipient, value, Memo::Empty.encode().into_bytes())
-            .unwrap();
-        let (bundle, meta) = orchard_builder.build::<i64>(&mut rng).unwrap().unwrap();
-        let action = bundle
-            .actions()
-            .get(meta.output_action_index(0).unwrap())
-            .unwrap();
-        let domain = orchard::note_encryption::IronwoodDomain::for_action(action);
-        let (note, _, _) = try_note_decryption(&domain, &orchard_ivk.prepare(), action).unwrap();
-        assert_eq!(note.version(), orchard::note::NoteVersion::V3);
-        note
-    };
+    let value = Zatoshis::const_from_u64(1_000_000);
+    let note = received_orchard_note(recipient, value, [1; 32], NoteVersion::V3);
 
     // Use the Ironwood tree with a single leaf.
-    let (anchor, merkle_path) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
 
     // Build the Ironwood bundle we'll be using.
     let mut builder = Builder::new(
@@ -4006,58 +3885,20 @@ fn check_deferred_anchor_workflow(
         check_v2_round_trip(&pczt);
         Pczt::parse(&v2::Pczt::try_from(pczt).unwrap().serialize()).unwrap()
     };
-    let mut rng = UnwrapErr(SysRng);
 
     let orchard_sk = orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap();
     let orchard_ask = orchard::keys::SpendAuthorizingKey::from(&orchard_sk);
     let orchard_fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
-    let orchard_ivk = orchard_fvk.to_ivk(orchard::keys::Scope::External);
     let orchard_ovk = orchard_fvk.to_ovk(orchard::keys::Scope::External);
     let recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::External);
 
     // Pretend we already received an Orchard note.
     let funding = Zatoshis::const_from_u64(1_000_000);
-    let value = orchard::value::NoteValue::from_raw(funding.into_u64());
-    let note = {
-        let orchard_bundle_version = orchard::bundle::BundleVersion::orchard_v2();
-        let mut orchard_builder = orchard::builder::Builder::new(
-            orchard::builder::BundleType::DEFAULT,
-            orchard_bundle_version,
-            orchard_bundle_version.default_flags(),
-            orchard::Anchor::empty_tree(),
-        )
-        .unwrap();
-        orchard_builder
-            .add_output(None, recipient, value, Memo::Empty.encode().into_bytes())
-            .unwrap();
-        let (bundle, meta) = orchard_builder.build::<i64>(&mut rng).unwrap().unwrap();
-        let action = bundle
-            .actions()
-            .get(meta.output_action_index(0).unwrap())
-            .unwrap();
-        let domain = orchard::note_encryption::OrchardDomain::for_action(action);
-        let (note, _, _) = try_note_decryption(&domain, &orchard_ivk.prepare(), action).unwrap();
-        note
-    };
+    let note = received_orchard_note(recipient, funding, [1; 32], NoteVersion::V2);
 
     // The REAL tree state, available only at "proving time": the builder below never sees
     // it, and neither does the signer.
-    let (anchor, merkle_path): (orchard::Anchor, orchard::tree::MerklePath) = {
-        let cmx: orchard::note::ExtractedNoteCommitment = note.commitment().into();
-        let leaf = MerkleHashOrchard::from_cmx(&cmx);
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<MerkleHashOrchard, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let position = 0.into();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(position, 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path.into())
-    };
+    let (anchor, [merkle_path]) = witnessed_orchard_notes([&note]);
 
     // Build the transaction with BOTH shielded anchors deferred to proving time (ZIP 374):
     // no anchor and no witness is supplied at build time.
@@ -4192,6 +4033,384 @@ fn check_deferred_anchor_workflow(
     tx
 }
 
+/// The height that the transactions of [`deferred_sapling_builder`] target.
+const DEFERRED_SAPLING_TARGET_HEIGHT: BlockHeight = BlockHeight::from_u32(10_000_000);
+
+/// A Sapling account and the notes that it received, which are the first in the tree: the note at
+/// index `i` of `notes` is at position `i`.
+struct SaplingWallet<const N: usize> {
+    extsk: sapling::zip32::ExtendedSpendingKey,
+    fvk: sapling::keys::FullViewingKey,
+    recipient: sapling::PaymentAddress,
+    notes: [sapling::Note; N],
+    anchor: sapling::Anchor,
+    merkle_paths: [sapling::MerklePath; N],
+}
+
+impl<const N: usize> SaplingWallet<N> {
+    /// Returns a wallet that received `N` notes of the given value.
+    fn new(value: Zatoshis) -> Self {
+        let extsk = sapling::zip32::ExtendedSpendingKey::master(&[1; 32])
+            .expect("the seed yields a valid key");
+        let fvk = extsk.to_diversifiable_full_viewing_key().fvk().clone();
+        let (_, recipient) = extsk.default_address();
+        let notes = core::array::from_fn(|i| {
+            let rseed = [u8::try_from(i + 1).unwrap(); 32];
+            received_sapling_note(recipient, value, rseed)
+        });
+        let (anchor, merkle_paths) = witnessed_sapling_notes(notes.each_ref());
+        Self {
+            extsk,
+            fvk,
+            recipient,
+            notes,
+            anchor,
+            merkle_paths,
+        }
+    }
+
+    /// Returns the position in the tree of the note at `index`.
+    fn position(index: usize) -> Position {
+        Position::try_from(index).unwrap()
+    }
+
+    /// Returns the nullifier of the note at `index`.
+    fn nullifier(&self, index: usize) -> sapling::Nullifier {
+        let nk = self.fvk.vk.nk();
+        let position = u64::from(Self::position(index));
+        self.notes[index].nf(nk, position)
+    }
+}
+
+/// Returns the ZIP 317 fee of a transaction with only these Sapling spends and outputs and
+/// Ironwood actions.
+fn sapling_to_ironwood_fee(spends: usize, outputs: usize, ironwood_actions: usize) -> Zatoshis {
+    let transparent_input_sizes: [InputSize; 0] = [];
+    let transparent_output_sizes: [usize; 0] = [];
+    let orchard_actions = 0;
+    let params = nu8_test_network();
+    zip317::FeeRule::standard()
+        .fee_required(
+            &params,
+            DEFERRED_SAPLING_TARGET_HEIGHT,
+            transparent_input_sizes,
+            transparent_output_sizes,
+            spends,
+            outputs,
+            orchard_actions,
+            ironwood_actions,
+        )
+        .unwrap()
+}
+
+/// Returns the builder of a V7 transaction with deferred anchors and this Sapling padding.
+fn deferred_sapling_builder(padding: Padding) -> DeferredPcztBuilder<LocalNetwork> {
+    let orchard_padding = BundlePadding::DEFAULT;
+    let ironwood_padding = BundlePadding::DEFAULT;
+    let params = nu8_test_network();
+    let mut builder = DeferredPcztBuilder::new::<zip317::FeeRule>(
+        params,
+        DEFERRED_SAPLING_TARGET_HEIGHT,
+        orchard_padding,
+        ironwood_padding,
+    )
+    .unwrap()
+    .with_sapling_padding(padding);
+    builder
+        .propose_version::<zip317::FeeRule>(TxVersion::V7)
+        .unwrap();
+    builder
+}
+
+/// Serializes the PCZT and parses it back, as when one role sends it to the next.
+fn transport(pczt: Pczt) -> Pczt {
+    let encoded = pczt.serialize().unwrap();
+    Pczt::parse(&encoded).unwrap()
+}
+
+/// Finalizes the inputs and outputs of the PCZT, and signs its Sapling spends at these indices.
+fn sign_sapling_spends(
+    pczt: Pczt,
+    indices: &[usize],
+    extsk: &sapling::zip32::ExtendedSpendingKey,
+) -> Pczt {
+    let finalized = IoFinalizer::new(pczt)
+        .finalize_io(UnwrapErr(SysRng))
+        .unwrap();
+    // The signer checks each spend against its proof generation key.
+    let signable = indices.iter().fold(finalized, |pczt, index| {
+        set_sapling_proof_generation_key(pczt, *index, extsk)
+    });
+    let mut signer = Signer::new(signable, NetworkType::Regtest).unwrap();
+    let ask = extsk.expsk().ask();
+    for index in indices {
+        signer.sign_sapling(UnwrapErr(SysRng), *index, ask).unwrap();
+    }
+    signer.finish()
+}
+
+/// Returns the digest that the signature of the Sapling spend at `index` commits to.
+fn sapling_sighash(pczt: &Pczt, index: usize) -> [u8; 32] {
+    let pczt = pczt.clone();
+    Signer::new(pczt, NetworkType::Regtest)
+        .unwrap()
+        .sapling_sighash(index)
+        .unwrap()
+}
+
+/// Extracts the transaction and returns its Sapling bundle. Extraction verifies the proofs and
+/// the signatures. Panics unless the bundle has these numbers of spends and outputs, and every
+/// spend has this anchor.
+fn extract_sapling_bundle(
+    pczt: Pczt,
+    prover: &LocalTxProver,
+    exp_spends: usize,
+    exp_outputs: usize,
+    exp_anchor: sapling::Anchor,
+) -> sapling::Bundle<sapling::bundle::Authorized, ZatBalance> {
+    let (spend_vk, output_vk) = prover.verifying_keys();
+    let tx = TransactionExtractor::new(pczt)
+        .with_sapling(&spend_vk, &output_vk)
+        .extract(UnwrapErr(SysRng))
+        .unwrap();
+    let bundle = tx
+        .sapling_bundle()
+        .expect("the transaction spends from Sapling");
+    assert_eq!(bundle.shielded_spends().len(), exp_spends);
+    assert_eq!(bundle.shielded_outputs().len(), exp_outputs);
+    for spend in bundle.shielded_spends() {
+        assert_eq!(sapling::Anchor::from(*spend.anchor()), exp_anchor);
+    }
+    bundle.clone()
+}
+
+#[test]
+fn sapling_spend_is_signed_before_its_anchor_is_known() {
+    // One spend and one output, padded to two outputs by default.
+    let padding = Padding::NONE;
+    let (exp_spends, exp_outputs) = (1, 2);
+    check_deferred_sapling_spend(padding, exp_spends, exp_outputs);
+}
+
+/// The dummy spends that pad a bundle are proved and verified against the anchor of the
+/// transaction, like the genuine one.
+#[test]
+fn padded_sapling_spends_share_the_deferred_anchor() {
+    let (exp_spends, exp_outputs) = (3, 4);
+    let padding = Padding::new(exp_spends, exp_outputs);
+    check_deferred_sapling_spend(padding, exp_spends, exp_outputs);
+}
+
+/// Transactions that split, merge or only move Sapling notes are padded to one shape, and pay the
+/// same fee, so that they cannot be told apart by either.
+#[test]
+fn padded_sapling_transactions_have_one_shape() {
+    /// The notes that the wallet holds, and the most that a transaction here spends or creates.
+    const NOTES: usize = 3;
+    const FUNDING: Zatoshis = Zatoshis::const_from_u64(1_000_000);
+    /// The value of each output but the last.
+    const OUTPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(100_000);
+
+    let fee_rule = zip317::FeeRule::standard();
+    let ironwood_actions = 0;
+    let exp_fee = sapling_to_ironwood_fee(NOTES, NOTES, ironwood_actions);
+    let wallet = SaplingWallet::<NOTES>::new(FUNDING);
+    let prover = LocalTxProver::bundled();
+
+    // Split one note, merge every note, and move one note.
+    for (spent, created) in [(1, NOTES), (NOTES, 1), (1, 1)] {
+        let padding = Padding::new(NOTES, NOTES);
+        let mut builder = deferred_sapling_builder(padding);
+        for (i, note) in wallet.notes[..spent].iter().enumerate() {
+            let position = SaplingWallet::<NOTES>::position(i);
+            let fvk = wallet.fvk.clone();
+            let note = note.clone();
+            builder
+                .add_sapling_spend::<zip317::FeeRule>(fvk, note, position)
+                .unwrap();
+        }
+        // The last output takes what the others and the fee leave.
+        let mut remaining = ((FUNDING * spent).unwrap() - exp_fee).unwrap();
+        for i in 0..created {
+            let value = if i + 1 == created {
+                remaining
+            } else {
+                OUTPUT_VALUE
+            };
+            remaining = (remaining - value).unwrap();
+            let memo = MemoBytes::empty();
+            builder
+                .add_sapling_output::<zip317::FeeRule>(None, wallet.recipient, value, memo)
+                .unwrap();
+        }
+
+        let fee = builder.get_fee(&fee_rule).unwrap();
+        let PcztResult {
+            pczt_parts,
+            sapling_meta,
+            ..
+        } = builder
+            .build_for_pczt(UnwrapErr(SysRng), &fee_rule)
+            .unwrap();
+        let indices: Vec<usize> = (0..spent)
+            .map(|i| sapling_meta.spend_index(i).unwrap())
+            .collect();
+        let built = Creator::build_from_parts(pczt_parts).unwrap();
+        let created_pczt = transport(built);
+
+        // Sign the genuine spends, and only then add the anchor and prove every spend.
+        let signed_by_wallet = sign_sapling_spends(created_pczt, &indices, &wallet.extsk);
+        let signed = transport(signed_by_wallet);
+        let merkle_paths = wallet.merkle_paths.iter().cloned();
+        let witnesses = indices.iter().copied().zip(merkle_paths);
+        let updated = Updater::new(signed)
+            .expect("valid PCZT")
+            .set_sapling_anchor(wallet.anchor)
+            .unwrap()
+            .set_sapling_spend_witnesses(witnesses)
+            .unwrap()
+            .finish();
+        let proved = Prover::new(updated)
+            .expect("valid PCZT")
+            .create_sapling_proofs(UnwrapErr(SysRng), &prover, &prover)
+            .unwrap()
+            .finish();
+        let received = transport(proved);
+        let bundle = extract_sapling_bundle(received, &prover, NOTES, NOTES, wallet.anchor);
+
+        assert_eq!(fee, exp_fee);
+        assert_eq!(*bundle.value_balance(), ZatBalance::from(exp_fee));
+        for (i, index) in indices.iter().enumerate() {
+            let exp_nullifier = wallet.nullifier(i);
+            assert_eq!(bundle.shielded_spends()[*index].nullifier(), &exp_nullifier);
+        }
+    }
+}
+
+/// A Sapling spend is built and signed with its position alone, then given its anchor and
+/// witness, proved, and extracted.
+fn check_deferred_sapling_spend(padding: Padding, exp_spends: usize, exp_outputs: usize) {
+    /// One output, padded to two actions.
+    const IRONWOOD_ACTIONS: usize = 2;
+    const FUNDING: Zatoshis = Zatoshis::const_from_u64(1_000_000);
+    const CHANGE: Zatoshis = Zatoshis::const_from_u64(300_000);
+
+    // ---- Setup: the note to spend, the recipient, and the amounts. ----
+
+    // The spent note is not the first in the tree, so that a position the builder ignored would
+    // give another nullifier.
+    const OTHER_NOTE: usize = 0;
+    const NOTE: usize = 1;
+    let wallet = SaplingWallet::<2>::new(FUNDING);
+    let position = SaplingWallet::<2>::position(NOTE);
+    let exp_nullifier = wallet.nullifier(NOTE);
+
+    let orchard_sk = orchard::keys::SpendingKey::from_bytes([0; 32]).unwrap();
+    let orchard_fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
+    let ironwood_recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::Internal);
+    // The Ironwood bundle spends no note, so any anchor is valid for it.
+    let ironwood_anchor = orchard::Anchor::empty_tree();
+
+    let fee_rule = zip317::FeeRule::standard();
+    let exp_fee = sapling_to_ironwood_fee(exp_spends, exp_outputs, IRONWOOD_ACTIONS);
+    let crossing = ((FUNDING - CHANGE).unwrap() - exp_fee).unwrap();
+
+    let prover = LocalTxProver::bundled();
+
+    // ---- Computation: build and sign, and only then add the anchor and prove. ----
+
+    // Build, with the position of the note but neither its anchor nor its witness.
+    let mut builder = deferred_sapling_builder(padding);
+    let fvk = wallet.fvk.clone();
+    let note = wallet.notes[NOTE].clone();
+    builder
+        .add_sapling_spend::<zip317::FeeRule>(fvk, note, position)
+        .unwrap();
+    let sapling_ovk = None;
+    let ironwood_ovk = None;
+    let memo = MemoBytes::empty();
+    builder
+        .add_sapling_output::<zip317::FeeRule>(sapling_ovk, wallet.recipient, CHANGE, memo.clone())
+        .unwrap();
+    builder
+        .add_ironwood_output::<zip317::FeeRule>(ironwood_ovk, ironwood_recipient, crossing, memo)
+        .unwrap();
+    let fee = builder.get_fee(&fee_rule).unwrap();
+    let PcztResult {
+        pczt_parts,
+        sapling_meta,
+        ..
+    } = builder
+        .build_for_pczt(UnwrapErr(SysRng), &fee_rule)
+        .unwrap();
+    let index = sapling_meta.spend_index(0).unwrap();
+    let built = Creator::build_from_parts(pczt_parts).unwrap();
+    let created = transport(built);
+
+    let to_sign = created.clone();
+    let signed_by_wallet = sign_sapling_spends(to_sign, &[index], &wallet.extsk);
+    let signed = transport(signed_by_wallet);
+    let signed_sighash = sapling_sighash(&signed, index);
+
+    // Misuse the signed PCZT: give it the witness of the other note, or prove it as it is.
+    let [other_merkle_path, merkle_path] =
+        [OTHER_NOTE, NOTE].map(|i| wallet.merkle_paths[i].clone());
+    let other_witness_result = Updater::new(signed.clone())
+        .expect("valid PCZT")
+        .set_sapling_spend_witnesses([(index, other_merkle_path)]);
+    let missing_anchor_result = Prover::new(signed.clone())
+        .expect("valid PCZT")
+        .create_sapling_proofs(UnwrapErr(SysRng), &prover, &prover);
+
+    // Add the anchors and the witness, prove, and extract.
+    let updated = Updater::new(signed)
+        .expect("valid PCZT")
+        .set_sapling_anchor(wallet.anchor)
+        .unwrap()
+        .set_sapling_spend_witnesses([(index, merkle_path)])
+        .unwrap()
+        .set_ironwood_anchor(ironwood_anchor)
+        .unwrap()
+        .finish();
+    let updated_sighash = sapling_sighash(&updated, index);
+    let proved = Prover::new(updated)
+        .expect("valid PCZT")
+        .create_sapling_proofs(UnwrapErr(SysRng), &prover, &prover)
+        .unwrap()
+        .create_ironwood_proof(UnwrapErr(SysRng), post_nu6_3_orchard_proving_key())
+        .unwrap()
+        .finish();
+    let received = transport(proved);
+    let bundle = extract_sapling_bundle(received, &prover, exp_spends, exp_outputs, wallet.anchor);
+
+    // ---- Check. ----
+
+    // The fee counts the Sapling bundle.
+    assert_eq!(fee, exp_fee);
+
+    // The created PCZT leaves out the anchor and the witness.
+    assert!(created.sapling().anchor().is_none());
+    assert!(created.sapling().spends()[index].witness().is_none());
+
+    // The nullifier commits to the position, so the witness of another note is refused.
+    assert!(matches!(
+        other_witness_result,
+        Err(SpendWitnessUpdateError::MismatchedPosition(i)) if i == index
+    ));
+
+    // A deferred anchor cannot be ignored.
+    assert!(matches!(
+        missing_anchor_result,
+        Err(SaplingError::Parser(SaplingParseError::MissingAnchor))
+    ));
+
+    // The signature does not commit to the anchor or the witness.
+    assert_eq!(updated_sighash, signed_sighash);
+
+    // The transaction spends the note at its position.
+    assert_eq!(bundle.shielded_spends()[index].nullifier(), &exp_nullifier);
+}
+
 #[test]
 fn deferred_anchors_require_v6() {
     // Under a pre-NU6.3 branch the transaction version (V5) commits its signatures to the
@@ -4214,8 +4433,6 @@ fn deferred_anchors_require_v6() {
 fn v7_sapling_spends_use_per_index_sighashes() {
     use zcash_primitives::transaction::sighash::V7SignatureContext;
 
-    let mut rng = UnwrapErr(SysRng);
-
     // A Sapling account whose first two addresses receive a note each.
     let sapling_extsk = sapling::zip32::ExtendedSpendingKey::master(&[1; 32])
         .expect("the derivation path yields a valid key")
@@ -4236,58 +4453,11 @@ fn v7_sapling_spends_use_per_index_sighashes() {
     let in_1 = zip32::Scope::External;
 
     // Two spent notes in one tree.
-    let mut tree =
-        ShardTree::<_, 32, 16>::new(MemoryShardStore::<sapling::Node, u32>::empty(), 100);
-    let mut notes = Vec::new();
-    let mut note_fvks = Vec::new();
-    for (dfvk, recipient) in [(&sapling_dfvk, recipient_0), (&dfvk_1, recipient_1)] {
-        let note = {
-            let mut sapling_builder = sapling::builder::Builder::new(
-                sapling::note_encryption::Zip212Enforcement::On,
-                sapling::builder::BundleType::DEFAULT,
-                sapling::Anchor::empty_tree(),
-            );
-            sapling_builder
-                .add_output(
-                    None,
-                    recipient,
-                    sapling::value::NoteValue::from_raw(100_000),
-                    Memo::Empty.encode().into_bytes(),
-                )
-                .unwrap();
-            let (bundle, meta) = sapling_builder
-                .build::<LocalTxProver, LocalTxProver, _, i64>(&[], &mut rng)
-                .unwrap()
-                .unwrap();
-            let output = bundle
-                .shielded_outputs()
-                .get(meta.output_index(0).unwrap())
-                .unwrap();
-            let domain = sapling::note_encryption::SaplingDomain::new(
-                sapling::note_encryption::Zip212Enforcement::On,
-            );
-            let (note, _, _) =
-                try_note_decryption(&domain, &dfvk.to_external_ivk().prepare(), output).unwrap();
-            note
-        };
-        tree.append(
-            sapling::Node::from_cmu(&note.cmu()),
-            incrementalmerkletree::Retention::Marked,
-        )
-        .unwrap();
-        notes.push(note);
-        note_fvks.push(dfvk.fvk().clone());
-    }
-    tree.checkpoint(9_999_999).unwrap();
-    let (anchor, merkle_paths) = {
-        let paths = [0u64, 1].map(|position| {
-            tree.witness_at_checkpoint_depth(position.into(), 0)
-                .unwrap()
-                .unwrap()
-        });
-        let anchor = paths[0].root(sapling::Node::from_cmu(&notes[0].cmu()));
-        (anchor.into(), paths)
-    };
+    let value = Zatoshis::const_from_u64(100_000);
+    let notes = [recipient_0, recipient_1]
+        .map(|recipient| received_sapling_note(recipient, value, [1; 32]));
+    let note_fvks = [&sapling_dfvk, &dfvk_1].map(|dfvk| dfvk.fvk().clone());
+    let (anchor, merkle_paths) = witnessed_sapling_notes(notes.each_ref());
 
     let mut builder = Builder::new(
         nu8_test_network(),
@@ -4345,18 +4515,10 @@ fn v7_sapling_spends_use_per_index_sighashes() {
         sapling_meta.spend_index(1).unwrap(),
     ];
     let extsks = [&sapling_extsk, &sapling_extsk_1];
-    let pczt = Updater::new(pczt)
-        .expect("valid PCZT")
-        .update_sapling_with(|mut updater| {
-            for (index, extsk) in indices.iter().zip(extsks) {
-                updater.update_spend_with(*index, |mut spend| {
-                    spend.set_proof_generation_key(extsk.expsk().proof_generation_key())
-                })?;
-            }
-            Ok(())
-        })
-        .unwrap()
-        .finish();
+    let mut pczt = pczt;
+    for (index, extsk) in indices.into_iter().zip(extsks) {
+        pczt = set_sapling_proof_generation_key(pczt, index, extsk);
+    }
 
     let sapling_prover = LocalTxProver::bundled();
     let pczt = Prover::new(pczt)
@@ -4464,51 +4626,9 @@ fn v7_transparent_and_shielded_sighashes_commit_to_the_whole_transaction() {
     let sapling_dfvk = sapling_extsk.to_diversifiable_full_viewing_key();
     let (_, sapling_recipient) = sapling_dfvk.default_address();
 
-    let mut rng = UnwrapErr(SysRng);
-    let note = {
-        let mut sapling_builder = sapling::builder::Builder::new(
-            sapling::note_encryption::Zip212Enforcement::On,
-            sapling::builder::BundleType::DEFAULT,
-            sapling::Anchor::empty_tree(),
-        );
-        sapling_builder
-            .add_output(
-                None,
-                sapling_recipient,
-                sapling::value::NoteValue::from_raw(100_000),
-                Memo::Empty.encode().into_bytes(),
-            )
-            .unwrap();
-        let (bundle, meta) = sapling_builder
-            .build::<LocalTxProver, LocalTxProver, _, i64>(&[], &mut rng)
-            .unwrap()
-            .unwrap();
-        let output = bundle
-            .shielded_outputs()
-            .get(meta.output_index(0).unwrap())
-            .unwrap();
-        let domain = sapling::note_encryption::SaplingDomain::new(
-            sapling::note_encryption::Zip212Enforcement::On,
-        );
-        let (note, _, _) =
-            try_note_decryption(&domain, &sapling_dfvk.to_external_ivk().prepare(), output)
-                .unwrap();
-        note
-    };
-    let (anchor, merkle_path) = {
-        let leaf = sapling::Node::from_cmu(&note.cmu());
-        let mut tree =
-            ShardTree::<_, 32, 16>::new(MemoryShardStore::<sapling::Node, u32>::empty(), 100);
-        tree.append(leaf, incrementalmerkletree::Retention::Marked)
-            .unwrap();
-        tree.checkpoint(9_999_999).unwrap();
-        let merkle_path = tree
-            .witness_at_checkpoint_depth(0.into(), 0)
-            .unwrap()
-            .unwrap();
-        let anchor = merkle_path.root(leaf);
-        (anchor.into(), merkle_path)
-    };
+    let value = Zatoshis::const_from_u64(100_000);
+    let note = received_sapling_note(sapling_recipient, value, [1; 32]);
+    let (anchor, [merkle_path]) = witnessed_sapling_notes([&note]);
 
     // Both fixtures use identical, deterministic randomness so that every
     // Sapling effect, proof, and the transparent effects other than the input
@@ -4577,16 +4697,7 @@ fn v7_transparent_and_shielded_sighashes_commit_to_the_whole_transaction() {
 
         let pczt = Creator::build_from_parts(pczt_parts).unwrap();
         let pczt = IoFinalizer::new(pczt).finalize_io(&mut rng).unwrap();
-        let pczt = Updater::new(pczt)
-            .expect("valid PCZT")
-            .update_sapling_with(|mut updater| {
-                updater.update_spend_with(spend_index, |mut spend| {
-                    spend.set_proof_generation_key(sapling_extsk.expsk().proof_generation_key())
-                })?;
-                Ok(())
-            })
-            .unwrap()
-            .finish();
+        let pczt = set_sapling_proof_generation_key(pczt, spend_index, &sapling_extsk);
         let prover = LocalTxProver::bundled();
         let pczt = Prover::new(pczt)
             .expect("valid PCZT")

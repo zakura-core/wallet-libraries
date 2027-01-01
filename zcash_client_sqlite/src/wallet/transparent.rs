@@ -21,7 +21,7 @@ use transparent::{
         pq::bonsai::{KeyMode, PublicKey as PqPublicKey},
     },
 };
-use zcash_address::unified::{Ivk, PqP2shReceiver, Uivk};
+use zcash_address::unified::{Ivk, Uivk, Zip273Receiver};
 use zcash_client_backend::{
     data_api::{
         Account, AccountBalance, Balance, CoinbaseFilter, OutputStatusFilter, TargetValue,
@@ -42,10 +42,10 @@ use zcash_keys::{
         transparent::{
             IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
             gap_limits::{GapLimits, ReconcileOutcome, generate_address_list},
-            pq::{PqKeyIndex, receiver_output},
             window::{BoundedIndex, SETTLEMENT_DEPTH, Window},
             zip48::P2shFullViewingKey,
         },
+        zip273::{PqKeyIndex, receiver_output},
     },
 };
 use zcash_primitives::transaction::{
@@ -58,13 +58,15 @@ use zcash_primitives::transaction::{
     },
 };
 use zcash_protocol::{
-    PoolType, TxId,
+    PoolType, TransparentPool, TxId,
     consensus::{self, BlockHeight, BranchId, COINBASE_MATURITY_BLOCKS, NetworkUpgrade},
     value::{BalanceError, ZatBalance, Zatoshis},
 };
 use zcash_script::script;
 use zip32::Scope;
 
+#[cfg(not(feature = "spend-index"))]
+use zcash_protocol::zip315::default_tx_expiry_delta;
 #[cfg(feature = "transparent-key-import")]
 use {
     bip32::{PublicKey, PublicKeyBytes},
@@ -74,8 +76,8 @@ use {
 use super::{
     KeyScope, account_birthday_internal, chain_tip_height,
     encoding::{
-        ReceiverFlags, TransparentCoinKind, decode_diversifier_index_be, decode_epoch_seconds,
-        encode_diversifier_index_be, epoch_seconds,
+        ReceiverFlags, coin_kind_code, decode_diversifier_index_be, decode_epoch_seconds,
+        encode_diversifier_index_be, epoch_seconds, parse_coin_kind_code,
     },
     get_account_ids, get_account_internal,
 };
@@ -1589,9 +1591,11 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
     // The import may have been made under a *different* account: deriving the address is itself
     // proof that the deriving account owns it, so in that case the row's account attribution
     // (and that of any outputs received at the address) moves to the deriving account. The
-    // receiver-uniqueness index guarantees at most one row per receiver, and the deriving
-    // account cannot already hold a row at this (key scope, child index) — such a row would be
-    // this same receiver — so retargeting the row cannot violate the address-tuple constraint.
+    // receiver-uniqueness index guarantees at most one row per receiver. The deriving account can
+    // already hold a row at this (key scope, child index) only if that row has no transparent
+    // receiver, because the wallet stored it before the viewing key gained its transparent item.
+    // In that case the derived row takes over the receiver and the outputs of the imported row,
+    // and the imported row is deleted.
     //
     // The lookup below reads only columns present at every schema version at which
     // `store_address_range` runs, so it is safe when this function is called from a migration.
@@ -1616,7 +1620,18 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
             :transparent_child_index, :transparent_address,
             :receiver_flags
          )
-         ON CONFLICT (account_id, diversifier_index_be, key_scope) DO NOTHING",
+         -- An existing row keeps its address, but the wallet must also watch the transparent
+         -- receiver at its index.
+         ON CONFLICT (account_id, diversifier_index_be, key_scope) DO UPDATE
+         SET transparent_child_index = :transparent_child_index,
+             cached_transparent_receiver_address = :transparent_address
+         WHERE cached_transparent_receiver_address IS NULL",
+    )?;
+    let mut stmt_lookup_derived = conn.prepare_cached(
+        "SELECT id FROM addresses
+         WHERE account_id = :account_id
+           AND key_scope = :key_scope
+           AND diversifier_index_be = :diversifier_index_be",
     )?;
 
     for (address, transparent_address, transparent_child_index) in address_list {
@@ -1643,7 +1658,27 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
             )
             .optional()?;
 
-        if let Some((foreign_id, foreign_account)) = foreign_row {
+        let derived_row: Option<i64> = stmt_lookup_derived
+            .query_row(
+                named_params![
+                    ":account_id": account_id.0,
+                    ":key_scope": derived_scope,
+                    ":diversifier_index_be": diversifier_index_be,
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let (Some((foreign_id, _)), Some(derived_id)) = (foreign_row, derived_row) {
+            merge_imported_receiver(
+                conn,
+                foreign_id,
+                derived_id,
+                account_id,
+                child_index,
+                &transparent_address_enc,
+            )?;
+        } else if let Some((foreign_id, foreign_account)) = foreign_row {
             conn.execute(
                 "UPDATE addresses
                  SET account_id = :account_id,
@@ -1680,12 +1715,7 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
             // whereas these statements cost nothing on a path that only runs when an import is
             // upgraded across accounts.
             if foreign_account != account_id.0 {
-                for table in [
-                    "transparent_received_outputs",
-                    "sapling_received_notes",
-                    "orchard_received_notes",
-                    "ironwood_received_notes",
-                ] {
+                for table in RECEIVED_OUTPUT_TABLES {
                     conn.execute(
                         &format!(
                             "UPDATE {table} SET account_id = :account_id
@@ -1710,6 +1740,82 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
             ])?;
         }
     }
+    Ok(())
+}
+
+/// The tables whose rows refer to the address at which the wallet received an output.
+const RECEIVED_OUTPUT_TABLES: [&str; 4] = [
+    "transparent_received_outputs",
+    "sapling_received_notes",
+    "orchard_received_notes",
+    "ironwood_received_notes",
+];
+
+/// Moves the transparent receiver of a standalone import to the row of a derived address, and
+/// deletes the row of the import.
+///
+/// Preconditions: the row `derived_id` belongs to `account_id` and holds no transparent receiver.
+/// The account derives the transparent receiver at `child_index`.
+///
+/// Inputs:
+/// - `foreign_id`: the row of the standalone import.
+/// - `derived_id`: the row that gets the receiver.
+/// - `account_id`: the account that derives the receiver.
+/// - `child_index`: the transparent child index of the receiver.
+/// - `transparent_address`: the encoding of the receiver.
+///
+/// Outputs: `Ok(())`. Returns [`SqliteClientError::DbError`] if a statement fails.
+///
+/// Side effects: each output that the wallet received at the import now belongs to `account_id` and
+/// to the row `derived_id`. That row keeps its address and gets the check time of the import. The
+/// row also keeps its exposure height, because the height applies to the whole address, which can
+/// hold receivers that the wallet did not expose with the import. The row gets the exposure height
+/// of the import only if the wallet has not exposed the row. The row `foreign_id` is deleted. The
+/// caller's transaction makes these writes atomic.
+fn merge_imported_receiver(
+    conn: &rusqlite::Transaction,
+    foreign_id: i64,
+    derived_id: i64,
+    account_id: AccountRef,
+    child_index: u32,
+    transparent_address: &str,
+) -> Result<(), SqliteClientError> {
+    for table in RECEIVED_OUTPUT_TABLES {
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET account_id = :account_id, address_id = :derived_id
+                 WHERE address_id = :foreign_id"
+            ),
+            named_params![
+                ":account_id": account_id.0,
+                ":derived_id": derived_id,
+                ":foreign_id": foreign_id,
+            ],
+        )?;
+    }
+
+    let (exposed_at_height, next_check_time) = conn.query_row(
+        "DELETE FROM addresses WHERE id = :foreign_id
+         RETURNING exposed_at_height, transparent_receiver_next_check_time",
+        named_params![":foreign_id": foreign_id],
+        |row| Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )?;
+
+    conn.execute(
+        "UPDATE addresses
+         SET transparent_child_index = :child_index,
+             cached_transparent_receiver_address = :transparent_address,
+             transparent_receiver_next_check_time = :next_check_time,
+             exposed_at_height = COALESCE(exposed_at_height, :exposed_at_height)
+         WHERE id = :derived_id",
+        named_params![
+            ":child_index": child_index,
+            ":transparent_address": transparent_address,
+            ":next_check_time": next_check_time,
+            ":exposed_at_height": exposed_at_height,
+            ":derived_id": derived_id,
+        ],
+    )?;
     Ok(())
 }
 
@@ -2018,7 +2124,7 @@ fn to_unspent_transparent_output(
 
     let index: u32 = row.get("output_index")?;
     let script: Vec<u8> = row.get("script")?;
-    let coin_kind = TransparentCoinKind::decode(row.get("coin_kind")?)?;
+    let coin_kind = parse_coin_kind_code(row.get("coin_kind")?)?;
     let raw_value: i64 = row.get("value_zat")?;
     let value = Zatoshis::from_nonnegative_i64(raw_value).map_err(|_| {
         SqliteClientError::CorruptedData(format!("Invalid UTXO value: {raw_value}"))
@@ -2039,7 +2145,7 @@ fn to_unspent_transparent_output(
     let outpoint = OutPoint::new(txid_bytes, index);
     let mined_height = height.map(BlockHeight::from);
     match coin_kind {
-        TransparentCoinKind::Legacy => {
+        TransparentPool::Legacy => {
             let txout = TxOut::new(value, Script(script::Code(script)));
             WalletTransparentOutput::from_parts(
                 outpoint,
@@ -2056,7 +2162,7 @@ fn to_unspent_transparent_output(
                 )
             })
         }
-        TransparentCoinKind::PqP2sh => {
+        TransparentPool::Zip273 => {
             let receiver = pq::decode_receiver(&script)?;
             let coin = receiver_output(&receiver, value);
             let output = WalletTransparentOutput::from_pq_coin(
@@ -2092,14 +2198,14 @@ fn decode_coin_receiver<P: consensus::Parameters>(
     params: &P,
     row: &Row,
 ) -> Result<TransparentReceiver, SqliteClientError> {
-    match TransparentCoinKind::decode(row.get("coin_kind")?)? {
-        TransparentCoinKind::Legacy => {
+    match parse_coin_kind_code(row.get("coin_kind")?)? {
+        TransparentPool::Legacy => {
             let address = TransparentAddress::decode(params, &row.get::<_, String>("address")?)?;
             Ok(TransparentReceiver::Legacy(address))
         }
-        TransparentCoinKind::PqP2sh => {
+        TransparentPool::Zip273 => {
             let receiver = pq::decode_receiver(&row.get::<_, Vec<u8>>("script")?)?;
-            Ok(TransparentReceiver::PqP2sh(receiver))
+            Ok(TransparentReceiver::Zip273(receiver))
         }
     }
 }
@@ -2175,7 +2281,7 @@ impl RequiredConfirmations {
             confirmations_policy.confirmations_until_spendable(
                 target_height,
                 spend_purpose,
-                PoolType::Transparent,
+                PoolType::LEGACY_TRANSPARENT,
                 None,
                 None,
                 trusted,
@@ -2393,8 +2499,8 @@ fn pq_origin_allows_spend(
     row: &Row,
     target_height: TargetHeight,
 ) -> Result<bool, SqliteClientError> {
-    let kind = TransparentCoinKind::decode(row.get("coin_kind")?)?;
-    if kind == TransparentCoinKind::Legacy || row.get::<_, Option<u32>>("tx_index")?.is_some() {
+    let kind = parse_coin_kind_code(row.get("coin_kind")?)?;
+    if kind == TransparentPool::Legacy || row.get::<_, Option<u32>>("tx_index")?.is_some() {
         // The query already checks maturity for known coinbase transactions.
         return Ok(true);
     }
@@ -2496,8 +2602,8 @@ pub(crate) fn get_wallet_transparent_output<P: consensus::Parameters>(
     let output_index = outpoint.n();
     let target_height_arg = target_height.map(u32::from);
     let allow_unspendable = target_height.is_none();
-    let legacy_coin_kind = TransparentCoinKind::Legacy.encode();
-    let pq_coin_kind = TransparentCoinKind::PqP2sh.encode();
+    let legacy_coin_kind = coin_kind_code(TransparentPool::Legacy);
+    let pq_coin_kind = coin_kind_code(TransparentPool::Zip273);
     let pq_allowed = target_height.is_some_and(|height| pq_spends_supported(params, height));
     let sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":txid", &txid_bytes),
@@ -2587,8 +2693,8 @@ fn spendable_transparent_outputs_query<P: consensus::Parameters>(
         spent_utxos_clause(params),
         excluding_wallet_internal_ephemeral_outputs("u", "addresses", "t", "accounts"),
         foreign_scope = KeyScope::Foreign.encode(),
-        legacy_coin_kind = TransparentCoinKind::Legacy.encode(),
-        pq_coin_kind = TransparentCoinKind::PqP2sh.encode(),
+        legacy_coin_kind = coin_kind_code(TransparentPool::Legacy),
+        pq_coin_kind = coin_kind_code(TransparentPool::Zip273),
     )
 }
 
@@ -2616,7 +2722,7 @@ fn receiver_values<P: consensus::Parameters>(
             .iter()
             .map(|receiver| match receiver {
                 TransparentReceiver::Legacy(address) => Value::Text(address.encode(params)),
-                TransparentReceiver::PqP2sh(receiver) => Value::Blob(receiver.to_bytes().to_vec()),
+                TransparentReceiver::Zip273(receiver) => Value::Blob(receiver.to_bytes().to_vec()),
             })
             .collect(),
     )
@@ -3184,7 +3290,7 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
     let mut rows = stmt_address_balances.query(&sql_params[..])?;
     while let Some(row) = rows.next()? {
         let receiver = decode_coin_receiver(params, row)?;
-        let is_pq = matches!(receiver, TransparentReceiver::PqP2sh(_));
+        let is_pq = matches!(receiver, TransparentReceiver::Zip273(_));
         let value = Zatoshis::from_nonnegative_i64(row.get("value_zat")?)?;
         let lock_expiry_height: Option<u32> = row.get("lock_expiry_height")?;
         let key_origin = KeyScope::decode(row.get("key_scope")?)?.as_key_origin();
@@ -3233,7 +3339,7 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
         target_height,
     );
     let uneconomic_threshold = zip317::marginal_fee(params, target_height.into());
-    let pq_coin_kind = TransparentCoinKind::PqP2sh.encode();
+    let pq_coin_kind = coin_kind_code(TransparentPool::Zip273);
     let threshold_zat = i64::from(ZatBalance::from(uneconomic_threshold));
 
     // Group PQ coins by their individual fee status, as in the receiver balances.
@@ -3279,8 +3385,8 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
             SqliteClientError::CorruptedData(format!("Negative UTXO value {raw_value:?}"))
         })?;
         let is_coinbase: bool = row.get("is_coinbase")?;
-        let kind = TransparentCoinKind::decode(row.get("coin_kind")?)?;
-        let is_pq = kind == TransparentCoinKind::PqP2sh;
+        let kind = parse_coin_kind_code(row.get("coin_kind")?)?;
+        let is_pq = kind == TransparentPool::Zip273;
         let facts = TransparentBalanceFacts {
             uneconomic: if is_pq {
                 row.get("pq_dust")?
@@ -3414,7 +3520,7 @@ pub(crate) fn notify_address_checked<P: consensus::Parameters>(
         TransparentReceiver::Legacy(address) => {
             update_observed_unspent_heights(conn, params, address, as_of_height)
         }
-        TransparentReceiver::PqP2sh(receiver) => {
+        TransparentReceiver::Zip273(receiver) => {
             pq::complete_history_request(conn, params, receiver, request, as_of_height)
         }
     }
@@ -3625,7 +3731,7 @@ pub(crate) fn schedule_next_check<P: consensus::Parameters, C: Clock, R: Rng>(
     offset_seconds: u32,
 ) -> Result<Option<SystemTime>, SqliteClientError> {
     let legacy_address = receiver.legacy().map(|address| address.encode(params));
-    let pq_receiver = receiver.pq_p2sh().map(PqP2shReceiver::to_bytes);
+    let pq_receiver = receiver.zip273().map(Zip273Receiver::to_bytes);
     let now = clock.now();
     let next_check = next_check_time(&mut rng, now, offset_seconds)?;
     let scheduled_next_check = conn
@@ -3791,7 +3897,7 @@ pub(crate) fn transaction_data_requests<P: consensus::Parameters>(
             .query_and_then(
                 named_params! {
                     ":ephemeral_key_scope": KeyScope::Ephemeral.encode(),
-                    ":legacy_coin_kind": TransparentCoinKind::Legacy.encode(),
+                    ":legacy_coin_kind": coin_kind_code(TransparentPool::Legacy),
                     ":chain_tip_height": u32::from(chain_tip_height)
                 },
                 |row| {
@@ -3893,7 +3999,7 @@ fn mined_address_history_request<P: consensus::Parameters>(
     chain_tip: BlockHeight,
     request_at: Option<SystemTime>,
 ) -> TransactionDataRequest {
-    let expiry_delta = consensus::default_tx_expiry_delta(BranchId::for_height(params, start));
+    let expiry_delta = default_tx_expiry_delta(BranchId::for_height(params, start));
     let end = (chain_tip.min(start + expiry_delta)) + 1;
     TransactionDataRequest::transactions_involving_address(
         receiver,
@@ -4359,7 +4465,8 @@ pub(crate) fn lower_account_birthday<P: consensus::Parameters>(
         "UPDATE accounts
          SET birthday_height = :height,
              birthday_sapling_tree_size = NULL,
-             birthday_orchard_tree_size = NULL
+             birthday_orchard_tree_size = NULL,
+             birthday_ironwood_tree_size = NULL
          WHERE uuid = :uuid AND birthday_height > :height",
         named_params! {
             ":height": u32::from(height),
@@ -4484,22 +4591,22 @@ pub(super) fn put_transparent_output_if_known<P: consensus::Parameters>(
     let addr_str = Address::from(receiver).encode(params);
     let (coin_kind, script) = match receiver {
         TransparentReceiver::Legacy(_) => (
-            TransparentCoinKind::Legacy,
+            TransparentPool::Legacy,
             output.txout().script_pubkey().0.0.clone(),
         ),
-        TransparentReceiver::PqP2sh(receiver) => {
-            (TransparentCoinKind::PqP2sh, receiver.to_bytes().to_vec())
+        TransparentReceiver::Zip273(receiver) => {
+            (TransparentPool::Zip273, receiver.to_bytes().to_vec())
         }
     };
 
     // Unlike the shielded pools, we only can receive transparent outputs on addresses for which we
     // have an `addresses` table entry, so we can just query for that here.
     let (receiver_column, receiver_value) = match coin_kind {
-        TransparentCoinKind::Legacy => (
+        TransparentPool::Legacy => (
             "cached_transparent_receiver_address",
             Value::Text(addr_str.clone()),
         ),
-        TransparentCoinKind::PqP2sh => ("cached_pq_p2sh_receiver", Value::Blob(script.clone())),
+        TransparentPool::Zip273 => ("cached_pq_p2sh_receiver", Value::Blob(script.clone())),
     };
     let Some((address_id, account_id, account_uuid, key_scope_code)) = conn
         .query_row(
@@ -4610,11 +4717,11 @@ pub(super) fn put_transparent_output_if_known<P: consensus::Parameters>(
     // applies to the new script. A legacy output never has a 33-byte script, so that constraint
     // rejects a legacy update of a post-quantum row.
     let (kind_column, kind_value, kind_update) = match coin_kind {
-        TransparentCoinKind::Legacy => ("", String::new(), String::new()),
-        TransparentCoinKind::PqP2sh => (
+        TransparentPool::Legacy => ("", String::new(), String::new()),
+        TransparentPool::Zip273 => (
             ", coin_kind",
-            format!(", {}", coin_kind.encode()),
-            format!(",\n            coin_kind = {}", coin_kind.encode()),
+            format!(", {}", coin_kind_code(coin_kind)),
+            format!(",\n            coin_kind = {}", coin_kind_code(coin_kind)),
         ),
     };
     let mut stmt_upsert_transparent_output = conn.prepare_cached(&format!(
@@ -4816,12 +4923,11 @@ mod tests {
     };
     use zcash_protocol::{
         TxId,
-        consensus::{
-            self, BlockHeight, H0, NU7_DEFAULT_TX_EXPIRY_DELTA, testing::arb_block_height,
-        },
+        consensus::{self, BlockHeight, H0, testing::arb_block_height},
         local_consensus::LocalNetwork,
         testing::arb_txid,
         value::{Zatoshis, testing::arb_zatoshis},
+        zip315::{Epoch, NU7_DEFAULT_TX_EXPIRY_DELTA},
     };
     #[cfg(feature = "zip-48")]
     use {
@@ -5056,7 +5162,7 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account_id,
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap()
@@ -5140,7 +5246,7 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account_id,
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap()
@@ -5210,7 +5316,7 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account_id,
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap()
@@ -5219,7 +5325,10 @@ mod tests {
             .unwrap();
         let observed_before = *st
             .wallet_mut()
-            .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account_id,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .unwrap()
             .0
@@ -5330,7 +5439,7 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account_id,
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap()
@@ -5439,7 +5548,7 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account_id,
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap()
@@ -7562,6 +7671,7 @@ mod tests {
         use zcash_protocol::{
             consensus::{self, BlockHeight},
             value::Zatoshis,
+            zip315::Epoch,
         };
 
         use crate::{
@@ -7645,7 +7755,7 @@ mod tests {
                     .wallet()
                     .get_last_generated_address_matching(
                         account_a_uuid,
-                        UnifiedAddressRequest::AllAvailableKeys,
+                        UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
                     )
                     .unwrap()
                     .unwrap()
@@ -8076,7 +8186,7 @@ mod confirmations_condition_tests {
                         let rule_admits = policy.confirmations_until_spendable(
                             target_height,
                             spend_purpose,
-                            PoolType::Transparent,
+                            PoolType::LEGACY_TRANSPARENT,
                             Some(if trust == TrustSource::InternalScope {
                                 Scope::Internal
                             } else {

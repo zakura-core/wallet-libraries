@@ -610,7 +610,10 @@ mod tests {
         use rand_core::{Rng, SeedableRng};
         use zcash_pool_migration::build::build_transfer_pczt;
         use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
-        use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
+        use zcash_protocol::{
+            consensus::{BlockHeight, NetworkUpgrade},
+            zip315::TargetHeight,
+        };
         use zcash_protocol::local_consensus::LocalNetwork;
         use zcash_protocol::value::Zatoshis;
 
@@ -672,7 +675,7 @@ mod tests {
 
         let pczt = build_transfer_pczt(
             &network,
-            200,
+            TargetHeight::from(200),
             240,
             &fvk,
             note,
@@ -945,6 +948,27 @@ mod tests {
         let tx = conn.transaction().unwrap();
         RusqliteMigration::up(
             &super::super::orchard_ironwood_migration_transfer_change::Migration,
+            &tx,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        // And the minted-output positions the reader loads per transaction, a table the
+        // unconditional descendant `..._minted_outputs` creates.
+        let tx = conn.transaction().unwrap();
+        RusqliteMigration::up(
+            &super::super::orchard_ironwood_migration_minted_outputs::Migration,
+            &tx,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        // And the current name of the change column, which the unconditional descendant
+        // `..._source_change` gives it. SQLite checks every view when it renames a column, and
+        // this fixture lacks columns that the view reads, so the view goes first.
+        conn.execute_batch("DROP VIEW v_migration_transactions")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        RusqliteMigration::up(
+            &super::super::orchard_ironwood_migration_source_change::Migration,
             &tx,
         )
         .unwrap();

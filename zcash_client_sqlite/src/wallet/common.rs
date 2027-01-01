@@ -15,8 +15,9 @@ use zcash_client_backend::{
 use zcash_primitives::transaction::{TxId, fees::zip317};
 use zcash_protocol::{
     PoolType, ShieldedPool,
-    consensus::{self, BlockHeight, BranchId, UPGRADES_IN_ORDER, default_tx_expiry_delta},
+    consensus::{self, BlockHeight, BranchId, UPGRADES_IN_ORDER},
     value::{BalanceError, Zatoshis},
+    zip315::default_tx_expiry_delta,
 };
 
 use crate::{
@@ -1281,7 +1282,7 @@ pub(crate) fn unspent_notes_meta<P: consensus::Parameters>(
                          WHERE a.uuid = :account_uuid
                          AND a.ufvk IS NOT NULL
                          AND transactions.mined_height IS NOT NULL
-                         AND rn.pool != :transparent_pool
+                         AND rn.pool NOT IN (:legacy_transparent_pool, :pq_transparent_pool)
                          AND (rn.pool, rn.id_within_pool_table) NOT IN (
                             SELECT rns.pool, rns.received_output_id
                             FROM v_received_output_spends rns
@@ -1292,7 +1293,8 @@ pub(crate) fn unspent_notes_meta<P: consensus::Parameters>(
                     ),
                     named_params![
                         ":account_uuid": account.0,
-                        ":transparent_pool": pool_code(PoolType::Transparent),
+                        ":legacy_transparent_pool": pool_code(PoolType::LEGACY_TRANSPARENT),
+                        ":pq_transparent_pool": pool_code(PoolType::ZIP273_TRANSPARENT),
                         ":target_height": u32::from(target_height),
                     ],
                     |row| row.get::<_, Option<i64>>(0)?.map(zatoshis).transpose(),
@@ -1356,9 +1358,10 @@ mod tests {
     use zcash_primitives::{block::BlockHash, transaction::fees::zip317};
     use zcash_protocol::{
         ShieldedPool,
-        consensus::{BlockHeight, BranchId, NetworkUpgrade, default_tx_expiry_delta},
-        local_consensus::LocalNetwork,
+        consensus::{BlockHeight, BranchId, NetworkUpgrade},
+        local_consensus::{LocalNetwork, testing::one_upgrade_per_height},
         value::Zatoshis,
+        zip315::default_tx_expiry_delta,
     };
 
     use crate::{
@@ -1379,19 +1382,7 @@ mod tests {
     /// A network on which each upgrade through NU6.3 activates one block after the upgrade
     /// before it, and NU7 activates at `nu7`, which must not be below the NU6.3 height.
     fn local_network(nu7: Option<BlockHeight>) -> LocalNetwork {
-        let through_nu6_3 = LocalNetwork::new(&[
-            (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
-            (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
-            (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
-            (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
-            (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
-            (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
-            (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
-            (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
-            (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
-            (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10)),
-        ])
-        .expect("the activation heights are in activation order");
+        let through_nu6_3 = one_upgrade_per_height(NetworkUpgrade::Nu6_3);
         nu7.map_or(through_nu6_3, |nu7| {
             through_nu6_3
                 .activating_through(NetworkUpgrade::Nu7, nu7)

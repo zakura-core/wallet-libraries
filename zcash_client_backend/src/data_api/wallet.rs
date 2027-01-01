@@ -36,11 +36,7 @@ to a wallet-internal shielded address, as described in [ZIP 316](https://zips.z.
 
 use nonempty::NonEmpty;
 use rand_core::CryptoRng;
-use std::{
-    num::NonZeroU32,
-    ops::{Add, Sub},
-    time::SystemTime,
-};
+use std::{num::NonZeroU32, time::SystemTime};
 
 use shardtree::error::{QueryError, ShardTreeError};
 
@@ -69,7 +65,7 @@ use transparent::{address::TransparentAddress, builder::TransparentSigningSet, b
 use zcash_address::ZcashAddress;
 use zcash_keys::{
     address::{Address, TransparentReceiver, UnifiedAddress},
-    keys::{UnifiedFullViewingKey, UnifiedSpendingKey, transparent::pq::receiver_output},
+    keys::{UnifiedFullViewingKey, UnifiedSpendingKey, zip273::receiver_output},
 };
 use zcash_primitives::transaction::{
     Transaction, TxId, TxVersion,
@@ -77,8 +73,9 @@ use zcash_primitives::transaction::{
     components::sapling::zip212_enforcement,
     fees::FeeRule,
 };
+pub use zcash_protocol::zip315::TargetHeight;
 use zcash_protocol::{
-    PoolType, ShieldedPool,
+    PoolType, ShieldedPool, TransparentPool,
     consensus::{self, BlockHeight},
     memo::MemoBytes,
     value::Zatoshis,
@@ -121,8 +118,8 @@ use {
         builder::{NoPqKeys, PqSigner, PqSigningOutcome, PqSigningRequest},
         bundle::TxOut,
     },
-    zcash_address::unified::PqP2shReceiver,
-    zcash_keys::keys::transparent::pq::PqKeyIndex,
+    zcash_address::unified::Zip273Receiver,
+    zcash_keys::keys::zip273::PqKeyIndex,
 };
 
 #[cfg(any(feature = "transparent-key-import", feature = "pczt"))]
@@ -151,10 +148,10 @@ use {
     serde::{Deserialize, Serialize},
     std::collections::BTreeMap,
     transparent::{
-        bundle::pq::Scheme as PqScheme,
+        bundle::pq::Scheme as Zip273Scheme,
         pczt::{Bip32Derivation, PqKeyOrigin as PcztPqKeyOrigin},
     },
-    zcash_keys::keys::transparent::pq::{PqKeyOrigin, output_receiver},
+    zcash_keys::keys::zip273::{self, output_receiver},
     zcash_note_encryption::{Domain, ShieldedOutput, try_output_recovery_with_pkd_esk},
     zcash_protocol::consensus::NetworkConstants,
 };
@@ -394,67 +391,6 @@ pub type ExtractErrT<DbT, N> = Error<
 #[cfg(all(feature = "pczt", feature = "zip-48"))]
 pub type PcztWalletErrT<DbT> =
     Error<<DbT as WalletRead>::Error, Infallible, Infallible, Infallible, Infallible, Infallible>;
-
-/// A wrapper type around [`BlockHeight`] that represents the _next_ chain tip.
-///
-/// Addition and subtraction are provided by proxying to [`BlockHeight`].
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TargetHeight(BlockHeight);
-
-impl TargetHeight {
-    /// Subtracts the provided value from this height, returning [`zcash_protocol::consensus::H0`]
-    /// if this would result in underflow of the wrapped `u32`.
-    pub fn saturating_sub(self, value: u32) -> BlockHeight {
-        self.0.saturating_sub(value)
-    }
-}
-
-impl From<BlockHeight> for TargetHeight {
-    fn from(value: BlockHeight) -> Self {
-        TargetHeight(value)
-    }
-}
-
-impl From<TargetHeight> for BlockHeight {
-    fn from(value: TargetHeight) -> Self {
-        value.0
-    }
-}
-
-impl From<TargetHeight> for u32 {
-    fn from(value: TargetHeight) -> Self {
-        u32::from(value.0)
-    }
-}
-
-impl From<u32> for TargetHeight {
-    fn from(value: u32) -> Self {
-        TargetHeight(BlockHeight::from_u32(value))
-    }
-}
-
-impl<I> Add<I> for TargetHeight
-where
-    BlockHeight: Add<I>,
-{
-    type Output = <BlockHeight as Add<I>>::Output;
-
-    fn add(self, rhs: I) -> Self::Output {
-        self.0 + rhs
-    }
-}
-
-impl<I> Sub<I> for TargetHeight
-where
-    BlockHeight: Sub<I>,
-{
-    type Output = <BlockHeight as Sub<I>>::Output;
-
-    fn sub(self, rhs: I) -> Self::Output {
-        self.0 - rhs
-    }
-}
 
 /// A description of the policy that is used to determine what notes are available for spending,
 /// based upon the number of confirmations (the number of blocks in the chain since and including
@@ -795,7 +731,7 @@ impl ConfirmationsPolicy {
         let confs_for_untrusted =
             mined_height.map_or(u32::from(self.untrusted), |h| h - untrusted_height);
         match pool_type {
-            PoolType::Transparent => {
+            PoolType::Transparent(TransparentPool::Legacy | TransparentPool::Zip273) => {
                 #[cfg(feature = "transparent-inputs")]
                 let zc_shielding = self.allow_zero_conf_shielding;
                 #[cfg(not(feature = "transparent-inputs"))]
@@ -1538,7 +1474,7 @@ where
     // An output at a post-quantum receiver can be spent only in a version 7 transaction; any other
     // output is judged in a transaction of the suggested version.
     let is_economic = |utxo: &WalletTransparentOutput<_>| match utxo.recipient() {
-        TransparentReceiver::PqP2sh(_) => economic_at(TxVersion::V7, utxo),
+        TransparentReceiver::Zip273(_) => economic_at(TxVersion::V7, utxo),
         TransparentReceiver::Legacy(_) => economic_at(suggested_version, utxo),
     };
 
@@ -2312,7 +2248,7 @@ enum TransparentBuildRecipient<AccountId> {
     #[cfg(feature = "transparent-inputs")]
     InternalPq {
         receiving_account: AccountId,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
     },
     /// Never constructed. Present only so that `AccountId` remains a used type parameter
     /// when `transparent-inputs` is disabled, in which case the two variants above (the
@@ -2553,7 +2489,7 @@ where
 
     for utxo in proposal_step.transparent_inputs() {
         let receiver = utxo.recipient();
-        if matches!(receiver, TransparentReceiver::PqP2sh(_)) {
+        if matches!(receiver, TransparentReceiver::Zip273(_)) {
             let outpoint = utxo.outpoint();
             let metadata = wallet_db
                 .get_transparent_address_metadata(account_id, &receiver)
@@ -2595,7 +2531,7 @@ where
 {
     match source {
         TransparentAddressSource::PqP2sh { .. } => {
-            return Err(Error::KeyNotAvailable(PoolType::Transparent));
+            return Err(Error::KeyNotAvailable(PoolType::ZIP273_TRANSPARENT));
         }
         TransparentAddressSource::Derived {
             scope,
@@ -2603,7 +2539,7 @@ where
         } => {
             let pubkey = ufvk
                 .p2pkh()
-                .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
+                .ok_or(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT))?
                 .derive_address_pubkey(*scope, *address_index)
                 .expect("spending key derivation should not fail");
             builder.add_transparent_p2pkh_input(pubkey, outpoint, txout)?;
@@ -2623,7 +2559,7 @@ where
         // wallet holds neither the pubkey nor the redeem script for the input.
         #[cfg(feature = "transparent-key-import")]
         TransparentAddressSource::StandaloneAddress => {
-            return Err(Error::KeyNotAvailable(PoolType::Transparent));
+            return Err(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT));
         }
         TransparentAddressSource::Zip48 {
             scope,
@@ -2631,7 +2567,7 @@ where
         } => {
             let redeem_script = ufvk
                 .p2sh()
-                .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
+                .ok_or(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT))?
                 .derive_address(*scope, *address_index)
                 .1
                 .weaken();
@@ -2704,7 +2640,7 @@ where
 
         // Return an error on trying to spend a prior output that is not supported.
         #[cfg(feature = "transparent-inputs")]
-        if output_pool != PoolType::TRANSPARENT {
+        if !matches!(output_pool, PoolType::Transparent(_)) {
             return Err(Error::ProposalNotSupported);
         }
         #[cfg(not(feature = "transparent-inputs"))]
@@ -2952,7 +2888,7 @@ where
         if !(proposal_step.transparent_inputs().is_empty()
             && proposal_step.prior_step_inputs().is_empty())
         {
-            sources.push(PoolType::Transparent);
+            sources.push(PoolType::LEGACY_TRANSPARENT);
         }
         sources
     })
@@ -3157,7 +3093,7 @@ where
                 transparent_output_meta.push((
                     TransparentBuildRecipient::External {
                         recipient_address: recipient_address.clone(),
-                        output_pool: PoolType::TRANSPARENT,
+                        output_pool: PoolType::LEGACY_TRANSPARENT,
                     },
                     to,
                     payment_amount,
@@ -3200,35 +3136,26 @@ where
                     let to = *ua.sapling().ok_or(ProposalError::PaymentPoolsMismatch)?;
                     add_sapling_output(&mut builder, &mut sapling_output_meta, to)?;
                 }
-                PoolType::Transparent => {
-                    match ua
+                PoolType::Transparent(TransparentPool::Legacy) => {
+                    let to = *ua
                         .transparent()
-                        .ok_or(ProposalError::PaymentPoolsMismatch)?
-                    {
-                        TransparentReceiver::Legacy(to) => {
-                            add_transparent_output(
-                                &mut builder,
-                                &mut transparent_output_meta,
-                                *to,
-                            )?;
-                        }
-                        TransparentReceiver::PqP2sh(receiver) => {
-                            if payment.memo().is_some() {
-                                return Err(Error::Payment(zip321::PaymentError::TransparentMemo));
-                            }
-                            builder.add_transparent_pq_output(receiver_output(
-                                receiver,
-                                payment_amount,
-                            ));
-                            pq_output_meta.push((
-                                TransparentBuildRecipient::External {
-                                    recipient_address: recipient_address.clone(),
-                                    output_pool: PoolType::TRANSPARENT,
-                                },
-                                payment_amount,
-                            ));
-                        }
+                        .and_then(TransparentReceiver::legacy)
+                        .ok_or(ProposalError::PaymentPoolsMismatch)?;
+                    add_transparent_output(&mut builder, &mut transparent_output_meta, to)?;
+                }
+                PoolType::Transparent(TransparentPool::Zip273) => {
+                    let receiver = ua.zip273().ok_or(ProposalError::PaymentPoolsMismatch)?;
+                    if payment.memo().is_some() {
+                        return Err(Error::Payment(zip321::PaymentError::TransparentMemo));
                     }
+                    builder.add_transparent_pq_output(receiver_output(receiver, payment_amount));
+                    pq_output_meta.push((
+                        TransparentBuildRecipient::External {
+                            recipient_address: recipient_address.clone(),
+                            output_pool: PoolType::ZIP273_TRANSPARENT,
+                        },
+                        payment_amount,
+                    ));
                 }
                 #[cfg(feature = "orchard")]
                 PoolType::Shielded(ShieldedPool::Ironwood) => {
@@ -3340,7 +3267,7 @@ where
                     }
                 }
             }
-            PoolType::Transparent => {
+            PoolType::Transparent(TransparentPool::Legacy | TransparentPool::Zip273) => {
                 // Transparent change outputs (both ephemeral outputs used in multi-step
                 // proposals and non-ephemeral change sent to internal-scope addresses)
                 // are added to the transaction below, after address reservation.
@@ -3390,7 +3317,8 @@ where
             .iter()
             .enumerate()
             .filter(|(_, change_value)| {
-                change_value.is_ephemeral() && change_value.output_pool() == PoolType::Transparent
+                change_value.is_ephemeral()
+                    && matches!(change_value.output_pool(), PoolType::Transparent(_))
             })
             .collect();
 
@@ -3423,27 +3351,24 @@ where
     #[cfg(feature = "pczt")]
     let mut transparent_output_redeem_scripts = HashMap::new();
 
-    // Add any transparent change outputs, sending them to the next available internal-scope
+    // Add any transparent change outputs. Post-quantum change goes to the first post-quantum
+    // P2SH receiver of the account. Legacy change goes to the next available internal-scope
     // (change) transparent addresses of the account. As with ephemeral addresses above, this
     // reserves the internal addresses even if transaction construction subsequently fails.
     #[cfg(feature = "transparent-inputs")]
     {
-        let transparent_change_outputs: Vec<(usize, &ChangeValue)> = proposal_step
+        let pq_change_outputs: Vec<&ChangeValue> = proposal_step
             .balance()
             .proposed_change()
             .iter()
-            .enumerate()
-            .filter(|(_, change_value)| {
-                !change_value.is_ephemeral() && change_value.output_pool() == PoolType::Transparent
-            })
+            .filter(|change_value| change_value.output_pool() == PoolType::ZIP273_TRANSPARENT)
             .collect();
-
-        if !transparent_change_outputs.is_empty() && !builder.transparent_pq_inputs().is_empty() {
+        if !pq_change_outputs.is_empty() {
             let receiver = wallet_db
                 .get_pq_receiver_for_index(account_id, PqKeyIndex::ZERO)
                 .map_err(Error::DataSource)?
                 .ok_or(Error::PqChangeReceiverUnavailable)?;
-            for (_, change) in transparent_change_outputs {
+            for change in pq_change_outputs {
                 builder.add_transparent_pq_output(receiver_output(&receiver, change.value()));
                 let recipient = TransparentBuildRecipient::InternalPq {
                     receiving_account: account_id,
@@ -3451,7 +3376,20 @@ where
                 };
                 pq_output_meta.push((recipient, change.value()));
             }
-        } else if !transparent_change_outputs.is_empty() {
+        }
+
+        let transparent_change_outputs: Vec<(usize, &ChangeValue)> = proposal_step
+            .balance()
+            .proposed_change()
+            .iter()
+            .enumerate()
+            .filter(|(_, change_value)| {
+                !change_value.is_ephemeral()
+                    && change_value.output_pool() == PoolType::LEGACY_TRANSPARENT
+            })
+            .collect();
+
+        if !transparent_change_outputs.is_empty() {
             let addresses_and_metadata = wallet_db
                 .reserve_next_n_internal_addresses(
                     account_id,
@@ -3479,7 +3417,7 @@ where
                 {
                     let (_, redeem_script) = ufvk
                         .p2sh()
-                        .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
+                        .ok_or(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT))?
                         .derive_address(*scope, *address_index);
                     transparent_output_redeem_scripts
                         .insert(transparent_output_meta.len(), redeem_script);
@@ -3533,7 +3471,7 @@ fn transparent_signing_set<DE, TE, SE, FE, CE, N>(
     for (_address, source) in input_sources {
         match source {
             TransparentAddressSource::PqP2sh { .. } => {
-                return Err(Error::KeyNotAvailable(PoolType::Transparent));
+                return Err(Error::KeyNotAvailable(PoolType::ZIP273_TRANSPARENT));
             }
             TransparentAddressSource::Derived {
                 scope,
@@ -3542,7 +3480,7 @@ fn transparent_signing_set<DE, TE, SE, FE, CE, N>(
                 let secret_key = spending_keys
                     .usk
                     .transparent()
-                    .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?
+                    .ok_or(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT))?
                     .derive_secret_key(*scope, *address_index)
                     .expect("spending key derivation should not fail");
                 signing_set.add_key(secret_key);
@@ -3567,7 +3505,7 @@ fn transparent_signing_set<DE, TE, SE, FE, CE, N>(
             // Unreachable in practice: a unified spending key has no P2SH item, so building a
             // transaction that spends from a ZIP 48 multisig address fails before this point.
             TransparentAddressSource::Zip48 { .. } => {
-                return Err(Error::KeyNotAvailable(PoolType::Transparent));
+                return Err(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT));
             }
         }
     }
@@ -3995,7 +3933,7 @@ where
     let pq_origins = proposal_step
         .transparent_inputs()
         .iter()
-        .filter(|input| matches!(input.recipient(), TransparentReceiver::PqP2sh(_)))
+        .filter(|input| matches!(input.recipient(), TransparentReceiver::Zip273(_)))
         .map(
             |input| -> Result<_, CreateErrT<DbT, InputsErrT, FeeRuleT, ChangeErrT, N>> {
                 let unavailable = || Error::PqSpendingDataUnavailable(input.outpoint().clone());
@@ -4007,12 +3945,12 @@ where
                     .map_err(Error::DataSource)?
                     .and_then(|metadata| metadata.pq_key_index())
                     .ok_or_else(unavailable)?;
-                let origin = PqKeyOrigin::zip333(
+                let origin = zip273::KeyOrigin::zip333(
                     params.network_type(),
                     derivation.account_index(),
                     Scope::External,
                     key_index,
-                    PqScheme::BONSAI,
+                    Zip273Scheme::BONSAI,
                     mode,
                 );
                 Ok((
@@ -4566,7 +4504,7 @@ where
     let fvk = wallet_db
         .get_zip48_full_viewing_key(account_id)
         .map_err(Error::DataSource)?
-        .ok_or(Error::KeyNotAvailable(PoolType::Transparent))?;
+        .ok_or(Error::KeyNotAvailable(PoolType::LEGACY_TRANSPARENT))?;
 
     let transparent = pczt.transparent();
     if !transparent.pq_inputs().is_empty() || !transparent.pq_outputs().is_empty() {
@@ -5459,7 +5397,7 @@ where
                             (PcztRecipient::External, Some(addr)) => {
                                 Ok(Recipient::External {
                                     recipient_address: addr,
-                                    output_pool: PoolType::Transparent,
+                                    output_pool: PoolType::LEGACY_TRANSPARENT,
                                 })
                             }
                             (PcztRecipient::External, None) => Err(PcztError::Invalid(
@@ -5526,7 +5464,7 @@ where
             let recipient = match (recipient, user_address) {
                 (PcztRecipient::External, Some(address)) => Recipient::External {
                     recipient_address: address,
-                    output_pool: PoolType::TRANSPARENT,
+                    output_pool: PoolType::ZIP273_TRANSPARENT,
                 },
                 (PcztRecipient::InternalTransparent { receiving_account }, None) => {
                     let receiver = output_receiver(coin);
@@ -5540,19 +5478,25 @@ where
                             PcztError::Invalid("Invalid ZIP 333 change receiver".into()).into()
                         );
                     }
-                    let owned = wallet_db
-                        .get_unspent_transparent_outpoints()
-                        .map_err(Error::DataSource)?;
-                    if !bundle
-                        .pq_inputs()
-                        .iter()
-                        .any(|input| owned.get(input.prevout()) == Some(&receiving_account))
-                    {
-                        return Err(PcztError::Invalid(
-                            "ZIP 333 change requires an input owned by the receiving account"
-                                .into(),
-                        )
-                        .into());
+                    // Under ZIP 333's initial restrictions, the funding account may receive
+                    // PQ change even when the transaction spends only legacy or shielded funds.
+                    // If PQ inputs are present, however, ZIP 333's initial restrictions require
+                    // that change outputs return to the same account.
+                    if !bundle.pq_inputs().is_empty() {
+                        let owned = wallet_db
+                            .get_unspent_transparent_outpoints()
+                            .map_err(Error::DataSource)?;
+                        if !bundle
+                            .pq_inputs()
+                            .iter()
+                            .any(|input| owned.get(input.prevout()) == Some(&receiving_account))
+                        {
+                            return Err(PcztError::Invalid(
+                                "No PQ input belongs to the account receiving ZIP 333 change"
+                                    .into(),
+                            )
+                            .into());
+                        }
                     }
                     Recipient::InternalPq {
                         receiving_account,
@@ -5703,9 +5647,7 @@ mod pq_input_tests {
     use assert_matches::assert_matches;
     use proptest::prelude::*;
     use transparent::{address::testing::arb_transparent_addr, bundle::testing::arb_outpoint};
-    use zcash_keys::keys::{
-        testing::arb_unified_spending_key, transparent::pq::testing::arb_pq_key_index,
-    };
+    use zcash_keys::keys::{testing::arb_unified_spending_key, zip273::testing::arb_pq_key_index};
     use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
     use zcash_protocol::{
         PoolType,
@@ -5754,7 +5696,7 @@ mod pq_input_tests {
             let result: Result<_, TestError> =
                 add_transparent_input(&mut builder, &ufvk, &source, outpoint, txout);
 
-            assert_matches!(result, Err(Error::KeyNotAvailable(PoolType::Transparent)));
+            assert_matches!(result, Err(Error::KeyNotAvailable(PoolType::ZIP273_TRANSPARENT)));
             prop_assert!(builder.transparent_inputs().is_empty());
         }
 
@@ -5774,7 +5716,7 @@ mod pq_input_tests {
                 transparent_signing_set(&spending_keys, &input_addresses);
             let error = result.err();
 
-            assert_matches!(error, Some(Error::KeyNotAvailable(PoolType::Transparent)));
+            assert_matches!(error, Some(Error::KeyNotAvailable(PoolType::ZIP273_TRANSPARENT)));
         }
     }
 }
@@ -5793,7 +5735,7 @@ mod tests {
         sapling::prover::mock::{MockOutputProver, MockSpendProver},
         std::collections::BTreeMap,
         transparent::bundle::pq,
-        zcash_address::unified::{PqP2shReceiver, PqScheme},
+        zcash_address::unified::{Zip273Receiver, Zip273Scheme},
         zcash_primitives::transaction::fees::transparent::testing::SINGLE_KEY_INPUT_BYTES,
         zcash_protocol::consensus::{Network, Parameters as _},
         zip321::TransactionRequest,
@@ -5925,7 +5867,7 @@ mod tests {
             TransparentAddressMetadata::pq_p2sh(pq::PqKeyIndex::ZERO, Exposure::Unknown, None);
         wallet.add_transparent_metadata(account_id, legacy_input.recipient(), metadata);
         let commitment = [3; pq::COMMITMENT_BYTES];
-        let pq_receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, commitment);
+        let pq_receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, commitment);
         let pq_coin = receiver_output(&pq_receiver, value);
         let pq_input = WalletTransparentOutput::from_pq_parts(
             OutPoint::new([4; 32], 0),
@@ -5952,7 +5894,7 @@ mod tests {
             let balance = TransactionBalance::new(vec![], fee).unwrap();
             let proposal = Proposal::<_, u32>::single_step(
                 request.clone(),
-                BTreeMap::from([(0, PoolType::Transparent)]),
+                BTreeMap::from([(0, PoolType::LEGACY_TRANSPARENT)]),
                 vec![input],
                 None,
                 nu8 - 1,
@@ -5993,7 +5935,7 @@ mod tests {
                 ),
                 None => assert!(matches!(
                     result,
-                    Err(Error::KeyNotAvailable(PoolType::Transparent))
+                    Err(Error::KeyNotAvailable(PoolType::ZIP273_TRANSPARENT))
                 )),
             }
 
@@ -6017,7 +5959,7 @@ mod tests {
                     ),
                     None => assert!(matches!(
                         result,
-                        Err(Error::KeyNotAvailable(PoolType::Transparent))
+                        Err(Error::KeyNotAvailable(PoolType::ZIP273_TRANSPARENT))
                     )),
                 }
             }
@@ -6184,7 +6126,7 @@ mod tests {
         policy.confirmations_until_spendable(
             target_height,
             spend_purpose,
-            PoolType::Transparent,
+            PoolType::LEGACY_TRANSPARENT,
             Some(if trust == TrustSource::InternalScope {
                 Scope::Internal
             } else {

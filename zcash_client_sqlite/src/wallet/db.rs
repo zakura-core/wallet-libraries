@@ -61,6 +61,8 @@ use crate::wallet::scanning::priority_code;
 ///   as of the start of the birthday block.
 /// - `birthday_orchard_tree_size`: A cache of the size of the Orchard note commitment tree
 ///   as of the start of the birthday block.
+/// - `birthday_ironwood_tree_size`: A cache of the size of the Ironwood note commitment tree
+///   as of the start of the birthday block. This is `NULL` if the wallet does not know the size.
 /// - `recover_until_height`: The boundary between recovery and regular scanning for this account.
 ///   Unscanned blocks up to and excluding this height are counted towards recovery progress. It
 ///   is initially set via the `AccountBirthday` parameter of the `WalletWrite::import_account_*`
@@ -99,6 +101,7 @@ CREATE TABLE "accounts" (
     recover_until_height INTEGER,
     has_spend_key INTEGER NOT NULL DEFAULT 1,
     zcashd_legacy_address_index INTEGER NOT NULL DEFAULT -1,
+    birthday_ironwood_tree_size INTEGER,
     CHECK (
       (
         account_kind = 0
@@ -146,6 +149,10 @@ pub(super) const INDEX_ACCOUNTS_P2SH_IVK: &str =
 ///   descriptor, as produced by `zip48::FullViewingKey::multipath_descriptor`. Arbitrary BIP 389
 ///   multipath descriptors are not supported, only the subset accepted by
 ///   `zip48::FullViewingKey::parse_multipath_descriptor`.
+/// - `cosigner_index`: the position in `multipath_descriptor` of the participant's key that the
+///   wallet holds, or NULL if the wallet has no record of holding one.
+/// - `cosigner_seed_fingerprint`: the ZIP 32 fingerprint of the seed from which the key at
+///   `cosigner_index` is derived. NULL if and only if `cosigner_index` is NULL.
 ///
 /// [ZIP 48]: https://zips.z.cash/zip-0048
 /// [BIP 389]: https://github.com/bitcoin/bips/blob/master/bip-0389.mediawiki
@@ -153,7 +160,15 @@ pub(super) const TABLE_ZIP48_ACCOUNT_DESCRIPTORS: &str = r#"
 CREATE TABLE zip48_account_descriptors (
     account_id INTEGER NOT NULL PRIMARY KEY
         REFERENCES accounts(id) ON DELETE CASCADE,
-    multipath_descriptor TEXT NOT NULL
+    multipath_descriptor TEXT NOT NULL,
+    cosigner_index INTEGER
+        CHECK (cosigner_index >= 0),
+    cosigner_seed_fingerprint BLOB
+        CHECK ((cosigner_seed_fingerprint IS NULL) = (cosigner_index IS NULL)
+            AND (cosigner_seed_fingerprint IS NULL OR (
+                typeof(cosigner_seed_fingerprint) = 'blob'
+                AND length(cosigner_seed_fingerprint) = 32
+            )))
 )"#;
 
 /// Stores addresses that have been generated from accounts in the wallet.
@@ -806,8 +821,8 @@ CREATE TABLE orchard_ironwood_migration_prep_direct_funding (
 /// disagree is rejected as corrupt. `broadcast_failure_at` is the chain tip an application
 /// observed from a node that REJECTED a broadcast of this transaction, standing until the engine
 /// adjudicates that rejection against the wallet's own view, and independent of the
-/// unsatisfiability columns in both directions. `orchard_change` is the zatoshi value the
-/// transaction returns to the Orchard pool as change, `NULL` when it produces none (which
+/// unsatisfiability columns in both directions. `source_change` is the zatoshi value the
+/// transaction returns to the source pool as change, `NULL` when it produces none (which
 /// every row stored before the column existed reads as). `pczt` is `NULL` exactly while `state`
 /// is `planned` (the transaction is not yet built), and a planned row has no `txid`. Dependencies
 /// are edges in `orchard_ironwood_migration_transaction_deps`, and the real-spend nullifiers
@@ -831,7 +846,7 @@ CREATE TABLE orchard_ironwood_migration_transactions (
     unsatisfiable_at INTEGER,
     unsatisfiable_kind TEXT,
     broadcast_failure_at INTEGER,
-    orchard_change INTEGER,
+    source_change INTEGER,
     PRIMARY KEY (migration_id, transfer_id),
     CHECK ((state = 'planned') = (pczt IS NULL)),
     CHECK (state <> 'planned' OR txid IS NULL)
@@ -868,6 +883,21 @@ CREATE TABLE orchard_ironwood_migration_spend_nullifiers (
     FOREIGN KEY (migration_id, transfer_id)
         REFERENCES orchard_ironwood_migration_transactions(migration_id, transfer_id) ON DELETE CASCADE
 )";
+/// Where each built preparation transaction placed the notes it mints for later transactions of
+/// the migration: `transfer_id` names the transaction, `ordinal` the note's position in the
+/// preparation plan's list of the transaction's funding and intermediate outputs, and `position`
+/// its output position in the built transaction. A transaction with no rows here records none
+/// (a transfer, a transaction not yet built, or one committed before this table existed).
+pub(super) const TABLE_ORCHARD_IRONWOOD_MIGRATION_MINTED_OUTPUTS: &str = "
+CREATE TABLE orchard_ironwood_migration_minted_outputs (
+    migration_id INTEGER NOT NULL,
+    transfer_id INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, transfer_id, ordinal),
+    FOREIGN KEY (migration_id, transfer_id)
+        REFERENCES orchard_ironwood_migration_transactions(migration_id, transfer_id) ON DELETE CASCADE
+)";
 pub(super) const INDEX_ORCHARD_IRONWOOD_MIGRATION_TX_DUE: &str = "
 CREATE INDEX idx_orchard_ironwood_migration_tx_due ON orchard_ironwood_migration_transactions (
     state, scheduled_height
@@ -878,6 +908,137 @@ CREATE INDEX idx_orchard_ironwood_migration_tx_due ON orchard_ironwood_migration
 /// held to it by `canonical_pool_migration_ddl_matches_the_migration_path`.
 pub(super) const INDEX_ORCHARD_IRONWOOD_MIGRATIONS_ACCOUNT: &str = "
 CREATE UNIQUE INDEX idx_orchard_ironwood_migrations_account ON orchard_ironwood_migrations (
+    account_id
+) WHERE status NOT IN ('complete', 'failed', 'superseded', 'cancelled')";
+
+// The in-progress Sapling -> Ironwood pool migration. The store is the one of the Orchard -> Ironwood
+// migration, over tables of the same shape: see the constants above for what they hold.
+
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATIONS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATIONS: &str = "
+CREATE TABLE sapling_ironwood_migrations (
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    note_split_fee_buffer INTEGER NOT NULL,
+    note_split_change INTEGER,
+    note_split_prep_fees INTEGER NOT NULL,
+    note_split_total_input INTEGER NOT NULL,
+    note_split_total_migratable INTEGER NOT NULL,
+    anchor_bucket_interval INTEGER NOT NULL DEFAULT 144,
+    replan_threshold INTEGER NOT NULL DEFAULT 20,
+    uuid BLOB NOT NULL DEFAULT X'',
+    committed_height INTEGER
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_CROSSING_VALUES`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_CROSSING_VALUES: &str = "
+CREATE TABLE sapling_ironwood_migration_crossing_values (
+    migration_id INTEGER NOT NULL REFERENCES sapling_ironwood_migrations(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, ordinal)
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_INPUTS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_INPUTS: &str = "
+CREATE TABLE sapling_ironwood_migration_prep_inputs (
+    migration_id INTEGER NOT NULL REFERENCES sapling_ironwood_migrations(id) ON DELETE CASCADE,
+    layer INTEGER NOT NULL,
+    tx_index INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    wallet_index INTEGER,
+    prior_layer INTEGER,
+    prior_transaction INTEGER,
+    prior_output INTEGER,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, layer, tx_index, ordinal)
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_OUTPUTS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_OUTPUTS: &str = "
+CREATE TABLE sapling_ironwood_migration_prep_outputs (
+    migration_id INTEGER NOT NULL REFERENCES sapling_ironwood_migrations(id) ON DELETE CASCADE,
+    layer INTEGER NOT NULL,
+    tx_index INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, layer, tx_index, ordinal)
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING: &str = "
+CREATE TABLE sapling_ironwood_migration_prep_direct_funding (
+    migration_id INTEGER NOT NULL REFERENCES sapling_ironwood_migrations(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    wallet_index INTEGER NOT NULL,
+    value INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, ordinal)
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_TRANSACTIONS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_TRANSACTIONS: &str = "
+CREATE TABLE sapling_ironwood_migration_transactions (
+    migration_id INTEGER NOT NULL REFERENCES sapling_ironwood_migrations(id) ON DELETE CASCADE,
+    transfer_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    kind_layer INTEGER,
+    kind_index INTEGER,
+    kind_crossing INTEGER,
+    pczt BLOB,
+    scheduled_height INTEGER NOT NULL,
+    expiry_height INTEGER NOT NULL,
+    anchor_boundary INTEGER,
+    state TEXT NOT NULL,
+    txid BLOB,
+    mined_height INTEGER,
+    lock_owner BLOB,
+    unsatisfiable_at INTEGER,
+    unsatisfiable_kind TEXT,
+    broadcast_failure_at INTEGER,
+    source_change INTEGER,
+    PRIMARY KEY (migration_id, transfer_id),
+    CHECK ((state = 'planned') = (pczt IS NULL)),
+    CHECK (state <> 'planned' OR txid IS NULL)
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_TRANSACTION_DEPS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_TRANSACTION_DEPS: &str = "
+CREATE TABLE sapling_ironwood_migration_transaction_deps (
+    migration_id INTEGER NOT NULL,
+    transfer_id INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    depends_on_transfer_id INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, transfer_id, ordinal),
+    FOREIGN KEY (migration_id, transfer_id)
+        REFERENCES sapling_ironwood_migration_transactions(migration_id, transfer_id) ON DELETE CASCADE
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_SPEND_NULLIFIERS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_SPEND_NULLIFIERS: &str = "
+CREATE TABLE sapling_ironwood_migration_spend_nullifiers (
+    migration_id INTEGER NOT NULL,
+    transfer_id INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    nullifier BLOB NOT NULL CHECK (length(nullifier) = 32),
+    PRIMARY KEY (migration_id, transfer_id, ordinal),
+    FOREIGN KEY (migration_id, transfer_id)
+        REFERENCES sapling_ironwood_migration_transactions(migration_id, transfer_id) ON DELETE CASCADE
+)";
+/// The [`TABLE_ORCHARD_IRONWOOD_MIGRATION_MINTED_OUTPUTS`] of the Sapling -> Ironwood migration.
+pub(super) const TABLE_SAPLING_IRONWOOD_MIGRATION_MINTED_OUTPUTS: &str = "
+CREATE TABLE sapling_ironwood_migration_minted_outputs (
+    migration_id INTEGER NOT NULL,
+    transfer_id INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (migration_id, transfer_id, ordinal),
+    FOREIGN KEY (migration_id, transfer_id)
+        REFERENCES sapling_ironwood_migration_transactions(migration_id, transfer_id) ON DELETE CASCADE
+)";
+/// The [`INDEX_ORCHARD_IRONWOOD_MIGRATION_TX_DUE`] of the Sapling -> Ironwood migration.
+pub(super) const INDEX_SAPLING_IRONWOOD_MIGRATION_TX_DUE: &str = "
+CREATE INDEX idx_sapling_ironwood_migration_tx_due ON sapling_ironwood_migration_transactions (
+    state, scheduled_height
+)";
+/// The [`INDEX_ORCHARD_IRONWOOD_MIGRATIONS_ACCOUNT`] of the Sapling -> Ironwood migration.
+pub(super) const INDEX_SAPLING_IRONWOOD_MIGRATIONS_ACCOUNT: &str = "
+CREATE UNIQUE INDEX idx_sapling_ironwood_migrations_account ON sapling_ironwood_migrations (
     account_id
 ) WHERE status NOT IN ('complete', 'failed', 'superseded', 'cancelled')";
 
@@ -1558,10 +1719,12 @@ UNION
     ON (sent_notes.transaction_id, sent_notes.output_pool, sent_notes.output_index) =
        (ironwood_received_notes.transaction_id, 4, ironwood_received_notes.action_index)
 UNION
+    -- A coin of coin kind 1 is a post-quantum coin, of pool 5. Any other coin is a legacy
+    -- coin, of pool 0.
     SELECT
         u.id AS id_within_pool_table,
         u.transaction_id,
-        0 AS pool,
+        CASE u.coin_kind WHEN 1 THEN 5 ELSE 0 END AS pool,
         u.output_index,
         u.account_id,
         u.value_zat AS value,
@@ -1572,7 +1735,7 @@ UNION
     FROM transparent_received_outputs u
     LEFT JOIN sent_notes
     ON (sent_notes.transaction_id, sent_notes.output_pool, sent_notes.output_index) =
-       (u.transaction_id, 0, u.output_index)";
+       (u.transaction_id, CASE u.coin_kind WHEN 1 THEN 5 ELSE 0 END, u.output_index)";
 
 pub(super) const VIEW_RECEIVED_OUTPUT_SPENDS: &str = "
 CREATE VIEW v_received_output_spends AS
@@ -1600,8 +1763,10 @@ SELECT
 FROM ironwood_received_note_spends s
 JOIN ironwood_received_notes rn ON rn.id = s.ironwood_received_note_id
 UNION
+-- A coin of coin kind 1 is a post-quantum coin, of pool 5. Any other coin is a legacy coin, of
+-- pool 0.
 SELECT
-    0 AS pool,
+    CASE rn.coin_kind WHEN 1 THEN 5 ELSE 0 END AS pool,
     s.transparent_received_output_id AS received_output_id,
     s.transaction_id,
     rn.account_id
@@ -1609,14 +1774,19 @@ FROM transparent_received_output_spends s
 JOIN transparent_received_outputs rn ON rn.id = s.transparent_received_output_id";
 
 /// One row per SCHEDULED pool-migration transaction: a transaction of a non-terminal migration
-/// that has not yet been broadcast (equivalently: has no row in `transactions`). Columns carry
-/// the transaction's identity (`account_uuid`, `migration_uuid`, `txid`), kind and lifecycle
+/// that is built and has not yet been broadcast (and so has no row in `transactions`). A
+/// transaction that is not built yet (state `planned`) has no row, so a transaction of a Sapling
+/// migration appears only once the notes that it spends are mined, and leaves the view when a
+/// truncation of the wallet (a reorg, or a rewind on an unchanged chain) voids it, until it is built
+/// again. Columns carry the transaction's identity (`account_uuid`, `migration_uuid`, `txid`), the
+/// `crossing` of its migration (`orchard_ironwood` or `sapling_ironwood`, the submodule of
+/// `pool_migration` whose store reads that migration), kind and lifecycle
 /// `state` wire names, `scheduled_height` and `expiry_height`, its values in zatoshis
 /// (`value_spent`, `value_received`, `fee`, and `pool_crossing_value` for a transfer), note
 /// counts, and its ZIP 318 classification code. Generated from the pool-migration store's
 /// tables; see `pool_migration::store::create_migration_tx_view_sql`.
 pub(super) fn view_migration_transactions() -> String {
-    crate::pool_migration::orchard_ironwood::migration_tx_view_sql()
+    crate::pool_migration::migration_tx_view_sql()
 }
 
 /// `v_transactions` plus the scheduled pool-migration transactions of
@@ -1715,7 +1885,7 @@ notes AS (
            END AS memo_present,
            -- The wallet cannot receive transparent outputs in shielding transactions.
            CASE
-             WHEN ro.pool = 0
+             WHEN ro.pool IN (0, 5)
                THEN 1
              ELSE 0
            END AS does_not_match_shielding
@@ -1735,7 +1905,7 @@ notes AS (
            0                          AS memo_present,
            -- The wallet cannot spend shielded outputs in shielding transactions.
            CASE
-             WHEN ro.pool != 0
+             WHEN ro.pool NOT IN (0, 5)
                THEN 1
              ELSE 0
            END AS does_not_match_shielding
@@ -1787,7 +1957,7 @@ pool_crossings AS (
            notes_by_pool.transaction_id AS transaction_id,
            CASE WHEN (
                 -- Every note spent and every output received by the wallet is shielded.
-                SUM(CASE WHEN notes_by_pool.pool = 0 THEN notes_by_pool.spent_note_count + notes_by_pool.received_note_count ELSE 0 END) = 0
+                SUM(CASE WHEN notes_by_pool.pool IN (0, 5) THEN notes_by_pool.spent_note_count + notes_by_pool.received_note_count ELSE 0 END) = 0
                 -- The transaction spends at least one of the account's notes.
                 AND SUM(notes_by_pool.spent_note_count) > 0
                 -- At least one output was received in a pool the account spent nothing
@@ -1891,13 +2061,16 @@ GROUP BY notes.account_id, notes.transaction_id
 ///   produced thid outout. This byte vector must be reversed and hex-encoded for display to
 ///   users.
 /// - `output_pool`: The value pool for the transaction; valid values for this are:
-///   - 0: Transparent
+///   - 0: Legacy transparent
 ///   - 2: Sapling
 ///   - 3: Orchard
 ///   - 4: Ironwood
-/// - `output_index`: The index of the output within the transaction bundle associated with
-///   the `output_pool` value; that is, within `vout` for transparent, the vector of
-///   Sapling `OutputDescription` values, or the vector of Orchard or Ironwood actions.
+///   - 5: Post-quantum transparent
+/// - `output_index`: The index of the output within the transaction. For a transparent
+///   output, the index is the outpoint index, which counts the legacy transparent outputs
+///   first and then the post-quantum outputs. For a Sapling output, the index is into the
+///   vector of `OutputDescription` values. For an Orchard or Ironwood output, the index is
+///   into the vector of actions.
 /// - `tx_mined_height`: An optional value identifying the block height at which the transaction that
 ///   produced this output was mined, or NULL if the transaction is unmined.
 /// - `tx_trust_status`: A flag indicating whether the transaction that produced this output

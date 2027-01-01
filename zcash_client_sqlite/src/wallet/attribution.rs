@@ -252,7 +252,7 @@ fn attribute_transparent_outputs<P: consensus::Parameters>(
     )?;
 
     for output in &outputs {
-        if has_recorded_recipient(conn, tx_ref, PoolType::TRANSPARENT, output.index())? {
+        if has_recorded_recipient(conn, tx_ref, PoolType::LEGACY_TRANSPARENT, output.index())? {
             continue;
         }
 
@@ -550,6 +550,30 @@ pub(crate) mod tests {
 
     use super::repair_funding_attribution;
 
+    /// Reads the rows of `v_tx_outputs` for the given transaction in the given pool, as
+    /// `(output_index, from_account_uuid, to_account_uuid)`.
+    pub(crate) fn pool_output_accounts(
+        conn: &rusqlite::Connection,
+        txid: TxId,
+        pool: PoolType,
+    ) -> Vec<(u32, Option<uuid::Uuid>, Option<uuid::Uuid>)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT output_index, from_account_uuid, to_account_uuid
+                 FROM v_tx_outputs
+                 WHERE txid = :txid AND output_pool = :pool
+                 ORDER BY output_index",
+            )
+            .unwrap();
+        stmt.query_map(
+            named_params! { ":txid": txid.as_ref(), ":pool": pool_code(pool) },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
     /// The `(from_account_uuid, to_account_uuid)` pairs `v_tx_outputs` reports for the given
     /// transaction in the given pool, in a fixed order.
     ///
@@ -561,24 +585,11 @@ pub(crate) mod tests {
         txid: TxId,
         pool: PoolType,
     ) -> Vec<(Option<uuid::Uuid>, Option<uuid::Uuid>)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT from_account_uuid, to_account_uuid
-                 FROM v_tx_outputs
-                 WHERE txid = :txid AND output_pool = :pool
-                 ORDER BY output_index",
-            )
-            .unwrap();
-        let mut parties = stmt
-            .query_map(
-                named_params! { ":txid": txid.as_ref(), ":pool": pool_code(pool) },
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        parties.sort();
-        parties
+        let parties = pool_output_accounts(conn, txid, pool)
+            .into_iter()
+            .map(|(_, from, to)| (from, to))
+            .collect();
+        sorted(parties)
     }
 
     /// The given pairs in the order [`pool_output_parties`] reports them.
@@ -599,11 +610,16 @@ pub(crate) mod tests {
                 "SELECT t.txid, ro.output_index
                  FROM v_received_outputs ro
                  JOIN transactions t ON t.id_tx = ro.transaction_id
-                 WHERE ro.pool != 0 AND ro.sent_note_id IS NULL AND ro.is_change = 0
+                 WHERE ro.pool NOT IN (:legacy_transparent, :pq_transparent)
+                 AND ro.sent_note_id IS NULL AND ro.is_change = 0
                  ORDER BY t.txid, ro.output_index",
             )
             .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        let params = named_params! {
+            ":legacy_transparent": pool_code(PoolType::LEGACY_TRANSPARENT),
+            ":pq_transparent": pool_code(PoolType::ZIP273_TRANSPARENT),
+        };
+        stmt.query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()

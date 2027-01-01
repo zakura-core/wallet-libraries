@@ -83,7 +83,7 @@ use zcash_keys::{
 };
 use zcash_primitives::{block::BlockHash, transaction::Transaction};
 use zcash_protocol::{
-    PoolType, ShieldedPool, TxId,
+    PoolType, ShieldedPool, TransparentPool, TxId,
     consensus::{self, BlockHeight, TxIndex},
     memo::{Memo, MemoBytes},
     value::{BalanceError, Zatoshis},
@@ -114,12 +114,12 @@ use {
         address::TransparentAddress,
         bundle::{OutPoint, TxOut, pq::bonsai},
     },
-    zcash_address::{ZcashAddress, unified::PqP2shReceiver},
+    zcash_address::{ZcashAddress, unified::Zip273Receiver},
     zcash_keys::{
         address::TransparentReceiver,
-        keys::transparent::{
-            TransparentKeyScope,
-            pq::{PqKeyIndex, PqKeyOrigin},
+        keys::{
+            transparent::TransparentKeyScope,
+            zip273::{self, PqKeyIndex},
         },
     },
     zcash_primitives::transaction::fees::transparent::OutputView as _,
@@ -676,6 +676,41 @@ impl Zip32Derivation {
     }
 }
 
+/// The key of a [ZIP 48] transparent multisig account that a wallet holds, as one of the
+/// participants of the account.
+///
+/// [ZIP 48]: https://zips.z.cash/zip-0048
+#[cfg(feature = "zip-48")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Zip48Cosigner {
+    key: zip48::AccountPubKey,
+    seed_fingerprint: SeedFingerprint,
+}
+
+#[cfg(feature = "zip-48")]
+impl Zip48Cosigner {
+    /// Constructs a [`Zip48Cosigner`] from the participant's key and the [ZIP 32] fingerprint
+    /// of the seed from which that key is derived.
+    ///
+    /// [ZIP 32]: https://zips.z.cash/zip-0032
+    pub fn new(key: zip48::AccountPubKey, seed_fingerprint: SeedFingerprint) -> Self {
+        Self {
+            key,
+            seed_fingerprint,
+        }
+    }
+
+    /// Returns the participant's key.
+    pub fn key(&self) -> &zip48::AccountPubKey {
+        &self.key
+    }
+
+    /// Returns the fingerprint of the seed from which the participant's key is derived.
+    pub fn seed_fingerprint(&self) -> &SeedFingerprint {
+        &self.seed_fingerprint
+    }
+}
+
 /// An enumeration used to control what information is tracked by the wallet for
 /// notes received by a given account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -809,7 +844,9 @@ impl<A: Copy> Account for (A, UnifiedFullViewingKey, BlockHeight) {
     }
 
     fn uivk(&self) -> UnifiedIncomingViewingKey {
-        self.1.to_unified_incoming_viewing_key()
+        self.1
+            .to_unified_incoming_viewing_key()
+            .expect("the test account's UFVK has a derivable UIVK")
     }
 }
 
@@ -1681,11 +1718,16 @@ pub struct ChangeReceivers {
     orchard: bool,
     #[cfg(feature = "transparent-inputs")]
     transparent: Option<TransparentChangeKind>,
+    #[cfg(feature = "transparent-inputs")]
+    pq: bool,
 }
 
 impl ChangeReceivers {
     /// Returns the given outputs, for a caller that determines where change goes without
     /// an account viewing key to read it from.
+    ///
+    /// The transparent argument describes legacy change only. For post-quantum change,
+    /// use [`Self::from_uivk`].
     ///
     /// The Orchard and Ironwood pools share one flag, as they share the account's Orchard
     /// key. A value in which nothing can receive is permitted, and means change cannot be
@@ -1700,6 +1742,8 @@ impl ChangeReceivers {
             orchard,
             #[cfg(feature = "transparent-inputs")]
             transparent,
+            #[cfg(feature = "transparent-inputs")]
+            pq: false,
         }
     }
 
@@ -1708,6 +1752,8 @@ impl ChangeReceivers {
         Self {
             sapling: uivk.has_sapling(),
             orchard: uivk.has_orchard(),
+            #[cfg(feature = "transparent-inputs")]
+            pq: uivk.has_zip273(),
             #[cfg(feature = "transparent-inputs")]
             transparent: match (uivk.p2pkh(), uivk.p2sh()) {
                 (Some(_), _) => Some(TransparentChangeKind::P2pkh),
@@ -1724,13 +1770,16 @@ impl ChangeReceivers {
             PoolType::Shielded(ShieldedPool::Sapling) => self.sapling,
             PoolType::Shielded(ShieldedPool::Orchard | ShieldedPool::Ironwood) => self.orchard,
             #[cfg(feature = "transparent-inputs")]
-            PoolType::Transparent => self.transparent.is_some(),
+            PoolType::Transparent(TransparentPool::Legacy) => self.transparent.is_some(),
+            #[cfg(feature = "transparent-inputs")]
+            PoolType::Transparent(TransparentPool::Zip273) => self.pq,
             #[cfg(not(feature = "transparent-inputs"))]
-            PoolType::Transparent => false,
+            PoolType::Transparent(TransparentPool::Legacy | TransparentPool::Zip273) => false,
         }
     }
 
-    /// Returns the kind of output in which the account receives transparent change, if it can.
+    /// Returns the legacy transparent change kind, or `None` without a legacy receiver.
+    /// Use [`Self::can_receive`] to check for post-quantum change.
     #[cfg(feature = "transparent-inputs")]
     pub fn transparent(&self) -> Option<TransparentChangeKind> {
         self.transparent
@@ -2518,6 +2567,23 @@ pub trait WalletRead {
         account: Self::AccountId,
     ) -> Result<Option<zip48::FullViewingKey>, Self::Error>;
 
+    /// Returns the key of the given [ZIP 48] account that the wallet holds, as recorded by
+    /// [`WalletWrite::import_account_zip48`].
+    ///
+    /// The returned key is one of the keys of [`Self::get_zip48_full_viewing_key`], with the
+    /// master key fingerprint that it has there.
+    ///
+    /// Returns `Ok(None)` if the account was not imported with
+    /// [`WalletWrite::import_account_zip48`], or was imported without a cosigner, and an error
+    /// if the account is not known to the wallet.
+    ///
+    /// [ZIP 48]: https://zips.z.cash/zip-0048
+    #[cfg(feature = "zip-48")]
+    fn get_zip48_cosigner(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Option<Zip48Cosigner>, Self::Error>;
+
     /// Returns information about every address tracked for this account.
     ///
     /// An exposed unified address can omit the transparent receiver that the wallet tracks
@@ -2583,6 +2649,12 @@ pub trait WalletRead {
     /// to the specified address filter, if the account identifier specified refers to a valid
     /// account for this wallet.
     ///
+    /// An address conforms to a [`UnifiedAddressRequest::AllAvailableKeys`] request if it has every
+    /// receiver that the request requires. It may also have a Sapling receiver that new addresses
+    /// omit in the epoch of the request, because the wallet may have generated the address in an
+    /// earlier epoch. This method returns such an address unchanged. Use
+    /// [`UnifiedAddress::prune_to_request`] to remove the receivers that the request omits.
+    ///
     /// This will return `Ok(None)` if no previously generated address conforms to the specified
     /// request.
     fn get_last_generated_address_matching(
@@ -2590,6 +2662,62 @@ pub trait WalletRead {
         account: Self::AccountId,
         address_filter: UnifiedAddressRequest,
     ) -> Result<Option<UnifiedAddress>, Self::Error>;
+
+    /// Returns the default address of an account at a block height.
+    ///
+    /// The receivers of the address depend on the wallet defaults that apply at `height`, and not
+    /// on the account birthday. The diversifier index is the same at every height. An observer can
+    /// therefore link the default addresses that this method returns for different heights. Use
+    /// [`WalletWrite::get_next_available_address`] to get an address that shares no receiver with
+    /// the default address.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:**
+    ///   - `account` is the account.
+    ///   - `height` is the height at which the application shows the address. Use the height of the
+    ///     next block for an address to show now. The caller gives the height because the chain tip
+    ///     that the wallet stores can be out of date.
+    /// - **Outputs:** The address. The result is a bare Sapling address, or a bare transparent
+    ///   address for a transparent-only account, at a height at which Unified Addresses did not
+    ///   exist. Returns `Ok(None)` if the account has no default address at the height. Returns an
+    ///   error if the account is unknown.
+    /// - **Side effects:** None.
+    fn get_default_address(
+        &self,
+        account: Self::AccountId,
+        height: BlockHeight,
+    ) -> Result<Option<Address>, Self::Error>;
+
+    /// Returns the default-type address that the wallet most recently exposed for an account, with
+    /// the receivers of the wallet defaults at a block height.
+    ///
+    /// A default-type address is an address that a [`UnifiedAddressRequest::AllAvailableKeys`]
+    /// request for the current viewing key of the account gives in some epoch. The default address
+    /// of the account is one of them.
+    ///
+    /// The viewing key of an account can gain an item, such as an Orchard item. An address that the
+    /// wallet exposed before that change can then lack a receiver that the current key gives by
+    /// default in every epoch. This method ignores such an address, unless the address is at the
+    /// default diversifier index. The method can therefore return an address that the wallet
+    /// exposed earlier than the ignored one. The wallet does not record the request for each
+    /// address, so it cannot tell such an address from one for which the caller chose to omit the
+    /// receiver.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:**
+    ///   - `account` is the account.
+    ///   - `height` is the height at which the application shows the address. This method ignores
+    ///     each address that the wallet first exposed above this height.
+    /// - **Outputs:** The address. Its receivers can differ from those that the wallet recorded.
+    ///   [`Self::get_last_generated_address_matching`] returns the recorded address. Returns
+    ///   `Ok(None)` if the wallet exposed no such address, or if the address has no form for the
+    ///   wallet defaults at the height. Returns an error if the account is unknown.
+    /// - **Side effects:** None.
+    fn get_last_generated_address(
+        &self,
+        account: Self::AccountId,
+        height: BlockHeight,
+    ) -> Result<Option<Address>, Self::Error>;
 
     /// Returns the birthday height for the given account, or an error if the account is not known
     /// to the wallet.
@@ -2842,7 +2970,7 @@ pub trait WalletRead {
     /// these receivers.
     ///
     /// The set also contains each post-quantum P2SH receiver of the account that the wallet
-    /// watches for transaction history, as a [`TransparentReceiver::PqP2sh`] entry with the
+    /// watches for transaction history, as a [`TransparentReceiver::Zip273`] entry with the
     /// metadata of [`TransparentAddressMetadata::pq_p2sh`]. These are the receivers that the
     /// [`TransactionDataRequest::TransactionsInvolvingAddress`] requests of
     /// [`Self::transaction_data_requests`] cover. A light wallet server cannot look up such a
@@ -2882,13 +3010,13 @@ pub trait WalletRead {
         &self,
         account: Self::AccountId,
         index: PqKeyIndex,
-    ) -> Result<Option<PqP2shReceiver>, Self::Error>;
+    ) -> Result<Option<Zip273Receiver>, Self::Error>;
 
     /// Returns the public key and the key origin of each post-quantum spending key registered
     /// for the given account.
     ///
     /// An application registers each returned pair with its `PqSigner`, such as
-    /// `zcash_keys::keys::transparent::pq::SeedPqSigner`. The signer then signs for each
+    /// `zcash_keys::keys::zip273::SeedSigner`. The signer then signs for each
     /// registered key when the application creates the transactions of a proposal that spends
     /// post-quantum coins.
     ///
@@ -2899,8 +3027,8 @@ pub trait WalletRead {
     /// Outputs: one entry for each [ZIP 333] external receiver of the account for which the
     /// application has registered a public key with [`WalletWrite::register_pq_spending_key`].
     /// The entries are ordered by key index. Each entry holds the registered public key and its
-    /// origin [`PqKeyOrigin::zip333`]`(network, zip32_account, External, index, Scheme::BONSAI,
-    /// mode)`. In that origin:
+    /// origin [`zip273::KeyOrigin::zip333`]`(network, zip32_account, External, index,
+    /// Scheme::BONSAI, mode)`. In that origin:
     /// - `network` is the network of the wallet;
     /// - `zip32_account` is the ZIP 32 account index of the account;
     /// - `index` is the key index of the receiver;
@@ -2919,7 +3047,7 @@ pub trait WalletRead {
     fn get_pq_spending_key_origins(
         &self,
         account: Self::AccountId,
-    ) -> Result<Vec<(bonsai::PublicKey, PqKeyOrigin)>, Self::Error>;
+    ) -> Result<Vec<(bonsai::PublicKey, zip273::KeyOrigin)>, Self::Error>;
 
     /// Returns the set of previously-exposed ephemeral transparent receivers generated by the given
     /// account controlled by this wallet.
@@ -4340,13 +4468,24 @@ pub trait WalletWrite:
     /// # Arguments
     /// - `account_name`: A human-readable name for the account.
     /// - `unified_key`: The UFVK used to detect transactions involving the account.
-    /// - `birthday`: Metadata about where to start scanning blocks to find transactions intended
-    ///   for the account.
+    /// - `birthday`: The first block to scan and the preceding chain state. If
+    ///   [`UnifiedFullViewingKey::birthday_height`] is present, use that height or an earlier
+    ///   one. Obtain the tree state for the block immediately preceding the chosen height
+    ///   and construct the birthday with [`AccountBirthday::from_treestate`].
     /// - `purpose`: Metadata describing whether or not data required for spending should be
     ///   tracked by the wallet.
     /// - `key_source`: A string identifier or other metadata describing the source of the seed.
     ///   This is treated as opaque metadata by the wallet backend; it is provided for use by
     ///   applications which need to track additional identifying information for an account.
+    ///
+    /// # Errors
+    ///
+    /// Implementations must reject the import if the supplied [`AccountBirthday::height`]
+    /// or an existing account birthday retained on upgrade is later than the key's birthday
+    /// height, when present.
+    ///
+    /// Implementations must apply the entire import atomically. On error the caller may
+    /// assume that no changes from the import have persisted.
     fn import_account_ufvk(
         &mut self,
         account_name: &str,
@@ -4369,6 +4508,9 @@ pub trait WalletWrite:
     /// viewing key equivalent to `fvk` (see [`zip48::FullViewingKey::is_equivalent`]). An
     /// existing account is never extended with `fvk`.
     ///
+    /// Returns an error if `fvk` has no key with the chain code, public key and derivation path
+    /// of the key of `cosigner`. The master key fingerprints of the two may differ.
+    ///
     /// Implementations must apply the import atomically: if an error is returned, the wallet
     /// is left unchanged.
     ///
@@ -4382,6 +4524,9 @@ pub trait WalletWrite:
     /// - `key_source`: A string identifier or other metadata describing the source of the key.
     ///   This is treated as opaque metadata by the wallet backend; it is provided for use by
     ///   applications which need to track additional identifying information for an account.
+    /// - `cosigner`: The key of `fvk` that the wallet holds, or `None` if the wallet only
+    ///   watches the account. It is available from [`WalletRead::get_zip48_cosigner`], and does
+    ///   not make the account a spending account: a participant signs a PCZT with its own key.
     ///
     /// [ZIP 48]: https://zips.z.cash/zip-0048
     /// [ZIP 316]: https://zips.z.cash/zip-0316
@@ -4392,6 +4537,7 @@ pub trait WalletWrite:
         fvk: &zip48::FullViewingKey,
         birthday: &AccountBirthday,
         key_source: Option<&str>,
+        cosigner: Option<&Zip48Cosigner>,
     ) -> Result<Self::Account, <Self as WalletRead>::Error>;
 
     /// Deletes the specified account, and all transactions that exclusively involve it, from the
@@ -4568,7 +4714,13 @@ pub trait WalletWrite:
     ///
     /// Address generation should fail if an address has already been exposed for the given
     /// diversifier index and the given request produced an address having different receivers than
-    /// what was originally exposed.
+    /// what was originally exposed. There is one exception. If the request is
+    /// [`UnifiedAddressRequest::AllAvailableKeys`], and the exposed address has the default
+    /// receivers of another epoch, this method returns the address with the default receivers of
+    /// the epoch in the request. The address that the wallet recorded does not change.
+    ///
+    /// The operation is atomic: implementations must apply the whole update or none of it. After
+    /// an error, the caller may assume that this method exposed no address.
     ///
     /// With the `transparent-inputs` feature, a request that requires a post-quantum P2SH
     /// receiver, which the account's UIVK lacks at `diversifier_index`, gives out the receiver
@@ -4692,6 +4844,54 @@ pub trait WalletWrite:
     fn queue_rescan(
         &mut self,
         range: Range<BlockHeight>,
+    ) -> Result<(), <Self as WalletRead>::Error>;
+
+    /// Raises the unscanned blocks of the note commitment tree shards of `pool` that hold the
+    /// blocks from `from` up to, but not including, `to` to
+    /// [`ScanPriority::PriorityRecovery`], so that they are scanned before the rest of the
+    /// wallet's history. With `to` set to `None`, the blocks end at the chain tip.
+    ///
+    /// Use this when the caller expects notes in those blocks, as for a gift card or a paper
+    /// wallet. The wallet raises whole shards, because it needs every block of a shard to
+    /// build the witness of a note in that shard. A note that the wallet finds in the raised
+    /// blocks still becomes spendable only when the wallet has also scanned the blocks up
+    /// to the anchor height that the confirmations policy of the spend selects. The work of
+    /// higher priority covers those blocks.
+    ///
+    /// The wallet takes the block range of each shard from the subtree roots that the caller
+    /// stored earlier, for example with
+    /// [`WalletCommitmentTrees::put_sapling_subtree_roots`]: a shard starts in the block that
+    /// completes the previous shard and ends in the block that completes it, so that block
+    /// is in both shards. The shard that is not yet complete ends at the chain tip. The
+    /// raised blocks can therefore start below `from` and end at or above `to`. A wallet
+    /// that has no subtree roots for `pool` treats all the blocks of the pool as one shard.
+    /// A request that ends at or below the activation of `pool` raises nothing.
+    ///
+    /// No block above the chain tip that the wallet knows is raised, also when the subtree
+    /// roots are newer than that chain tip: the next chain tip update queues those blocks.
+    /// The blocks below the wallet birthday are left out.
+    ///
+    /// [`WalletRead::suggest_scan_ranges`] offers the raised blocks ahead of
+    /// [`ScanPriority::FoundNote`], [`ScanPriority::OpenAdjacent`] and
+    /// [`ScanPriority::Historic`] work, and after [`ScanPriority::ChainTip`],
+    /// [`ScanPriority::Anchor`] and [`ScanPriority::Verify`] work. Queue entries that record
+    /// blocks as [`ScanPriority::Scanned`], or that have a higher priority than
+    /// [`ScanPriority::PriorityRecovery`], are left as they are. A caller learns which
+    /// blocks were raised from the priorities that [`WalletRead::suggest_scan_ranges`]
+    /// returns.
+    ///
+    /// A caller that downloads the suggested ranges from a server downloads the raised
+    /// blocks earlier than it would otherwise. The server can infer from that order that the
+    /// caller has an interest in those blocks. The server does not learn which note or
+    /// which transaction the caller looks for.
+    ///
+    /// A `to` at or below `from` queues nothing and is not an error. Returns an error, and
+    /// leaves the queue unchanged, when the wallet does not know the chain tip.
+    fn queue_recovery(
+        &mut self,
+        pool: ShieldedPool,
+        from: BlockHeight,
+        to: Option<BlockHeight>,
     ) -> Result<(), <Self as WalletRead>::Error>;
 
     /// Updates the state of the wallet database by persisting the provided block information,
@@ -4975,8 +5175,8 @@ pub trait WalletWrite:
 
     /// Stores post-quantum P2SH receivers of the given account in the external key scope.
     ///
-    /// The receiver at index `i` is [`pq_receiver`] of the key at
-    /// [`PqKeyOrigin::zip333`]`(network, account, External, i, scheme, mode)`.
+    /// The receiver at index `i` is [`public_key_receiver`] of the key at
+    /// [`zip273::KeyOrigin::zip333`]`(network, account, External, i, scheme, mode)`.
     /// The wallet cannot verify this relation from public data. All indices of an account use
     /// the same mode, and the account's signer must retain the derivation parameters for restore.
     ///
@@ -4998,15 +5198,15 @@ pub trait WalletWrite:
     /// the caller must propagate a provisioning error to roll back that transaction. Handling
     /// the error and committing the transaction can commit receivers inserted before the failure.
     ///
-    /// [`pq_receiver`]: zcash_keys::keys::transparent::pq::pq_receiver
-    /// [`PqKeyOrigin::zip333`]: zcash_keys::keys::transparent::pq::PqKeyOrigin::zip333
+    /// [`public_key_receiver`]: zcash_keys::keys::zip273::public_key_receiver
+    /// [`zip273::KeyOrigin::zip333`]: zcash_keys::keys::zip273::KeyOrigin::zip333
     /// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
     #[cfg(feature = "transparent-inputs")]
     fn store_pq_p2sh_receivers(
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         start: PqKeyIndex,
-        receivers: &[PqP2shReceiver],
+        receivers: &[Zip273Receiver],
     ) -> Result<(), <Self as WalletRead>::Error>;
 
     /// Registers the public key and derivation mode of a provisioned ZIP 333 external receiver.
@@ -5649,6 +5849,7 @@ mod tests {
         address::{Address, UnifiedAddress},
         keys::UnifiedAddressRequest,
     };
+    use zcash_protocol::zip315::Epoch;
 
     use super::*;
 
@@ -5666,7 +5867,7 @@ mod tests {
         assert!(receivers.can_receive(PoolType::SAPLING));
         assert!(!receivers.can_receive(PoolType::ORCHARD));
         assert!(!receivers.can_receive(PoolType::IRONWOOD));
-        assert!(!receivers.can_receive(PoolType::Transparent));
+        assert!(!receivers.can_receive(PoolType::LEGACY_TRANSPARENT));
 
         let receivers = ChangeReceivers::new(
             false,
@@ -5679,8 +5880,9 @@ mod tests {
         assert!(receivers.can_receive(PoolType::IRONWOOD));
         #[cfg(feature = "transparent-inputs")]
         {
-            assert!(receivers.can_receive(PoolType::Transparent));
+            assert!(receivers.can_receive(PoolType::LEGACY_TRANSPARENT));
             assert_eq!(receivers.transparent(), Some(TransparentChangeKind::P2sh));
+            assert!(!receivers.can_receive(PoolType::ZIP273_TRANSPARENT));
         }
 
         let nothing = ChangeReceivers::new(
@@ -5693,7 +5895,7 @@ mod tests {
             PoolType::SAPLING,
             PoolType::ORCHARD,
             PoolType::IRONWOOD,
-            PoolType::Transparent,
+            PoolType::LEGACY_TRANSPARENT,
         ] {
             assert!(!nothing.can_receive(pool), "{pool:?} should not receive");
         }
@@ -6104,7 +6306,7 @@ mod tests {
         );
 
         let (ua, _) = ufvk
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("default address must be derivable");
 
         let result = wallet.find_account_for_address(
@@ -6125,7 +6327,7 @@ mod tests {
         // A UA derived from a different seed — no account in the wallet owns any of its
         // shielded receivers.
         let (ua_from_other_seed, _) = test_ufvk(99)
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("default address must be derivable");
 
         let result = wallet.find_account_for_address(
@@ -6147,7 +6349,7 @@ mod tests {
         );
 
         let (ua, _) = ufvk
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("default address must be derivable");
         let sapling_pa = *ua.sapling().expect("sapling receiver");
 
@@ -6193,10 +6395,10 @@ mod tests {
         );
 
         let (ua1, _) = ufvk1
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("default address must be derivable");
         let (ua2, _) = ufvk2
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("default address must be derivable");
 
         // A frankenstein UA whose Sapling receiver is from account 1 and whose Orchard

@@ -35,7 +35,7 @@ use zcash_client_backend::{
     wallet::{LockOwner, Note, NoteId, OutputRef, ReceivedNote, WalletTransparentOutput},
 };
 use zcash_keys::{
-    address::UnifiedAddress,
+    address::{Address, UnifiedAddress},
     keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey},
 };
 use zcash_primitives::{
@@ -60,14 +60,13 @@ use transparent::bundle::pq::bonsai;
 use {
     crate::TransparentAddressMetadata,
     ::transparent::{address::TransparentAddress, bundle::OutPoint},
-    zcash_address::unified::PqP2shReceiver,
+    zcash_address::unified::Zip273Receiver,
     zcash_client_backend::fees::StandardFeeRule,
     zcash_keys::{
         address::TransparentReceiver,
-        keys::transparent::{
-            NonHardenedChildIndex, TransparentKeyScope,
-            gap_limits::GapLimits,
-            pq::{PqKeyIndex, PqKeyOrigin},
+        keys::{
+            transparent::{NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits},
+            zip273::{self, PqKeyIndex},
         },
     },
 };

@@ -345,20 +345,17 @@ mod tests {
         constants::mainnet,
     };
 
-    use crate::{common::EXPIRY_DISABLED, roles::creator::Creator};
-
-    fn empty_pczt(expiry_height: u32) -> Pczt {
-        Creator::new(BranchId::Nu6_3.into(), expiry_height, 133, None, None)
-            .unwrap()
-            .build()
-            .unwrap()
-    }
+    use crate::{
+        common::EXPIRY_DISABLED,
+        roles::creator::Creator,
+        testing::{empty_pczt, empty_v7_pczt},
+    };
 
     fn v5_pczt(expiry_height: u32) -> Pczt {
         Creator::new(
             BranchId::Nu6.into(),
             expiry_height,
-            133,
+            mainnet::COIN_TYPE,
             Some([0; 32]),
             Some([0; 32]),
         )
@@ -369,7 +366,9 @@ mod tests {
 
     #[test]
     fn request_round_trip() {
-        let request = BatchSignRequest::new(vec![empty_pczt(10_000_000), empty_pczt(10_000_001)]);
+        let first = empty_pczt(BlockHeight::from_u32(10_000_000));
+        let second = empty_pczt(BlockHeight::from_u32(10_000_001));
+        let request = BatchSignRequest::new(vec![first, second]);
 
         let expected_pczts = request
             .pczts()
@@ -457,13 +456,8 @@ mod tests {
                 ))
             ));
         }
-        let consensus_branch_id = BranchId::Nu8;
         let expiry_height = BlockHeight::from_u32(EXPIRY_DISABLED);
-        let coin_type = mainnet::COIN_TYPE;
-        let v7 = Creator::new_v7(consensus_branch_id, expiry_height, coin_type)
-            .unwrap()
-            .build()
-            .unwrap();
+        let v7 = empty_v7_pczt(expiry_height);
         assert!(matches!(
             BatchSignRequest::new(vec![v7]).serialize(),
             Err(EncodingError::PcztEncoding(

@@ -1,7 +1,7 @@
 use orchard::circuit::ProvingKey;
 use rand_core::{CryptoRng, Rng};
 
-use crate::{Pczt, common::AnchorRequirement};
+use crate::{Pczt, common::AnchorRequirement, validation::BranchPolicy};
 
 impl super::Prover {
     /// Creates the Orchard proof for this PCZT.
@@ -22,7 +22,7 @@ impl super::Prover {
 
         let mut parsed = orchard
             .into_parsed_with_version(
-                crate::orchard::orchard_bundle_version(&global)
+                crate::orchard::orchard_bundle_version(&global, BranchPolicy::RecognizedOnly)
                     .ok_or(OrchardError::UnsupportedConsensusBranchId)?,
                 AnchorRequirement::Required,
             )
@@ -101,10 +101,10 @@ mod tests {
 
     use std::sync::OnceLock;
 
-    use zcash_protocol::consensus::BranchId;
+    use zcash_protocol::consensus::BlockHeight;
 
     use super::{IronwoodError, OrchardError};
-    use crate::{orchard::testing::dummy_action, roles::creator::Creator, roles::prover::Prover};
+    use crate::{orchard::testing::dummy_action, roles::prover::Prover, testing::empty_pczt};
 
     static PROVING_KEY: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
 
@@ -118,10 +118,7 @@ mod tests {
 
     #[test]
     fn create_orchard_proof_fails_when_anchor_absent() {
-        let mut pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
-            .unwrap()
-            .build()
-            .unwrap();
+        let mut pczt = empty_pczt(BlockHeight::from_u32(100));
         pczt.orchard.actions.push(dummy_action());
 
         assert!(matches!(
@@ -136,10 +133,7 @@ mod tests {
 
     #[test]
     fn create_ironwood_proof_fails_when_anchor_absent() {
-        let mut pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
-            .unwrap()
-            .build()
-            .unwrap();
+        let mut pczt = empty_pczt(BlockHeight::from_u32(100));
         pczt.ironwood.actions.push(dummy_action());
 
         assert!(matches!(
@@ -157,10 +151,7 @@ mod tests {
     /// absent afterwards.
     #[test]
     fn create_orchard_proof_preserves_absent_anchor_for_untouched_bundle() {
-        let pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
-            .unwrap()
-            .build()
-            .unwrap();
+        let pczt = empty_pczt(BlockHeight::from_u32(100));
 
         let pczt = Prover::new(pczt)
             .expect("valid PCZT")
@@ -180,10 +171,7 @@ mod tests {
     /// See [`create_orchard_proof_preserves_absent_anchor_for_untouched_bundle`].
     #[test]
     fn create_ironwood_proof_preserves_absent_anchor_for_untouched_bundle() {
-        let pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
-            .unwrap()
-            .build()
-            .unwrap();
+        let pczt = empty_pczt(BlockHeight::from_u32(100));
 
         let pczt = Prover::new(pczt)
             .expect("valid PCZT")

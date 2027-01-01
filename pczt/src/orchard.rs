@@ -12,6 +12,7 @@ pub(crate) use orchard::note::NoteVersion;
 
 #[cfg(feature = "orchard")]
 use {
+    crate::validation::BranchPolicy,
     ::orchard::{
         Address, Note, ValuePool,
         bundle::BundleVersion,
@@ -27,7 +28,7 @@ use {
         Domain, EphemeralKeyBytes, ShieldedOutput, note_bytes::NoteBytes,
         try_output_recovery_with_pkd_esk,
     },
-    zcash_protocol::consensus::{BranchId, OrchardProtocolRevision},
+    zcash_protocol::consensus::OrchardProtocolRevision,
 };
 
 use crate::{
@@ -1231,7 +1232,7 @@ pub(crate) mod v2 {
                 value::NoteValue,
             },
             zcash_note_encryption::Domain,
-            zcash_protocol::consensus::BranchId,
+            zcash_protocol::{consensus::BranchId, constants::mainnet},
         };
 
         use super::super::{
@@ -1543,7 +1544,7 @@ pub(crate) mod v2 {
             let mut pczt = Creator::new(
                 BranchId::Nu6.into(),
                 10_000_000,
-                133,
+                mainnet::COIN_TYPE,
                 Some([0; 32]),
                 Some([0; 32]),
             )
@@ -2024,12 +2025,15 @@ pub(crate) fn bundle_version_for_revision(
 }
 
 /// Returns the Orchard-pool [`BundleVersion`] implied by the given PCZT global data,
-/// or `None` if the PCZT's consensus branch ID is unrecognized or predates NU5 (under
-/// which the Orchard protocol is not supported).
+/// or `None` if `branch_policy` does not accept the PCZT's consensus branch ID, or if the
+/// ID predates NU5 (under which the Orchard protocol is not supported).
 #[cfg(feature = "orchard")]
-pub(crate) fn orchard_bundle_version(global: &crate::common::Global) -> Option<BundleVersion> {
-    BranchId::try_from(global.consensus_branch_id)
-        .ok()?
+pub(crate) fn orchard_bundle_version(
+    global: &crate::common::Global,
+    branch_policy: BranchPolicy,
+) -> Option<BundleVersion> {
+    branch_policy
+        .branch(global.consensus_branch_id)?
         .orchard_protocol_revision()
         .and_then(|revision| bundle_version_for_revision(revision, orchard::ValuePool::Orchard))
 }
@@ -2390,7 +2394,7 @@ impl Bundle {
     ) -> Result<orchard::pczt::Bundle, ParseError> {
         self.resolve_fields()?;
         if self.anchor.is_none()
-            && !anchor_requirement.permits_absent_anchor(self.actions.is_empty())
+            && !anchor_requirement.permits_absent_anchor(!self.actions.is_empty())
         {
             return Err(ParseError::MissingAnchor);
         }

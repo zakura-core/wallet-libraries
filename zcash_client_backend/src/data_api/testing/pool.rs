@@ -9,7 +9,7 @@ use std::{
 use assert_matches::assert_matches;
 use incrementalmerkletree::{Hashable, Level, Position, frontier::Frontier};
 use rand::{Rng, RngExt};
-use secrecy::Secret;
+use secrecy::{ExposeSecret, Secret};
 use shardtree::error::ShardTreeError;
 use subtle::ConditionallySelectable;
 
@@ -27,15 +27,16 @@ use zcash_primitives::{
 };
 use zcash_protocol::{
     ShieldedPool,
-    consensus::{
-        self, BLOSSOM_DEFAULT_TX_EXPIRY_DELTA, BlockHeight, BranchId, NU7_DEFAULT_TX_EXPIRY_DELTA,
-        NetworkUpgrade, Parameters, default_tx_expiry_delta,
-    },
+    consensus::{self, BlockHeight, BranchId, NetworkUpgrade, Parameters},
     local_consensus::LocalNetwork,
     memo::{Memo, MemoBytes},
     value::{COIN, MAX_MONEY, Zatoshis},
+    zip315::{
+        BLOSSOM_DEFAULT_TX_EXPIRY_DELTA, Epoch, NU7_DEFAULT_TX_EXPIRY_DELTA,
+        default_tx_expiry_delta,
+    },
 };
-use zip32::Scope;
+use zip32::{DiversifierIndex, Scope};
 use zip321::{Payment, TransactionRequest};
 
 use crate::{
@@ -117,7 +118,7 @@ use {
 
 #[cfg(feature = "transparent-inputs")]
 use {
-    super::transparent::settle_payment_at,
+    super::{ironwood_active_network, transparent::settle_payment_at},
     crate::{
         data_api::{
             CoinbaseFilter, OutputOfSentTx, TransactionDataRequest, TransactionExpiry,
@@ -133,7 +134,6 @@ use {
         prelude::*,
         test_runner::{Config as ProptestConfig, TestRunner},
     },
-    secrecy::ExposeSecret,
     std::str::FromStr,
     transparent::bundle::{OutPoint, TxOut},
     zcash_keys::keys::transparent::{
@@ -1780,7 +1780,7 @@ pub fn send_max_spendable_to_transparent<T: ShieldedPoolTester>(
     assert_eq!(steps[0].balance().proposed_change(), []);
     assert_eq!(
         steps[0].payment_pools(),
-        &std::collections::BTreeMap::from([(0, PoolType::TRANSPARENT)])
+        &std::collections::BTreeMap::from([(0, PoolType::LEGACY_TRANSPARENT)])
     );
     assert_matches!(
         steps[0].transaction_request().payments().get(&0),
@@ -3090,7 +3090,10 @@ pub fn insufficient_funds_counts_transparent_inputs<T: ShieldedPoolTester>(
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -4514,6 +4517,56 @@ pub fn spend_succeeds_to_t_addr_zero_change<T: ShieldedPoolTester>(
     );
 }
 
+/// Checks that a restored wallet attributes an outgoing transparent payment to
+/// the account that spent the shielded note, before and after mining.
+pub fn z_to_t_account_detection<T: ShieldedPoolTester, Dsf: DataStoreFactory>(
+    ds_factory: Dsf,
+    cache: impl TestCache,
+    recipient: TransparentAddress,
+    amount: Zatoshis,
+) where
+    Dsf::DataStore: Reset,
+{
+    let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache).build::<T>();
+    let seed = Secret::new(st.test_seed().unwrap().expose_secret().clone());
+    let account = st.get_account();
+    let birthday = account.birthday();
+    // Leave enough for the fee and a non-dust change output.
+    let value = (amount + Zatoshis::const_from_u64(COIN)).unwrap();
+    let (funding_height, _, _) = st.add_a_single_note_checking_balance(value);
+    let txid = st.spend_to(&Address::Transparent(recipient), amount);
+    let tx = st.wallet().get_transaction(txid).unwrap().unwrap();
+    let (mined_height, _) = st.generate_next_block_including(txid);
+
+    // Discard sent outputs recorded at creation. Only the funding note is
+    // known when the restored wallet first sees the full transaction.
+    st.reset();
+    let (exp_account, _) = st
+        .wallet_mut()
+        .create_account("restored", &seed, birthday, None)
+        .unwrap();
+    st.scan_cached_blocks(funding_height, 1);
+    let network = *st.network();
+    decrypt_and_store_transaction(&network, st.wallet_mut(), &tx, None).unwrap();
+
+    let pending = st.get_tx_from_history(txid).unwrap().unwrap();
+    assert_eq!(pending.account_id(), &exp_account);
+    assert_eq!(pending.sent_note_count(), 1);
+    assert_eq!(pending.mined_height(), None);
+    assert!(pending.has_change());
+
+    st.scan_cached_blocks(mined_height, 1);
+    let mined = st.get_tx_from_history(txid).unwrap().unwrap();
+    assert_eq!(mined.account_id(), &exp_account);
+    assert_eq!(mined.sent_note_count(), 1);
+    assert_eq!(mined.mined_height(), Some(mined_height));
+    assert!(mined.has_change());
+
+    let fee = mined.fee_paid().unwrap();
+    let exp_balance = (value - amount - fee).unwrap();
+    assert_eq!(st.get_total_balance(exp_account), exp_balance);
+}
+
 pub fn change_note_spends_succeed<T: ShieldedPoolTester>(
     ds_factory: impl DataStoreFactory,
     cache: impl TestCache,
@@ -5087,7 +5140,10 @@ where
 
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -5224,17 +5280,6 @@ const SHIELD_TO_POOL_NOTE_VALUE: Zatoshis = Zatoshis::const_from_u64(50_000);
 #[cfg(feature = "transparent-inputs")]
 const SHIELD_TO_POOL_LOCK_BLOCKS: u32 = 10;
 
-/// The test network with NU6.3 (Ironwood) active from the Sapling activation height.
-#[cfg(feature = "transparent-inputs")]
-fn ironwood_active_network() -> LocalNetwork {
-    let activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
-        .activation_height(NetworkUpgrade::Sapling)
-        .expect("the default test network activates Sapling");
-    TestBuilder::<(), ()>::DEFAULT_NETWORK
-        .activating_through(NetworkUpgrade::Nu6_3, activation)
-        .expect("the activation heights are in activation order")
-}
-
 /// Builds a wallet on `network` whose account holds one mined shielded note of
 /// [`SHIELD_TO_POOL_NOTE_VALUE`] in `T`'s pool and one transparent UTXO of
 /// [`SHIELD_TO_POOL_UTXO_VALUE`] at its default transparent address, as the output
@@ -5268,7 +5313,10 @@ where
     let dfvk = T::test_account_fvk(&st);
     let taddr = *st
         .wallet()
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -5813,7 +5861,10 @@ pub fn shield_transparent_to_pool_consolidates_source_addresses<T: ShieldedPoolT
     let account = st.test_account().cloned().unwrap();
     let mut next_taddrs = (0..2).map(|_| {
         *st.wallet_mut()
-            .get_next_available_address(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account.id(),
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .unwrap()
             .0
@@ -6125,7 +6176,10 @@ pub fn shield_transparent_to_pool_rejects_foreign_source<T: ShieldedPoolTester, 
         .id();
     let foreign_taddr = *st
         .wallet()
-        .get_last_generated_address_matching(other_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            other_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -6220,7 +6274,10 @@ pub fn shield_transparent_to_pool_checks_inputs_selected_after_read<T: ShieldedP
         .id();
     let foreign_taddr = *st
         .wallet()
-        .get_last_generated_address_matching(other_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            other_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -6477,7 +6534,7 @@ pub fn shield_transparent_to_pool_checks_everything_against_spent_inputs<
             .outpoint();
         let locked = crate::wallet::OutputRef::new(
             TxId::from_bytes(*outpoint_b.hash()),
-            PoolType::TRANSPARENT,
+            PoolType::LEGACY_TRANSPARENT,
             outpoint_b.n(),
         );
         crate::data_api::OutputLockStore::lock_outputs(
@@ -6647,7 +6704,10 @@ where
 
     let taddr = *st
         .wallet()
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -6729,7 +6789,7 @@ where
         .wallet()
         .get_last_generated_address_matching(
             transparent_id,
-            UnifiedAddressRequest::AllAvailableKeys,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
         )
         .unwrap()
         .unwrap()
@@ -7435,7 +7495,10 @@ where
     <DbT as WalletRead>::Error: std::fmt::Debug,
 {
     *wallet
-        .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_next_available_address(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .0
@@ -15501,7 +15564,7 @@ pub fn create_to_address_respects_recipient_expiry<T: ShieldedPoolTester>(
     let (default_addr, _) = account
         .usk()
         .to_unified_full_viewing_key()
-        .default_address(UnifiedAddressRequest::AllAvailableKeys)
+        .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
         .unwrap();
     let with_expiry = |expiry_height: Option<BlockHeight>, expiry_time: Option<u64>| {
         UnifiedAddress::from_receivers(
@@ -16162,6 +16225,44 @@ pub fn canonical_crossing_fee_follows_marginal_fee_at_target_height<Dsf: DataSto
     let reduced_proposal = propose(&mut st);
     assert!(BlockHeight::from(reduced_proposal.min_target_height()) >= reduction_height);
     assert_canonical_built!(reduced_proposal, reduced_fee);
+}
+
+/// The nullifier that [`TestState::generate_next_block`] returns is the one of the note it
+/// generates, whichever address of the account receives the note: once a block reveals that
+/// nullifier, the wallet no longer holds the note.
+pub fn generated_notes_are_spent_by_their_nullifiers<T, Dsf>(ds_factory: Dsf, cache: impl TestCache)
+where
+    T: ShieldedPoolTester,
+    Dsf: DataStoreFactory,
+{
+    /// The value of each generated note.
+    const NOTE_VALUE: Zatoshis = Zatoshis::const_from_u64(COIN);
+
+    let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache).build::<T>();
+    let account = st.test_account().expect("the test account exists").id();
+    let fvk = T::test_account_fvk(&st);
+    let outsider = T::fvk_default_address(&T::sk_to_fvk(&T::sk(&[0xf5; 32])));
+    let address_types = [
+        AddressType::DefaultExternal,
+        AddressType::DiversifiedExternal(DiversifierIndex::from(1u32)),
+        AddressType::Internal,
+    ];
+
+    for address_type in address_types {
+        let (received_height, _, nullifier) =
+            st.generate_next_block(&fvk, address_type, NOTE_VALUE);
+        st.scan_cached_blocks(received_height, 1);
+        let received = st.get_total_balance(account);
+
+        let note = (nullifier, NOTE_VALUE);
+        let (spent_height, _) =
+            st.generate_next_block_spending(&fvk, note, outsider.clone(), NOTE_VALUE);
+        st.scan_cached_blocks(spent_height, 1);
+        let remaining = st.get_total_balance(account);
+
+        assert_eq!(received, NOTE_VALUE, "{address_type:?}");
+        assert_eq!(remaining, Zatoshis::ZERO, "{address_type:?}");
+    }
 }
 
 /// A block downloaded for a height the wallet has already scanned, carrying a different hash,

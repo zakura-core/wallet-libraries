@@ -1,6 +1,11 @@
 //! Functions for initializing the various databases.
 
-use std::{borrow::BorrowMut, fmt, rc::Rc};
+use std::{
+    borrow::{Borrow, BorrowMut},
+    collections::HashSet,
+    fmt,
+    rc::Rc,
+};
 
 use rand_core::Rng;
 use regex::Regex;
@@ -12,7 +17,7 @@ use uuid::Uuid;
 
 use zcash_client_backend::data_api::{SeedRelevance, WalletRead};
 use zcash_keys::{encoding::UnifiedEncodingError, keys::AddressGenerationError};
-use zcash_protocol::{consensus, value::BalanceError};
+use zcash_protocol::{consensus, value::BalanceError, zip315};
 
 use self::migrations::verify_network_compatibility;
 
@@ -221,6 +226,10 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         SqliteClientError::UnifiedEncoding(e) => {
             WalletMigrationError::Other(Box::new(SqliteClientError::UnifiedEncoding(e)))
         }
+        e @ (SqliteClientError::UnsupportedViewingKey(_)
+        | SqliteClientError::UnsupportedViewingKeyItem(_)) => {
+            WalletMigrationError::Other(Box::new(e))
+        }
         SqliteClientError::BadAccountData(e) => WalletMigrationError::CorruptedData(e),
         #[cfg(feature = "transparent-inputs")]
         e @ SqliteClientError::UnsupportedStoredAddressScope(_) => {
@@ -255,6 +264,7 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         | SqliteClientError::KeyDerivationError(_)
         | SqliteClientError::Zip32AccountIndexOutOfRange
         | SqliteClientError::AccountCollision(_)
+        | SqliteClientError::AccountBirthdayAfterKeyBirthday { .. }
         | SqliteClientError::CacheMiss(_)
         | SqliteClientError::BackendError(_) => {
             unreachable!("we only call WalletRead methods; mutations can't occur")
@@ -406,7 +416,7 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
 // library *not* compiled with the `transparent-inputs` feature flag, and fail if any are present.
 pub fn init_wallet_db<
     C: BorrowMut<rusqlite::Connection>,
-    P: consensus::Parameters + 'static,
+    P: consensus::Parameters + zip315::Parameters + 'static,
     CL: Clock + Clone + 'static,
     R: Rng + Clone + 'static,
 >(
@@ -597,11 +607,44 @@ impl WalletMigrator {
         self
     }
 
+    /// Returns the identifiers of the migrations that [`Self::init_or_migrate`] would apply
+    /// to the given wallet database.
+    ///
+    /// The result includes the pending migrations among those given to
+    /// [`Self::with_external_migrations`]. It is empty if and only if the database has every
+    /// migration that this migrator would apply; for a database that has never been
+    /// initialized, it contains all of them. The seed has no effect on the result.
+    ///
+    /// Use this method to detect a wallet database that must be migrated before it is used,
+    /// without migrating it. A migration can be recorded in the database but unknown to this
+    /// migrator, for example because a later version of this library applied it. The result
+    /// does not report such a migration.
+    ///
+    /// This method does not write to the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletMigrationError::DbError`] if reading the database fails.
+    pub fn pending_migrations<C: Borrow<rusqlite::Connection>, P, CL, R>(
+        &self,
+        wdb: &WalletDb<C, P, CL, R>,
+    ) -> Result<HashSet<Uuid>, WalletMigrationError> {
+        let applied = applied_migrations(wdb.conn.borrow())?;
+        let external = self.external_migrations.iter().flatten().map(|m| m.id());
+
+        Ok(migrations::ALL_MIGRATION_IDS
+            .iter()
+            .copied()
+            .chain(external)
+            .filter(|id| !applied.contains(id))
+            .collect())
+    }
+
     /// Sets up the internal structure of the given wallet database to be compatible with
     /// this library version.
     pub fn init_or_migrate<
         C: BorrowMut<rusqlite::Connection>,
-        P: consensus::Parameters + 'static,
+        P: consensus::Parameters + zip315::Parameters + 'static,
         CL: Clock + Clone + 'static,
         R: Rng + Clone + 'static,
     >(
@@ -615,7 +658,7 @@ impl WalletMigrator {
     /// this library version.
     pub(crate) fn init_or_migrate_to<
         C: BorrowMut<rusqlite::Connection>,
-        P: consensus::Parameters + 'static,
+        P: consensus::Parameters + zip315::Parameters + 'static,
         CL: Clock + Clone + 'static,
         R: Rng + Clone + 'static,
     >(
@@ -633,9 +676,22 @@ impl WalletMigrator {
     }
 }
 
+/// Returns the identifiers of the migrations that the database records as applied.
+///
+/// The result is empty if the migrations table does not exist.
+fn applied_migrations(conn: &rusqlite::Connection) -> Result<HashSet<Uuid>, rusqlite::Error> {
+    if !conn.table_exists(None, MIGRATIONS_TABLE)? {
+        return Ok(HashSet::new());
+    }
+
+    conn.prepare(&format!("SELECT id FROM {MIGRATIONS_TABLE}"))?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
 fn init_wallet_db_internal<
     C: BorrowMut<rusqlite::Connection>,
-    P: consensus::Parameters + 'static,
+    P: consensus::Parameters + zip315::Parameters + 'static,
     CL: Clock + Clone + 'static,
     R: Rng + Clone + 'static,
 >(
@@ -688,6 +744,8 @@ fn init_wallet_db_internal<
                 wdb.clock.clone(),
                 wdb.rng.clone(),
                 seed.clone(),
+                #[cfg(feature = "transparent-inputs")]
+                wdb.gap_limits,
             )
             .into_iter(),
         )
@@ -798,7 +856,7 @@ pub(crate) mod testing {
     use super::WalletMigrationError;
 
     pub(crate) fn init_wallet_db<
-        P: consensus::Parameters + 'static,
+        P: consensus::Parameters + zcash_protocol::zip315::Parameters + 'static,
         CL: Clock + Clone + 'static,
         R: Rng + Clone + 'static,
     >(
@@ -811,11 +869,15 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use rand::Rng;
     use rusqlite::{self, Connection, ToSql, named_params};
+    use schemerz_rusqlite::RusqliteMigration;
     use secrecy::Secret;
 
     use tempfile::NamedTempFile;
+    use uuid::Uuid;
 
     use ::sapling::zip32::ExtendedFullViewingKey;
     use zcash_client_backend::data_api::testing::TestBuilder;
@@ -831,7 +893,7 @@ mod tests {
     use zcash_protocol::consensus::{self, BlockHeight, BranchId, Network, NetworkConstants};
     use zip32::AccountId;
 
-    use super::testing::init_wallet_db;
+    use super::{WalletMigrationError, WalletMigrator, migrations, testing::init_wallet_db};
     use crate::{
         UA_TRANSPARENT, WalletDb,
         testing::db::{TestDbFactory, test_clock, test_rng},
@@ -841,12 +903,12 @@ mod tests {
 
     #[cfg(feature = "transparent-inputs")]
     use {
-        super::WalletMigrationError,
         crate::wallet::{self, PoolType, pool_code},
         zcash_address::test_vectors,
         zcash_client_backend::data_api::{AccountBirthday, AccountSource, WalletRead, WalletWrite},
         zcash_keys::address::TransparentReceiver,
         zcash_primitives::block::BlockHash,
+        zcash_protocol::zip315::Epoch,
         zip32::DiversifierIndex,
     };
 
@@ -877,6 +939,102 @@ mod tests {
             .to_string()
     }
 
+    /// The identifier of [`ExternalMigration`].
+    const EXTERNAL_MIGRATION_ID: Uuid = Uuid::from_u128(0x5f3f1ad1_0c4c_4c0e_9d55_0c2b1b7a5a36);
+
+    /// A migration that a user of this crate applies alongside the internal migrations.
+    struct ExternalMigration;
+
+    impl schemerz::Migration<Uuid> for ExternalMigration {
+        fn id(&self) -> Uuid {
+            EXTERNAL_MIGRATION_ID
+        }
+
+        fn dependencies(&self) -> HashSet<Uuid> {
+            migrations::CURRENT_LEAF_MIGRATIONS
+                .iter()
+                .copied()
+                .collect()
+        }
+
+        fn description(&self) -> &'static str {
+            "Adds a table that is external to the wallet schema."
+        }
+    }
+
+    impl RusqliteMigration for ExternalMigration {
+        type Error = WalletMigrationError;
+
+        fn up(&self, transaction: &rusqlite::Transaction) -> Result<(), Self::Error> {
+            transaction.execute_batch("CREATE TABLE ext_test_pending (id INTEGER PRIMARY KEY)")?;
+            Ok(())
+        }
+
+        fn down(&self, _transaction: &rusqlite::Transaction) -> Result<(), Self::Error> {
+            Err(WalletMigrationError::CannotRevert(EXTERNAL_MIGRATION_ID))
+        }
+    }
+
+    fn external_migrator() -> WalletMigrator {
+        WalletMigrator::new().with_external_migrations(vec![Box::new(ExternalMigration)])
+    }
+
+    #[test]
+    fn every_migration_is_pending_before_initialization() {
+        let db_data =
+            WalletDb::for_path(":memory:", Network::TestNetwork, test_clock(), test_rng()).unwrap();
+        let exp_pending: HashSet<Uuid> = migrations::ALL_MIGRATION_IDS.iter().copied().collect();
+
+        let pending = WalletMigrator::new().pending_migrations(&db_data).unwrap();
+
+        assert_eq!(pending, exp_pending);
+        // The check creates no table, including the table that records the migrations.
+        assert_eq!(
+            describe_tables(&db_data.conn).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn pending_migrations_are_those_that_the_migrator_then_applies() {
+        let mut db_data =
+            WalletDb::for_path(":memory:", Network::TestNetwork, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new()
+            .init_or_migrate_to(&mut db_data, migrations::V_0_20_0)
+            .unwrap();
+        let applied_before = super::applied_migrations(&db_data.conn).unwrap();
+
+        let pending = WalletMigrator::new().pending_migrations(&db_data).unwrap();
+
+        WalletMigrator::new().init_or_migrate(&mut db_data).unwrap();
+        let applied_after = super::applied_migrations(&db_data.conn).unwrap();
+        let exp_pending: HashSet<Uuid> =
+            applied_after.difference(&applied_before).copied().collect();
+        assert!(!exp_pending.is_empty());
+        assert_eq!(pending, exp_pending);
+
+        let pending_after = WalletMigrator::new().pending_migrations(&db_data).unwrap();
+        assert_eq!(pending_after, HashSet::new());
+    }
+
+    #[test]
+    fn pending_migrations_include_external_migrations() {
+        let mut db_data =
+            WalletDb::for_path(":memory:", Network::TestNetwork, test_clock(), test_rng()).unwrap();
+        WalletMigrator::new().init_or_migrate(&mut db_data).unwrap();
+
+        let pending = external_migrator().pending_migrations(&db_data).unwrap();
+        assert_eq!(pending, HashSet::from([EXTERNAL_MIGRATION_ID]));
+
+        external_migrator().init_or_migrate(&mut db_data).unwrap();
+        let pending_after = external_migrator().pending_migrations(&db_data).unwrap();
+        assert_eq!(pending_after, HashSet::new());
+
+        // A migrator without the external migration does not report that the database has it.
+        let pending_internal = WalletMigrator::new().pending_migrations(&db_data).unwrap();
+        assert_eq!(pending_internal, HashSet::new());
+    }
+
     #[test]
     fn verify_schema() {
         let st = TestBuilder::new()
@@ -898,6 +1056,7 @@ mod tests {
             db::TABLE_IRONWOOD_TREE_SHARDS,
             db::TABLE_NULLIFIER_MAP,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_CROSSING_VALUES,
+            db::TABLE_ORCHARD_IRONWOOD_MIGRATION_MINTED_OUTPUTS,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_INPUTS,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_OUTPUTS,
@@ -912,6 +1071,15 @@ mod tests {
             db::TABLE_ORCHARD_TREE_CHECKPOINTS,
             db::TABLE_ORCHARD_TREE_RETAINED_CHECKPOINTS,
             db::TABLE_ORCHARD_TREE_SHARDS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_CROSSING_VALUES,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_MINTED_OUTPUTS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_INPUTS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_OUTPUTS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_SPEND_NULLIFIERS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_TRANSACTION_DEPS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATION_TRANSACTIONS,
+            db::TABLE_SAPLING_IRONWOOD_MIGRATIONS,
             db::TABLE_SAPLING_RECEIVED_NOTE_SPENDS,
             db::TABLE_SAPLING_RECEIVED_NOTES,
             db::TABLE_SAPLING_TREE_CAP,
@@ -971,6 +1139,8 @@ mod tests {
             db::INDEX_ORCHARD_RECEIVED_NOTES_ADDRESS,
             db::INDEX_ORCHARD_RECEIVED_NOTES_TX,
             db::INDEX_ORCHARD_RECEIVED_NOTES_WITNESS_SETTLED_HEIGHT,
+            db::INDEX_SAPLING_IRONWOOD_MIGRATION_TX_DUE,
+            db::INDEX_SAPLING_IRONWOOD_MIGRATIONS_ACCOUNT,
             db::INDEX_SAPLING_RNS_NOTE,
             db::INDEX_SAPLING_RNS_TX,
             db::INDEX_SAPLING_RECEIVED_NOTES_ACCOUNT,
@@ -1059,6 +1229,7 @@ mod tests {
     fn canonical_pool_migration_ddl_matches_the_migration_path() {
         let conn = Connection::open_in_memory().unwrap();
         crate::pool_migration::orchard_ironwood::init_migration_tables(&conn).unwrap();
+        crate::pool_migration::sapling_ironwood::init_migration_tables(&conn).unwrap();
 
         let expected = [
             (
@@ -1094,12 +1265,60 @@ mod tests {
                 db::TABLE_ORCHARD_IRONWOOD_MIGRATION_SPEND_NULLIFIERS,
             ),
             (
+                "orchard_ironwood_migration_minted_outputs",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_MINTED_OUTPUTS,
+            ),
+            (
                 "idx_orchard_ironwood_migration_tx_due",
                 db::INDEX_ORCHARD_IRONWOOD_MIGRATION_TX_DUE,
             ),
             (
                 "idx_orchard_ironwood_migrations_account",
                 db::INDEX_ORCHARD_IRONWOOD_MIGRATIONS_ACCOUNT,
+            ),
+            (
+                "sapling_ironwood_migrations",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATIONS,
+            ),
+            (
+                "sapling_ironwood_migration_crossing_values",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_CROSSING_VALUES,
+            ),
+            (
+                "sapling_ironwood_migration_prep_inputs",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_INPUTS,
+            ),
+            (
+                "sapling_ironwood_migration_prep_outputs",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_OUTPUTS,
+            ),
+            (
+                "sapling_ironwood_migration_prep_direct_funding",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING,
+            ),
+            (
+                "sapling_ironwood_migration_transactions",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_TRANSACTIONS,
+            ),
+            (
+                "sapling_ironwood_migration_transaction_deps",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_TRANSACTION_DEPS,
+            ),
+            (
+                "sapling_ironwood_migration_spend_nullifiers",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_SPEND_NULLIFIERS,
+            ),
+            (
+                "sapling_ironwood_migration_minted_outputs",
+                db::TABLE_SAPLING_IRONWOOD_MIGRATION_MINTED_OUTPUTS,
+            ),
+            (
+                "idx_sapling_ironwood_migration_tx_due",
+                db::INDEX_SAPLING_IRONWOOD_MIGRATION_TX_DUE,
+            ),
+            (
+                "idx_sapling_ironwood_migrations_account",
+                db::INDEX_SAPLING_IRONWOOD_MIGRATIONS_ACCOUNT,
             ),
         ];
 
@@ -1595,7 +1814,7 @@ mod tests {
                 wdb.conn.execute(
                     "INSERT INTO sent_notes (tx, output_pool, output_index, from_account, address, value)
                     VALUES (0, ?, 0, ?, ?, 0)",
-                    [pool_code(PoolType::TRANSPARENT).to_sql()?, u32::from(account).to_sql()?, taddr.to_sql()?])?;
+                    [pool_code(PoolType::LEGACY_TRANSPARENT).to_sql()?, u32::from(account).to_sql()?, taddr.to_sql()?])?;
             }
 
             Ok(())
@@ -1688,7 +1907,7 @@ mod tests {
                     &db_data.params,
                     account_id,
                     if tv.diversifier_index == 0 {
-                        UnifiedAddressRequest::AllAvailableKeys
+                        UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252)
                     } else {
                         ua_request
                     },
@@ -1722,9 +1941,7 @@ mod tests {
         use tempfile::NamedTempFile;
         use transparent::bundle::pq::{Scheme, bonsai::KeyMode};
         use zcash_client_backend::data_api::{AccountBirthday, WalletWrite};
-        use zcash_keys::keys::transparent::pq::{
-            PqKeyIndex, PqKeyOrigin, SeedPqSigner, pq_receiver,
-        };
+        use zcash_keys::keys::zip273::{self, PqKeyIndex, public_key_receiver};
         use zcash_primitives::block::BlockHash;
         use zcash_protocol::consensus::{Network, NetworkType};
         use zip32::Scope;
@@ -1799,8 +2016,8 @@ mod tests {
 
         /// The row for `index` of the account that `SEED` derives at account index 0.
         fn expected_row_at(index: u32) -> PqRow {
-            let signer = SeedPqSigner::new(SecretVec::new(SEED.to_vec())).unwrap();
-            let origin = PqKeyOrigin::zip333(
+            let signer = zip273::SeedSigner::new(SecretVec::new(SEED.to_vec())).unwrap();
+            let origin = zip273::KeyOrigin::zip333(
                 NetworkType::Test,
                 zip32::AccountId::ZERO,
                 Scope::External,
@@ -1811,7 +2028,7 @@ mod tests {
             let public_key = signer.public_key(&origin).unwrap();
             (
                 index,
-                pq_receiver(&public_key).to_bytes().to_vec(),
+                public_key_receiver(&public_key).to_bytes().to_vec(),
                 Some(public_key.as_bytes().to_vec()),
                 Some(KeyMode::Regular.to_byte()),
             )

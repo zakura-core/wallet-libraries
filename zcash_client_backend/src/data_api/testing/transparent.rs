@@ -14,7 +14,7 @@ use transparent::{
     address::{Script, TransparentAddress},
     bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
 };
-use zcash_address::unified::{PqP2shReceiver, PqScheme};
+use zcash_address::unified::{Zip273Receiver, Zip273Scheme};
 use zcash_keys::{
     address::{Address, TransparentReceiver},
     keys::{
@@ -31,12 +31,11 @@ use zcash_primitives::{
     transaction::{Transaction, TransactionData, TxVersion, fees::zip317},
 };
 use zcash_protocol::{
-    consensus::{
-        BlockHeight, BranchId, COINBASE_MATURITY_BLOCKS, NU7_DEFAULT_TX_EXPIRY_DELTA,
-        NetworkUpgrade, Parameters,
-    },
+    PoolType,
+    consensus::{BlockHeight, BranchId, COINBASE_MATURITY_BLOCKS, NetworkUpgrade, Parameters},
     local_consensus::LocalNetwork,
     value::{COIN, Zatoshis},
+    zip315::{Epoch, NU7_DEFAULT_TX_EXPIRY_DELTA},
 };
 use zip321::{Payment, TransactionRequest};
 
@@ -201,7 +200,10 @@ where
     let account_id = st.test_account().unwrap().id();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -346,7 +348,10 @@ where
     let account_id = st.test_account().unwrap().id();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -402,7 +407,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -567,7 +575,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -661,7 +672,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -752,7 +766,10 @@ where
     while taddrs.len() < 3 {
         let (ua, _) = st
             .wallet_mut()
-            .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account_id,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .expect("an address should be available within the gap limit");
         if let Some(taddr) = ua.transparent().and_then(TransparentReceiver::legacy) {
@@ -884,7 +901,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -975,7 +995,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -1147,7 +1170,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -1302,7 +1328,10 @@ where
     assert!(dust_value <= zip317::marginal_fee(st.network(), account.birthday().height() + 1));
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -1404,7 +1433,10 @@ pub fn transparent_dust_threshold_follows_marginal_fee_at_target_height<DSF>(
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -2783,7 +2815,7 @@ where
 
 /// Tests [`WalletWrite::mark_transparent_addresses_exposed`] by observing the effect on the
 /// address's exposure metadata via
-/// [`WalletRead::get_transparent_address_metadata`](crate::data_api::WalletRead::get_transparent_address_metadata).
+/// [`WalletRead::get_transparent_address_metadata`].
 pub fn mark_transparent_addresses_exposed<DSF>(dsf: DSF)
 where
     DSF: DataStoreFactory,
@@ -2796,7 +2828,10 @@ where
     let account_id = st.test_account().unwrap().id();
     let taddr = *st
         .wallet()
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -3173,7 +3208,10 @@ where
     <DbT as WalletRead>::Error: std::fmt::Debug,
 {
     *wallet
-        .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account_id,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -3607,7 +3645,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = uaddr
@@ -3773,7 +3814,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = *uaddr
@@ -3926,7 +3970,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = *uaddr
@@ -4110,7 +4157,7 @@ where
         "an unnamed address's UTXO must not be selected",
     );
 
-    let pq = PqP2shReceiver::from_parts(PqScheme::BONSAI, [3; 32]);
+    let pq = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, [3; 32]);
     let pq_receiver = TransparentReceiver::from(pq);
     let pq_only = TransparentSpendPolicy::from_receivers(NonEmpty::singleton(pq_receiver));
     let result = st.propose_transfer_with_policy(
@@ -4165,7 +4212,10 @@ where
     let account = st.test_account().cloned().unwrap();
     let uaddr = st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let taddr = *uaddr
@@ -4575,7 +4625,7 @@ where
     assert_eq!(step.balance().fee_required(), expected_fee);
     assert_eq!(
         step.balance().proposed_change(),
-        [ChangeValue::transparent(expected_change)],
+        [ChangeValue::legacy_transparent(expected_change)],
     );
     assert!(!step.balance().proposed_change()[0].is_ephemeral());
 
@@ -4730,7 +4780,7 @@ impl ConfirmationsTestCoin {
         confirmations_policy.confirmations_until_spendable(
             target_height,
             spend_purpose,
-            zcash_protocol::PoolType::Transparent,
+            PoolType::LEGACY_TRANSPARENT,
             Some(self.receiving_key_scope),
             self.mined_height,
             self.tx_trusted,
@@ -4939,7 +4989,7 @@ fn confirmations_test_policies() -> [ConfirmationsPolicy; 2] {
 /// [`ConfirmationsPolicy::confirmations_until_spendable`] to each output, from the facts of that
 /// output, for payments and for shielding.
 ///
-/// The wallet holds the coins of [`setup_confirmations_test_wallet`]. At each depth from the last
+/// The wallet holds the coins of `setup_confirmations_test_wallet`. At each depth from the last
 /// coin's block through past the untrusted requirement, under the default policy and under the
 /// same policy without the zero-confirmation shielding allowance, the test checks that each
 /// selector returns exactly the outputs that the rule permits, and that a value-targeted payment
@@ -5066,7 +5116,7 @@ where
 /// rule of [`ConfirmationsPolicy::confirmations_until_spendable`], whatever the zero-confirmation
 /// shielding allowance.
 ///
-/// The wallet holds the coins of [`setup_confirmations_test_wallet`]. At each depth from the last
+/// The wallet holds the coins of `setup_confirmations_test_wallet`. At each depth from the last
 /// coin's block through past the untrusted requirement, under the default policy and under the
 /// same policy without the zero-confirmation shielding allowance, the test checks that:
 /// - the regular transparent balance of the account in the summary reports the value of each coin
@@ -5183,7 +5233,10 @@ where
     let (mut st, account, outpoint) = setup_transparent_only_account(dsf, cache, utxo_value);
     let taddr = *st
         .wallet()
-        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account.id(),
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -5300,7 +5353,7 @@ where
         .unwrap()
         .into_iter()
         .find(|output| {
-            output.pool_type() == zcash_protocol::PoolType::Transparent
+            output.pool_type() == PoolType::LEGACY_TRANSPARENT
                 && output.output_index() == output_index
         })
         .expect("the wallet received the output")
@@ -5429,7 +5482,7 @@ where
                         policy.confirmations_until_spendable(
                             target_height,
                             spend_purpose,
-                            zcash_protocol::PoolType::Transparent,
+                            PoolType::LEGACY_TRANSPARENT,
                             Some(zip32::Scope::External),
                             Some(mined_height),
                             false,

@@ -719,6 +719,7 @@ pub(crate) mod tests {
         local_consensus::LocalNetwork,
         memo::MemoBytes,
         value::{MAX_MONEY, ZatBalance, Zatoshis, testing::arb_zatoshis},
+        zip315::Epoch,
     };
     use zcash_script::script;
     use zip32::{AccountId, DiversifierIndex};
@@ -735,11 +736,13 @@ pub(crate) mod tests {
             db::{TestDb, TestDbFactory},
         },
         wallet::{
+            attribution::tests::{pool_output_accounts, unattributed_shielded_receipts},
             chain_tip_height,
             encoding::{KeyScope, pool_code},
             get_account_ref,
             scanning::{
-                insert_queue_entries, priority_code, suggest_scan_ranges, update_chain_tip,
+                insert_queue_entries, priority_code, suggest_scan_ranges, tests::scan_queue,
+                update_chain_tip,
             },
             transparent::{
                 generate_address_range, generate_gap_addresses, issue_window,
@@ -1072,20 +1075,12 @@ pub(crate) mod tests {
         conn: &rusqlite::Connection,
         txid: TxId,
     ) -> Vec<(u32, Option<uuid::Uuid>, Option<uuid::Uuid>)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT output_index, from_account_uuid, to_account_uuid
-                 FROM v_tx_outputs
-                 WHERE txid = :txid AND output_pool = 0
-                 ORDER BY output_index",
-            )
-            .unwrap();
-        stmt.query_map(named_params! { ":txid": txid.as_ref() }, |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
+        let mut outputs = [PoolType::LEGACY_TRANSPARENT, PoolType::ZIP273_TRANSPARENT]
+            .into_iter()
+            .flat_map(|pool| pool_output_accounts(conn, txid, pool))
+            .collect::<Vec<_>>();
+        outputs.sort_by_key(|(output_index, _, _)| *output_index);
+        outputs
     }
 
     /// The transparent outputs an external-receipt consumer selects: those the wallet received
@@ -1096,11 +1091,16 @@ pub(crate) mod tests {
                 "SELECT t.txid, ro.output_index
                  FROM v_received_outputs ro
                  JOIN transactions t ON t.id_tx = ro.transaction_id
-                 WHERE ro.pool = 0 AND ro.sent_note_id IS NULL AND ro.is_change = 0
+                 WHERE ro.pool IN (:legacy_transparent, :pq_transparent)
+                 AND ro.sent_note_id IS NULL AND ro.is_change = 0
                  ORDER BY t.txid, ro.output_index",
             )
             .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        let params = named_params! {
+            ":legacy_transparent": pool_code(PoolType::LEGACY_TRANSPARENT),
+            ":pq_transparent": pool_code(PoolType::ZIP273_TRANSPARENT),
+        };
+        stmt.query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
@@ -1108,7 +1108,7 @@ pub(crate) mod tests {
 
     /// Reads the transparent outputs the wallet has recorded as received, as
     /// `(address, value, is_spent)`.
-    fn received_outputs(conn: &rusqlite::Connection) -> Vec<(String, i64, bool)> {
+    pub(crate) fn received_outputs(conn: &rusqlite::Connection) -> Vec<(String, i64, bool)> {
         let mut stmt = conn
             .prepare(
                 "SELECT tro.address, tro.value_zat,
@@ -1261,7 +1261,7 @@ pub(crate) mod tests {
         let (ua, index) = ufvk
             .find_address(
                 DiversifierIndex::from(100u32),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap();
         let late = *ua
@@ -1319,7 +1319,11 @@ pub(crate) mod tests {
             let account = st.test_account().unwrap().id();
             for _ in 0..2 {
                 st.wallet_mut()
-                    .get_address_for_index(account, index, UnifiedAddressRequest::AllAvailableKeys)
+                    .get_address_for_index(
+                        account,
+                        index,
+                        UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+                    )
                     .unwrap()
                     .unwrap();
             }
@@ -1340,7 +1344,7 @@ pub(crate) mod tests {
                     wdb.get_address_for_index(
                         account,
                         index,
-                        UnifiedAddressRequest::AllAvailableKeys,
+                        UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
                     )?;
                     assert_eq!(received_outputs(wdb.conn.0).len(), 2);
                     Err(SqliteClientError::ChainHeightUnknown)
@@ -1361,7 +1365,11 @@ pub(crate) mod tests {
             assert_eq!(stored, 0);
 
             st.wallet_mut()
-                .get_address_for_index(account, index, UnifiedAddressRequest::AllAvailableKeys)
+                .get_address_for_index(
+                    account,
+                    index,
+                    UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+                )
                 .unwrap()
                 .unwrap();
         });
@@ -1913,20 +1921,6 @@ pub(crate) mod tests {
         // Nothing the wallet needs is missing, so it asks for nothing it already holds: the only
         // request is for the transaction that funded the one paying the wallet.
         assert_eq!(enhancement_queue(conn), vec![vec![0xB0; 32]]);
-    }
-
-    /// Reads the scan queue as `(start, end, priority)`, ordered by start height.
-    fn scan_queue(conn: &rusqlite::Connection) -> Vec<(u32, u32, i64)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_range_start, block_range_end, priority
-                 FROM scan_queue ORDER BY block_range_start",
-            )
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
     }
 
     /// Involvement mined below an account's birthday lowers the birthday to the earliest height
@@ -3594,30 +3588,6 @@ pub(crate) mod tests {
         (spend_tx, mined_height, guest_ufvk)
     }
 
-    /// Reads the rows of `v_tx_outputs` for the given transaction in the given pool, as
-    /// `(output_index, from_account_uuid, to_account_uuid)`.
-    pub(crate) fn pool_output_accounts(
-        conn: &rusqlite::Connection,
-        txid: TxId,
-        pool: PoolType,
-    ) -> Vec<(u32, Option<uuid::Uuid>, Option<uuid::Uuid>)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT output_index, from_account_uuid, to_account_uuid
-                 FROM v_tx_outputs
-                 WHERE txid = :txid AND output_pool = :pool
-                 ORDER BY output_index",
-            )
-            .unwrap();
-        stmt.query_map(
-            named_params! { ":txid": txid.as_ref(), ":pool": pool_code(pool) },
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-    }
-
     /// The `(from_account_uuid, to_account_uuid)` pairs `v_tx_outputs` reports for the given
     /// transaction in the given pool.
     ///
@@ -3632,26 +3602,6 @@ pub(crate) mod tests {
             .into_iter()
             .map(|(_, from, to)| (from, to))
             .collect()
-    }
-
-    /// The shielded outputs an external-receipt consumer selects: those the wallet received for
-    /// which it holds no record of a sender, and which are not flagged as change.
-    pub(crate) fn unattributed_shielded_receipts(
-        conn: &rusqlite::Connection,
-    ) -> Vec<(Vec<u8>, u32)> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.txid, ro.output_index
-                 FROM v_received_outputs ro
-                 JOIN transactions t ON t.id_tx = ro.transaction_id
-                 WHERE ro.pool != 0 AND ro.sent_note_id IS NULL AND ro.is_change = 0
-                 ORDER BY t.txid, ro.output_index",
-            )
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
     }
 
     /// The reported case, end to end: a transaction shields a transparent account's funds into
@@ -3908,10 +3858,11 @@ pub(crate) mod tests {
             let conn = st.wallet().db().conn.unchecked_transaction().unwrap();
             conn.execute(
                 "DELETE FROM sent_notes
-                 WHERE output_pool != :transparent
+                 WHERE output_pool NOT IN (:legacy_transparent, :pq_transparent)
                  AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = :txid)",
                 named_params! {
-                    ":transparent": pool_code(PoolType::TRANSPARENT),
+                    ":legacy_transparent": pool_code(PoolType::LEGACY_TRANSPARENT),
+                    ":pq_transparent": pool_code(PoolType::ZIP273_TRANSPARENT),
                     ":txid": spend_txid.as_ref(),
                 },
             )

@@ -16,6 +16,28 @@ use zcash_protocol::{
 
 use crate::{Pczt, common::MAX_V7_SIGNATURE_COUNT};
 
+/// The consensus branch IDs that a role accepts in a PCZT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchPolicy {
+    /// Accepts only the IDs that [`BranchId::try_from`] recognizes.
+    RecognizedOnly,
+    /// Accepts every ID.
+    #[cfg(zcash_unrecognized_consensus_branch = "allow")]
+    AllowUnrecognized,
+}
+
+impl BranchPolicy {
+    /// Returns the consensus branch with the given ID, or `None` if this policy does not
+    /// accept the ID.
+    pub(crate) fn branch(self, id: u32) -> Option<BranchId> {
+        match self {
+            Self::RecognizedOnly => BranchId::try_from(id).ok(),
+            #[cfg(zcash_unrecognized_consensus_branch = "allow")]
+            Self::AllowUnrecognized => Some(BranchId::from_u32_allowing_unrecognized(id)),
+        }
+    }
+}
+
 /// Errors in the transaction-wide invariants of a PCZT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -208,10 +230,10 @@ impl Pczt {
         self.validate_v7_shielded_deltas()?;
         let transparent =
             i128::from(i64::from(self.transparent.value_balance().map_err(
-                |_| ValidationError::ValueOutOfRange(PoolType::TRANSPARENT),
+                |_| ValidationError::ValueOutOfRange(PoolType::LEGACY_TRANSPARENT),
             )?));
         let deltas = [
-            (PoolType::TRANSPARENT, transparent),
+            (PoolType::LEGACY_TRANSPARENT, transparent),
             (PoolType::SAPLING, self.sapling.value_sum),
             (PoolType::ORCHARD, signed_delta(self.orchard.value_sum)),
             (PoolType::IRONWOOD, signed_delta(self.ironwood.value_sum)),
@@ -254,12 +276,16 @@ impl Pczt {
         Ok(())
     }
 
-    pub(crate) fn validate_for_signer(&self) -> Result<(), ValidationError> {
+    pub(crate) fn validate_for_signer(
+        &self,
+        branch_policy: BranchPolicy,
+    ) -> Result<(), ValidationError> {
         self.validate()?;
         self.validate_signer_keys()?;
         if self.global.is_v7() {
-            let branch = BranchId::try_from(self.global.consensus_branch_id)
-                .map_err(|_| ValidationError::InvalidV7Header)?;
+            let branch = branch_policy
+                .branch(self.global.consensus_branch_id)
+                .ok_or(ValidationError::InvalidV7Header)?;
             if self.global.version_group_id != V7_VERSION_GROUP_ID {
                 return Err(ValidationError::InvalidV7Header);
             }
@@ -344,7 +370,7 @@ impl Pczt {
             return Err(V7HeaderError::InvalidExpiryHeight);
         }
         check_v7_signature_counts([
-            (PoolType::TRANSPARENT, self.transparent.inputs.len()),
+            (PoolType::LEGACY_TRANSPARENT, self.transparent.inputs.len()),
             (PoolType::SAPLING, self.sapling.spends.len()),
             (PoolType::ORCHARD, self.orchard.actions.len()),
             (PoolType::IRONWOOD, self.ironwood.actions.len()),
@@ -355,64 +381,30 @@ impl Pczt {
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeMap;
+    use alloc::vec;
 
     use zcash_protocol::{
         PoolType,
-        consensus::{BlockHeight, BranchId},
-        value::MAX_MONEY,
+        consensus::BlockHeight,
+        value::{MAX_MONEY, Zatoshis},
     };
 
     use super::{V7HeaderError, check_v7_pq_signature_count};
     use crate::{
         Pczt, ValidationError,
         common::MAX_V7_SIGNATURE_COUNT,
-        roles::creator::Creator,
-        transparent::{PqInput, PqOutput},
+        testing::empty_v7_pczt,
+        transparent::{
+            PqKeyOrigin,
+            testing::{pq_input, pq_output},
+        },
     };
-
-    use {crate::transparent::PqKeyOrigin, alloc::vec};
 
     #[cfg(feature = "transparent")]
     use ::transparent::bundle::pq::{Commitment, bonsai};
 
     fn v7() -> Pczt {
-        Creator::new_v7(BranchId::Nu8, BlockHeight::from_u32(0), 133)
-            .unwrap()
-            .build()
-            .unwrap()
-    }
-
-    fn pq_input() -> PqInput {
-        PqInput {
-            prevout_txid: [1; 32],
-            prevout_index: 0,
-            sequence: None,
-            required_time_lock_time: None,
-            required_height_lock_time: None,
-            input_script: None,
-            value: 0,
-            format: 0,
-            scheme: 1,
-            commitment: [2; 32],
-            body: None,
-            partial_signatures: BTreeMap::new(),
-            key_origins: BTreeMap::new(),
-            proprietary: BTreeMap::new(),
-        }
-    }
-
-    fn pq_output() -> PqOutput {
-        PqOutput {
-            value: 0,
-            format: 0,
-            scheme: 1,
-            commitment: [2; 32],
-            body: None,
-            key_origins: BTreeMap::new(),
-            user_address: None,
-            proprietary: BTreeMap::new(),
-        }
+        empty_v7_pczt(BlockHeight::from_u32(0))
     }
 
     /// A key origin whose path names the coin type `coin_type`.
@@ -435,13 +427,13 @@ mod tests {
         /// A format that no PCZT role supports.
         const UNSUPPORTED_FORMAT: u8 = 2;
         let mut pczt = v7();
-        let mut input = pq_input();
+        let mut input = pq_input(Zatoshis::ZERO, 0);
         input.format = UNSUPPORTED_FORMAT;
         input.body = Some(vec![0x51]);
         input
             .key_origins
             .insert([4; 40], key_origin(OTHER_COIN_TYPE));
-        let mut output = pq_output();
+        let mut output = pq_output(Zatoshis::ZERO);
         output.body = Some(vec![0x51]);
         output
             .key_origins

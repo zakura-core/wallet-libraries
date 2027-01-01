@@ -13,7 +13,7 @@ use transparent::bundle::pq::{
     Scheme,
     bonsai::{KeyMode, PublicKey},
 };
-use zcash_address::unified::PqP2shReceiver;
+use zcash_address::unified::Zip273Receiver;
 use zcash_client_backend::{
     data_api::{
         Account as _, OutputStatusFilter, TransactionDataRequest, TransactionStatusFilter,
@@ -25,11 +25,8 @@ use zcash_keys::{
     address::{TransparentReceiver, UnifiedAddress},
     keys::{
         AddressGenerationError, UnifiedIncomingViewingKey,
-        transparent::{
-            gap_limits::GapLimits,
-            pq::{PqKeyIndex, PqKeyOrigin, pq_receiver},
-            window::Window,
-        },
+        transparent::{gap_limits::GapLimits, window::Window},
+        zip273::{self, PqKeyIndex, public_key_receiver},
     },
 };
 use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade};
@@ -228,7 +225,7 @@ pub(crate) fn watched_receivers(
     conn: &rusqlite::Connection,
     account_id: AccountRef,
     window_size: NonZeroU32,
-) -> Result<Vec<(PqP2shReceiver, TransparentAddressMetadata)>, SqliteClientError> {
+) -> Result<Vec<(Zip273Receiver, TransparentAddressMetadata)>, SqliteClientError> {
     let incoming_only: bool = conn
         .query_row(
             "SELECT ufvk IS NULL FROM accounts WHERE id = :account_id",
@@ -401,7 +398,7 @@ pub(crate) fn history_requests<P: consensus::Parameters>(
 pub(crate) fn complete_history_request<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
-    receiver: PqP2shReceiver,
+    receiver: Zip273Receiver,
     request: TransactionsInvolvingAddress,
     checked_at: BlockHeight,
 ) -> Result<(), SqliteClientError> {
@@ -476,7 +473,7 @@ pub(crate) fn store_receivers<P: consensus::Parameters>(
     params: &P,
     account_id: AccountRef,
     start: PqKeyIndex,
-    receivers: &[PqP2shReceiver],
+    receivers: &[Zip273Receiver],
 ) -> Result<(), SqliteClientError> {
     let provisioned_end = provisioned_len(conn, account_id)?;
     if start.to_u32() > provisioned_end {
@@ -540,7 +537,7 @@ pub(crate) fn store_receivers<P: consensus::Parameters>(
             return Err(SqliteClientError::PqReceiverConflict(key_index));
         }
 
-        let address = UnifiedAddress::from_pq_p2sh_receiver(
+        let address = UnifiedAddress::from_zip273_receiver(
             #[cfg(feature = "orchard")]
             None,
             *receiver,
@@ -563,7 +560,7 @@ pub(crate) fn store_receivers<P: consensus::Parameters>(
 /// Returns the account that stores `receiver` at key index 0, if any.
 pub(crate) fn account_for_first_receiver(
     conn: &rusqlite::Connection,
-    receiver: &PqP2shReceiver,
+    receiver: &Zip273Receiver,
 ) -> Result<Option<AccountRef>, SqliteClientError> {
     let receiver_bytes = receiver.to_bytes();
     let account_id = conn
@@ -587,7 +584,7 @@ pub(crate) fn receiver_for_index(
     conn: &rusqlite::Connection,
     account: AccountUuid,
     index: PqKeyIndex,
-) -> Result<Option<PqP2shReceiver>, SqliteClientError> {
+) -> Result<Option<Zip273Receiver>, SqliteClientError> {
     let encoded: Option<Vec<u8>> = conn
         .query_row(
             "SELECT addresses.cached_pq_p2sh_receiver FROM addresses
@@ -609,7 +606,7 @@ pub(crate) fn receiver_for_index(
 pub(crate) fn address_metadata(
     conn: &rusqlite::Connection,
     account: AccountUuid,
-    receiver: &PqP2shReceiver,
+    receiver: &Zip273Receiver,
     gap_limit: NonZeroU32,
 ) -> Result<Option<TransparentAddressMetadata>, SqliteClientError> {
     let receiver = receiver.to_bytes();
@@ -655,7 +652,7 @@ pub(crate) fn register_spending_key(
     public_key: PublicKey,
     mode: KeyMode,
 ) -> Result<(), SqliteClientError> {
-    let receiver = pq_receiver(&public_key).to_bytes();
+    let receiver = public_key_receiver(&public_key).to_bytes();
     let mode_conflicts: bool = conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM addresses
@@ -707,9 +704,8 @@ pub(crate) fn provision_requested_receivers_for_seed<P: consensus::Parameters>(
     seed: &secrecy::SecretVec<u8>,
 ) -> Result<(), SqliteClientError> {
     use secrecy::ExposeSecret;
-    use zcash_keys::keys::transparent::pq::SeedPqSigner;
 
-    let Ok(signer) = SeedPqSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
+    let Ok(signer) = zip273::SeedSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
     else {
         return Ok(());
     };
@@ -771,7 +767,7 @@ pub(crate) fn provision_requested_receivers<P: consensus::Parameters>(
     gap_limits: &GapLimits,
     account_id: AccountRef,
     account_index: zip32::AccountId,
-    signer: &zcash_keys::keys::transparent::pq::SeedPqSigner,
+    signer: &zip273::SeedSigner,
 ) -> Result<(), SqliteClientError> {
     let mode = account_key_mode(conn, account_id)?;
     let derive = |index| derive_public_key(params, account_index, signer, mode, index);
@@ -797,7 +793,7 @@ pub(crate) fn provision_requested_receivers<P: consensus::Parameters>(
 
     let receivers = keys
         .iter()
-        .map(|(_, public_key)| pq_receiver(public_key))
+        .map(|(_, public_key)| public_key_receiver(public_key))
         .collect::<Vec<_>>();
     store_receivers(conn, params, account_id, *request.start(), &receivers)?;
     for (index, public_key) in keys {
@@ -841,7 +837,7 @@ fn account_key_mode(
 /// - Preconditions: None.
 /// - Inputs: `params` names the network. `account_index` is the ZIP 32 account index of the
 ///   account. `signer` holds the seed. `mode` is the key mode. `index` is the key index.
-/// - Outputs: the public key at [`PqKeyOrigin::zip333`]`(network, account_index, External,
+/// - Outputs: the public key at [`zip273::KeyOrigin::zip333`]`(network, account_index, External,
 ///   index, Scheme::BONSAI, mode)`, or [`SqliteClientError::KeyDerivationError`] if `signer`
 ///   cannot derive it.
 /// - Side effects: None.
@@ -849,11 +845,11 @@ fn account_key_mode(
 fn derive_public_key<P: consensus::Parameters>(
     params: &P,
     account_index: zip32::AccountId,
-    signer: &zcash_keys::keys::transparent::pq::SeedPqSigner,
+    signer: &zip273::SeedSigner,
     mode: KeyMode,
     index: PqKeyIndex,
 ) -> Result<PublicKey, SqliteClientError> {
-    let origin = PqKeyOrigin::zip333(
+    let origin = zip273::KeyOrigin::zip333(
         params.network_type(),
         account_index,
         zip32::Scope::External,
@@ -880,7 +876,7 @@ fn unregistered_receivers(
     conn: &rusqlite::Connection,
     account_id: AccountRef,
     last: PqKeyIndex,
-) -> Result<Vec<(PqKeyIndex, PqP2shReceiver)>, SqliteClientError> {
+) -> Result<Vec<(PqKeyIndex, Zip273Receiver)>, SqliteClientError> {
     let mut stmt = conn.prepare_cached(
         "SELECT pq_key_index, cached_pq_p2sh_receiver FROM addresses
          WHERE account_id = :account_id AND key_scope = :key_scope
@@ -929,7 +925,7 @@ fn register_stored_receiver_keys(
 ) -> Result<(), SqliteClientError> {
     for (index, receiver) in unregistered_receivers(conn, account_id, last)? {
         let public_key = derive(index)?;
-        if pq_receiver(&public_key) == receiver {
+        if public_key_receiver(&public_key) == receiver {
             register_spending_key(conn, account_id, index, public_key, mode)?;
         } else {
             tracing::warn!(
@@ -954,7 +950,7 @@ fn register_stored_receiver_keys(
 /// - `account`: the account.
 ///
 /// Outputs: one entry for each external receiver of the account with a registered public key.
-/// Each entry holds the public key and the origin [`PqKeyOrigin::zip333`]`(network,
+/// Each entry holds the public key and the origin [`zip273::KeyOrigin::zip333`]`(network,
 /// zip32_account, External, index, Scheme::BONSAI, mode)`. In that origin:
 /// - `zip32_account` is the ZIP 32 account index of the account;
 /// - `index` is the key index of the receiver;
@@ -975,7 +971,7 @@ pub(crate) fn spending_key_origins(
     conn: &rusqlite::Connection,
     network: NetworkType,
     account: AccountUuid,
-) -> Result<Vec<(PublicKey, PqKeyOrigin)>, SqliteClientError> {
+) -> Result<Vec<(PublicKey, zip273::KeyOrigin)>, SqliteClientError> {
     // The left join yields a row for an account without registered keys, so the query
     // distinguishes an unknown account from an account without registered keys.
     let mut stmt = conn.prepare_cached(
@@ -1029,7 +1025,7 @@ pub(crate) fn spending_key_origins(
                 .and_then(|bytes| PublicKey::from_bytes(&bytes).ok())
                 .ok_or_else(invalid)?;
             let mode = mode.and_then(KeyMode::from_byte).ok_or_else(invalid)?;
-            let origin = PqKeyOrigin::zip333(
+            let origin = zip273::KeyOrigin::zip333(
                 network,
                 zip32_account,
                 zip32::Scope::External,
@@ -1065,10 +1061,9 @@ pub(crate) fn provision_new_account<P: consensus::Parameters>(
     account_index: zip32::AccountId,
 ) -> Result<(), SqliteClientError> {
     use secrecy::ExposeSecret;
-    use zcash_keys::keys::transparent::pq::SeedPqSigner;
 
-    let signer =
-        SeedPqSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone())).map_err(|_| {
+    let signer = zip273::SeedSigner::new(secrecy::SecretVec::new(seed.expose_secret().clone()))
+        .map_err(|_| {
             SqliteClientError::BadAccountData(
                 "Seed must be between 32 and 252 bytes in length.".to_owned(),
             )
@@ -1079,7 +1074,7 @@ pub(crate) fn provision_new_account<P: consensus::Parameters>(
 /// Returns the wallet account that stores `receiver`, if any.
 pub(crate) fn account_for_receiver(
     conn: &rusqlite::Connection,
-    receiver: &PqP2shReceiver,
+    receiver: &Zip273Receiver,
 ) -> Result<Option<AccountUuid>, SqliteClientError> {
     let receiver_bytes = receiver.to_bytes();
     Ok(conn
@@ -1112,7 +1107,7 @@ pub(crate) fn store_uivk_receivers<P: consensus::Parameters>(
     account_id: AccountRef,
     uivk: &UnifiedIncomingViewingKey,
 ) -> Result<(), SqliteClientError> {
-    match uivk.pq_p2sh() {
+    match uivk.zip273() {
         Some(list) => {
             let receivers = list.receivers().collect::<Vec<_>>();
             store_receivers(conn, params, account_id, PqKeyIndex::ZERO, &receivers)
@@ -1127,7 +1122,8 @@ pub(crate) fn store_uivk_receivers<P: consensus::Parameters>(
 /// The issue window is [`Window::compute`] applied to the key indices of the account in
 /// [`KeyScope::PqExternal`] whose receivers have received a settled payment, that is, a payment
 /// with [`SETTLEMENT_DEPTH`] confirmations at the chain tip. Its size is
-/// [`GapLimits::pq_external`].
+/// [`GapLimits::pq_external`]. The receiver that the default address of the account holds counts as
+/// issued.
 ///
 /// Preconditions: None.
 ///
@@ -1168,6 +1164,17 @@ pub(crate) fn issue_address<P: consensus::Parameters>(
     let chain_tip = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
     let window = issue_window(conn, gap_limits, account_id, chain_tip)?;
 
+    // The default address holds the receiver at its index, also if the wallet exposed the address
+    // before the viewing key gained its post-quantum list.
+    let default_key_index = account
+        .uivk()
+        .default_address(zcash_keys::keys::UnifiedAddressRequest::AllAvailableKeys(
+            zcash_protocol::zip315::Epoch::Zip252,
+        ))
+        .ok()
+        .filter(|(address, _)| address.has_zip273())
+        .and_then(|(_, index)| u32::try_from(index).ok());
+
     let mut stmt_candidate = conn.prepare_cached(
         "SELECT a.id, a.pq_key_index, a.cached_pq_p2sh_receiver
          FROM addresses a
@@ -1175,6 +1182,7 @@ pub(crate) fn issue_address<P: consensus::Parameters>(
          AND a.key_scope = :key_scope
          AND a.pq_key_index BETWEEN :first AND :last
          AND a.exposed_at_height IS NULL
+         AND a.pq_key_index IS NOT :default_key_index
          AND NOT EXISTS (
              SELECT 1 FROM addresses ext
              WHERE ext.account_id = a.account_id
@@ -1197,6 +1205,7 @@ pub(crate) fn issue_address<P: consensus::Parameters>(
                 ":account_id": account_id.0,
                 ":key_scope": KeyScope::PqExternal.encode(),
                 ":external_key_scope": KeyScope::EXTERNAL.encode(),
+                ":default_key_index": default_key_index,
                 ":pq_p2sh_flag": ReceiverFlags::PQ_P2SH.bits(),
                 ":first": window.start().to_u32(),
                 ":last": window.last().to_u32(),
@@ -1266,10 +1275,10 @@ fn issue_window(
 fn pq_only_address(
     account: &Account,
     key_index: PqKeyIndex,
-    receiver: PqP2shReceiver,
+    receiver: Zip273Receiver,
 ) -> UnifiedAddress {
     let uivk = account.uivk();
-    let listed_receiver = uivk.pq_p2sh().and_then(|list| {
+    let listed_receiver = uivk.zip273().and_then(|list| {
         let index = usize::try_from(key_index.to_u32()).ok()?;
         list.get(index)
     });
@@ -1278,7 +1287,7 @@ fn pq_only_address(
     } else {
         (None, None)
     };
-    UnifiedAddress::from_pq_p2sh_receiver(
+    UnifiedAddress::from_zip273_receiver(
         #[cfg(feature = "orchard")]
         None,
         receiver,
@@ -1366,14 +1375,14 @@ pub(crate) fn expose_stored_address<P: consensus::Parameters>(
 
 /// Decodes a stored post-quantum P2SH receiver, or returns [`SqliteClientError::CorruptedData`]
 /// if `bytes` does not have the length of one.
-pub(super) fn decode_receiver(bytes: &[u8]) -> Result<PqP2shReceiver, SqliteClientError> {
+pub(super) fn decode_receiver(bytes: &[u8]) -> Result<Zip273Receiver, SqliteClientError> {
     let len = bytes.len();
     let bytes = bytes.try_into().map_err(|_| {
         SqliteClientError::CorruptedData(format!(
             "Invalid post-quantum P2SH receiver length: {len}"
         ))
     })?;
-    Ok(PqP2shReceiver::from_bytes(bytes))
+    Ok(Zip273Receiver::from_bytes(bytes))
 }
 
 #[cfg(test)]
@@ -1388,14 +1397,18 @@ mod tests {
         bundle::{
             Authorized as TransparentAuthorized, Bundle as TransparentBundle, OutPoint, TxIn,
             TxOut,
-            pq::{self, bonsai::PublicKey},
+            pq::{
+                self,
+                bonsai::{PUBLIC_KEY_BYTES, PublicKey},
+            },
             testing::arb_outpoint,
         },
     };
     use zcash_address::unified::{
-        Address as AddressContainer, Container as _, Encoding as _, Ivk, MetadataItem,
-        PqP2shReceiver, PqP2shReceivers, PqScheme, Receiver, Revision, Typecode, Uitem, Uivk,
-        testing::{arb_pq_p2sh_receiver, arb_pq_p2sh_receivers},
+        Address as AddressContainer, Container as _, Encoding as _, Fvk, Ivk, MetadataItem,
+        Receiver, Revision, Typecode, Ufvk, Uitem, Uivk, Zip273Fvk, Zip273IndexMapping,
+        Zip273IndexRecord, Zip273Receiver, Zip273Receivers, Zip273Scheme, Zip273ScriptPattern,
+        testing::{arb_zip273_receiver, arb_zip273_receivers},
     };
     use zcash_client_backend::{
         data_api::{
@@ -1419,11 +1432,10 @@ mod tests {
         address::{Address, TransparentReceiver, UnifiedAddress},
         keys::{
             AddressGenerationError, ReceiverRequirement, ReceiverRequirements,
-            UnifiedAddressRequest, UnifiedIncomingViewingKey, UnifiedSpendingKey,
-            transparent::{
-                pq::{PqKeyIndex, receiver_output},
-                window::SETTLEMENT_DEPTH,
-            },
+            UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey,
+            UnifiedSpendingKey,
+            transparent::window::SETTLEMENT_DEPTH,
+            zip273::{self, PqKeyIndex, receiver_output},
         },
     };
     use zcash_primitives::{
@@ -1431,13 +1443,11 @@ mod tests {
         transaction::{Transaction, TransactionData, TxVersion, fees::zip317},
     };
     use zcash_protocol::{
-        PoolType, TxId,
-        consensus::{
-            BlockHeight, BranchId, Network, NetworkUpgrade, Parameters as _,
-            default_tx_expiry_delta,
-        },
+        PoolType, TransparentPool, TxId,
+        consensus::{BlockHeight, BranchId, Network, NetworkUpgrade, Parameters as _},
         local_consensus::LocalNetwork,
         value::{MAX_MONEY, ZatBalance, Zatoshis, testing::arb_zatoshis},
+        zip315::{Epoch, default_tx_expiry_delta},
     };
     use zip32::DiversifierIndex;
 
@@ -1450,7 +1460,7 @@ mod tests {
         },
         wallet::{
             KeyScope, ViewingKey, add_account,
-            encoding::{TransparentCoinKind, encode_diversifier_index_be},
+            encoding::{coin_kind_code, encode_diversifier_index_be},
             transparent::get_wallet_transparent_output,
         },
     };
@@ -1459,25 +1469,29 @@ mod tests {
     use {
         secrecy::{ExposeSecret, SecretVec},
         transparent::bundle::pq::{Scheme, bonsai::KeyMode},
-        zcash_keys::keys::transparent::pq::{PqKeyOrigin, SeedPqSigner, pq_receiver},
+        zcash_keys::keys::zip273::public_key_receiver,
         zip32::Scope,
     };
 
     #[cfg(feature = "pq-transparent-tests")]
     use {
-        crate::testing::db::{test_clock, test_rng},
+        crate::{
+            testing::db::{test_clock, test_rng},
+            wallet::encoding::pool_code,
+        },
         core::convert::Infallible,
         sapling::prover::mock::{MockOutputProver, MockSpendProver},
         std::num::NonZeroU32,
         zcash_client_backend::{
             data_api::{
                 MaxSpendMode, OutputLockStore,
-                error::Error,
+                error::{Error, LockError},
                 wallet::{
                     SpendingKeys, create_proposed_transactions,
                     input_selection::{
                         GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
                     },
+                    unlock_proposal_inputs,
                 },
             },
             fees::{DustOutputPolicy, TransparentChangePolicy, zip317::SingleOutputChangeStrategy},
@@ -1485,7 +1499,6 @@ mod tests {
             proto::proposal,
             wallet::{LockOwner, OutputRef, OvkPolicy},
         },
-        zcash_keys::keys::transparent::pq::PqSignError,
         zcash_primitives::transaction::fees::{
             transparent::{
                 InputSize, InputView,
@@ -1509,7 +1522,10 @@ mod tests {
     #[cfg(all(feature = "pq-transparent-tests", feature = "pczt-tests"))]
     use {
         pczt::roles::{signer::Signer, updater::Updater},
-        zcash_client_backend::data_api::wallet::extract_and_store_transaction_from_pczt,
+        zcash_client_backend::{
+            data_api::wallet::extract_and_store_transaction_from_pczt,
+            fees::{ChangeValue, TransactionBalance},
+        },
         zcash_protocol::constants::V7_TX_VERSION,
     };
 
@@ -1518,8 +1534,8 @@ mod tests {
     /// The sequence number of an input that does not use a relative lock time.
     const FINAL_SEQUENCE: u32 = u32::MAX;
 
-    fn receiver(byte: u8) -> PqP2shReceiver {
-        PqP2shReceiver::from_parts(PqScheme::BONSAI, [byte; 32])
+    fn receiver(byte: u8) -> Zip273Receiver {
+        Zip273Receiver::from_parts(Zip273Scheme::BONSAI, [byte; 32])
     }
 
     fn index(i: u32) -> PqKeyIndex {
@@ -1596,7 +1612,7 @@ mod tests {
             .unwrap()
     }
 
-    fn stored_receivers(st: &TestStateT, account_id: AccountUuid) -> Vec<PqP2shReceiver> {
+    fn stored_receivers(st: &TestStateT, account_id: AccountUuid) -> Vec<Zip273Receiver> {
         let conn = &st.wallet().db().conn;
         let mut stmt = conn
             .prepare(
@@ -1615,7 +1631,7 @@ mod tests {
             |row| row.get::<_, Vec<u8>>(0),
         )
         .unwrap()
-        .map(|bytes| PqP2shReceiver::from_bytes(bytes.unwrap().try_into().unwrap()))
+        .map(|bytes| Zip273Receiver::from_bytes(bytes.unwrap().try_into().unwrap()))
         .collect()
     }
 
@@ -1637,7 +1653,7 @@ mod tests {
                         purpose: AccountPurpose::ViewOnly,
                         key_source: None,
                     },
-                    ViewingKey::Incoming(Box::new(uivk)),
+                    ViewingKey::incoming(uivk)?,
                     &birthday,
                     &GapLimits::default(),
                 )
@@ -1657,19 +1673,66 @@ mod tests {
             .unwrap()
             .to_unified_full_viewing_key()
             .to_unified_incoming_viewing_key()
+            .unwrap()
     }
 
     /// A UIVK whose only item is the post-quantum list `receivers`. Under ZIP 273, a key that
     /// carries the list holds no Sapling or transparent item.
-    fn pq_only_uivk(st: &TestStateT, receivers: &[PqP2shReceiver]) -> UnifiedIncomingViewingKey {
-        let list = PqP2shReceivers::from_receivers(receivers).unwrap();
+    fn pq_only_uivk(st: &TestStateT, receivers: &[Zip273Receiver]) -> UnifiedIncomingViewingKey {
+        let list = Zip273Receivers::from_receivers(receivers).unwrap();
         let container =
-            Uivk::try_from_items(Revision::R2, vec![Uitem::Data(Ivk::PqP2sh(list))]).unwrap();
+            Uivk::try_from_items(Revision::R2, vec![Uitem::Data(Ivk::Zip273(list))]).unwrap();
         UnifiedIncomingViewingKey::decode(
             st.network(),
             &container.encode(&st.network().network_type()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_ufvk_identifies_the_account_that_stores_the_receiver_authorized_at_index_0() {
+        const KEY_A: [u8; PUBLIC_KEY_BYTES] = [1; PUBLIC_KEY_BYTES];
+        const KEY_B: [u8; PUBLIC_KEY_BYTES] = [2; PUBLIC_KEY_BYTES];
+
+        let mut st = setup();
+        let receiver_a = zip273::public_key_receiver(&PublicKey::from_array(KEY_A));
+        let uivk = pq_only_uivk(&st, &[receiver_a]);
+        let account = import_uivk_account(&mut st, uivk);
+        let find = |keys: [[u8; PUBLIC_KEY_BYTES]; 2], position_at_0: Option<u32>| {
+            let item = Zip273Fvk::from_parts(
+                Zip273Scheme::BONSAI,
+                Zip273ScriptPattern::SINGLE_KEY,
+                2,
+                &keys.concat(),
+            )
+            .unwrap();
+            let records = position_at_0
+                .map(|position| Zip273IndexRecord::from_parts(0, position).unwrap())
+                .into_iter()
+                .collect::<Vec<_>>();
+            let container = Ufvk::try_from_items(
+                Revision::R2,
+                vec![
+                    Uitem::Data(Fvk::Zip273(item)),
+                    Uitem::Metadata(MetadataItem::Zip273IndexMapping(
+                        Zip273IndexMapping::from_records(&records).unwrap(),
+                    )),
+                ],
+            )
+            .unwrap();
+            let ufvk = UnifiedFullViewingKey::parse(&container).unwrap();
+            st.wallet()
+                .get_account_for_ufvk(&ufvk)
+                .unwrap()
+                .map(|found| found.id())
+        };
+
+        assert_eq!(find([KEY_A, KEY_B], Some(0)), Some(account));
+        assert_eq!(find([KEY_B, KEY_A], Some(1)), Some(account));
+        // The key authorizes the other receiver at index 0.
+        assert_eq!(find([KEY_A, KEY_B], Some(1)), None);
+        // The key authorizes no address.
+        assert_eq!(find([KEY_A, KEY_B], None), None);
     }
 
     /// Imports a view-only account that stores no post-quantum receiver.
@@ -1702,8 +1765,8 @@ mod tests {
     fn key_index_zero_receiver_or(
         st: &TestStateT,
         account_id: AccountUuid,
-        receiver: PqP2shReceiver,
-    ) -> PqP2shReceiver {
+        receiver: Zip273Receiver,
+    ) -> Zip273Receiver {
         st.wallet()
             .get_pq_receiver_for_index(account_id, PqKeyIndex::ZERO)
             .unwrap()
@@ -1721,8 +1784,8 @@ mod tests {
     fn from_key_index_zero_receiver(
         st: &TestStateT,
         account_id: AccountUuid,
-        receivers: &[PqP2shReceiver],
-    ) -> Vec<PqP2shReceiver> {
+        receivers: &[Zip273Receiver],
+    ) -> Vec<Zip273Receiver> {
         let first = key_index_zero_receiver_or(st, account_id, receivers[0]);
         core::iter::once(first)
             .chain(receivers[1..].iter().copied())
@@ -1817,7 +1880,7 @@ mod tests {
     /// - Preconditions: `st` holds a test seed.
     /// - Inputs: `st` holds the wallet and the test seed, `account_index` is the ZIP 32 account
     ///   index of the account that the test seed derives, and `key_index` is the key index.
-    /// - Outputs: the public key that [`SeedPqSigner`] derives from the test seed.
+    /// - Outputs: the public key that [`zip273::SeedSigner`] derives from the test seed.
     /// - Side effects: none.
     ///
     /// [ZIP 333]: https://zips.z.cash/zip-0333
@@ -1827,11 +1890,11 @@ mod tests {
         account_index: zip32::AccountId,
         key_index: PqKeyIndex,
     ) -> PublicKey {
-        let signer = SeedPqSigner::new(SecretVec::new(
+        let signer = zip273::SeedSigner::new(SecretVec::new(
             st.test_seed().unwrap().expose_secret().clone(),
         ))
         .unwrap();
-        let origin = PqKeyOrigin::zip333(
+        let origin = zip273::KeyOrigin::zip333(
             st.network().network_type(),
             account_index,
             Scope::External,
@@ -1905,7 +1968,7 @@ mod tests {
             named_params![
                 ":tx_id": tx_id,
                 ":account_id": account_ref,
-                ":coin_kind": TransparentCoinKind::PqP2sh.encode(),
+                ":coin_kind": coin_kind_code(TransparentPool::Zip273),
                 ":receiver": receiver,
                 ":address_id": row_id,
             ],
@@ -2146,7 +2209,7 @@ mod tests {
         assert_eq!(exposure_height(&st, account, KeyScope::PqExternal, 1), None);
         assert_eq!(st.wallet().pq_p2sh_receiver_request(account).unwrap(), None);
         assert_matches!(
-            st.wallet_mut().get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+            st.wallet_mut().get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
         );
     }
@@ -2163,16 +2226,16 @@ mod tests {
             .get_address_for_index(
                 account,
                 DiversifierIndex::from(1u32),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap();
-        assert_eq!(address.pq_p2sh(), Some(&receiver(1)));
+        assert_eq!(address.zip273(), Some(&receiver(1)));
         let exposure = exposure_height(&st, account, KeyScope::EXTERNAL, 1);
         assert!(exposure.is_some());
         assert_eq!(exposure_height(&st, account, KeyScope::PqExternal, 1), None);
         assert_matches!(
-            st.wallet_mut().get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+            st.wallet_mut().get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
         );
     }
@@ -2200,7 +2263,7 @@ mod tests {
             .get_address_for_index(
                 account,
                 DiversifierIndex::from(1u32),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap();
@@ -2217,7 +2280,7 @@ mod tests {
     fn orchard_uivk(
         st: &TestStateT,
         seed_byte: u8,
-        receivers: Option<&[PqP2shReceiver]>,
+        receivers: Option<&[Zip273Receiver]>,
     ) -> UnifiedIncomingViewingKey {
         let orchard_ivk =
             UnifiedSpendingKey::from_seed(st.network(), &[seed_byte; 32], zip32::AccountId::ZERO)
@@ -2237,7 +2300,7 @@ mod tests {
         );
         match receivers {
             Some(receivers) => uivk
-                .with_pq_p2sh_receivers(PqP2shReceivers::from_receivers(receivers).unwrap())
+                .with_zip273_receivers(Zip273Receivers::from_receivers(receivers).unwrap(), None)
                 .unwrap(),
             None => uivk,
         }
@@ -2261,8 +2324,8 @@ mod tests {
     }
 
     /// Lists of receivers, as a UIVK carries them, in which no receiver occurs twice.
-    fn arb_distinct_pq_p2sh_receivers() -> impl Strategy<Value = Vec<PqP2shReceiver>> {
-        arb_pq_p2sh_receivers()
+    fn arb_distinct_pq_p2sh_receivers() -> impl Strategy<Value = Vec<Zip273Receiver>> {
+        arb_zip273_receivers()
             .prop_map(|list| list.receivers().collect::<Vec<_>>())
             .prop_filter("the receivers are distinct", |list| {
                 let encodings = list.iter().map(|receiver| receiver.to_bytes());
@@ -2273,7 +2336,7 @@ mod tests {
     /// Two lists that hold the same receiver at key index 0, and different receivers at key
     /// index 1.
     fn arb_list_and_changed_list()
-    -> impl Strategy<Value = (Vec<PqP2shReceiver>, Vec<PqP2shReceiver>)> {
+    -> impl Strategy<Value = (Vec<Zip273Receiver>, Vec<Zip273Receiver>)> {
         const MIN_RECEIVERS: usize = 3;
         arb_distinct_pq_p2sh_receivers()
             .prop_filter("the list holds enough receivers", |list| {
@@ -2332,7 +2395,7 @@ mod tests {
         );
         assert_eq!(stored_receivers(&st, account), vec![receiver(0)]);
         let stored_uivk = st.wallet().get_account(account).unwrap().unwrap().uivk();
-        assert_eq!(stored_uivk.pq_p2sh(), None);
+        assert_eq!(stored_uivk.zip273(), None);
 
         // A UIVK whose list differs from the list of the account's UIVK does not subsume it.
         let uivk = orchard_uivk(&st, 6, Some(&[receiver(1)]));
@@ -2351,7 +2414,7 @@ mod tests {
         let account = account_without_pq_receivers(&mut st);
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqReceiversNotProvisioned(range))
                 if range == (index(0)..=index(0))
         );
@@ -2369,16 +2432,16 @@ mod tests {
 
         let (ua, j) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(ua.pq_p2sh(), Some(&zero));
+        assert_eq!(ua.zip273(), Some(&zero));
         assert_eq!(j, DiversifierIndex::from(index(0).to_u32()));
         assert!(exposure_height(&st, account, KeyScope::PqExternal, 0).is_some());
 
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
         );
     }
@@ -2398,7 +2461,7 @@ mod tests {
         (include_change, include_standalone): (bool, bool),
     ) -> (
         HashMap<TransparentAddress, TransparentAddressMetadata>,
-        HashMap<PqP2shReceiver, TransparentAddressMetadata>,
+        HashMap<Zip273Receiver, TransparentAddressMetadata>,
     ) {
         let mut legacy = HashMap::new();
         let mut pq = HashMap::new();
@@ -2411,7 +2474,7 @@ mod tests {
                 TransparentReceiver::Legacy(address) => {
                     legacy.insert(address, metadata);
                 }
-                TransparentReceiver::PqP2sh(receiver) => {
+                TransparentReceiver::Zip273(receiver) => {
                     pq.insert(receiver, metadata);
                 }
             }
@@ -2440,7 +2503,7 @@ mod tests {
         }
 
         st.wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         let chain_tip = st.wallet().chain_height().unwrap().unwrap();
@@ -2498,7 +2561,7 @@ mod tests {
             assert_eq!(exposure_height(&st, account, KeyScope::PqExternal, 0), None);
             assert_matches!(
                 st.wallet_mut()
-                    .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                    .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
                 Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
             );
         }
@@ -2520,11 +2583,14 @@ mod tests {
             .unwrap();
         let (address, index) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(index, DiversifierIndex::from(1u32));
-        assert_eq!(address.pq_p2sh(), Some(&receiver(1)));
+        assert_eq!(address.zip273(), Some(&receiver(1)));
     }
 
     #[test]
@@ -2537,7 +2603,7 @@ mod tests {
             .unwrap();
         let request = UnifiedAddressRequest::Custom(
             ReceiverRequirements::ORCHARD
-                .with_pq_p2sh(ReceiverRequirement::Require)
+                .with_zip273(ReceiverRequirement::Require)
                 .unwrap(),
         );
         assert_matches!(
@@ -2565,7 +2631,7 @@ mod tests {
                 ReceiverRequirement::Omit,
             )
             .unwrap()
-            .with_pq_p2sh(ReceiverRequirement::Require)
+            .with_zip273(ReceiverRequirement::Require)
             .unwrap(),
         );
         let (ua, j) = st
@@ -2573,7 +2639,7 @@ mod tests {
             .get_next_available_address(account, request)
             .unwrap()
             .unwrap();
-        assert_eq!(ua.pq_p2sh(), Some(&zero));
+        assert_eq!(ua.zip273(), Some(&zero));
         assert!(!ua.has_orchard());
         assert_eq!(j, DiversifierIndex::from(index(0).to_u32()));
         assert!(exposure_height(&st, account, KeyScope::PqExternal, 0).is_some());
@@ -2586,7 +2652,7 @@ mod tests {
         let zero = key_index_zero_receiver_or(&st, account, receiver(0));
         assert_eq!(
             st.wallet()
-                .get_last_generated_address_matching(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+                .get_last_generated_address_matching(account, UnifiedAddressRequest::ZIP273_ONLY)
                 .unwrap(),
             None
         );
@@ -2596,12 +2662,12 @@ mod tests {
             .unwrap();
         let (issued, _) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         assert_eq!(
             st.wallet()
-                .get_last_generated_address_matching(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+                .get_last_generated_address_matching(account, UnifiedAddressRequest::ZIP273_ONLY)
                 .unwrap(),
             Some(issued)
         );
@@ -2612,11 +2678,11 @@ mod tests {
         let mut st = setup();
         let expiry_height = BlockHeight::from_u32(1_000_000);
         let expiry_time = 2_000_000_000;
-        let list = PqP2shReceivers::from_receivers(&[receiver(0), receiver(1)]).unwrap();
+        let list = Zip273Receivers::from_receivers(&[receiver(0), receiver(1)]).unwrap();
         let container = Uivk::try_from_items(
             Revision::R2,
             vec![
-                Uitem::Data(Ivk::PqP2sh(list)),
+                Uitem::Data(Ivk::Zip273(list)),
                 Uitem::Metadata(MetadataItem::ExpiryHeight(expiry_height.into())),
                 Uitem::Metadata(MetadataItem::ExpiryTime(expiry_time)),
             ],
@@ -2634,7 +2700,7 @@ mod tests {
             .store_pq_p2sh_receivers(account, index(1), &[receiver(1), receiver(2)])
             .unwrap();
 
-        let request = UnifiedAddressRequest::PQ_P2SH_ONLY;
+        let request = UnifiedAddressRequest::ZIP273_ONLY;
         for (i, expected_expiry) in [
             (1, (Some(expiry_height), Some(expiry_time))),
             (2, (None, None)),
@@ -2652,7 +2718,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(j, DiversifierIndex::from(u32::from(i)));
-            assert_eq!(issued.pq_p2sh(), Some(&receiver(i)));
+            assert_eq!(issued.zip273(), Some(&receiver(i)));
             assert_eq!(
                 (issued.expiry_height(), issued.expiry_time()),
                 expected_expiry
@@ -2663,7 +2729,77 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(looked_up.encode(st.network()), issued.encode(st.network()));
+
+            // The receiver at index 2 is not in the UIVK, so the wallet cannot derive this address
+            // from the UIVK.
+            let height = st.wallet().chain_height().unwrap().unwrap();
+            let last_at_tip = st
+                .wallet()
+                .get_last_generated_address(account, height)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                last_at_tip.encode(st.network()),
+                issued.encode(st.network())
+            );
         }
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn when_a_post_quantum_key_gains_an_orchard_item_the_last_address_has_an_orchard_receiver() {
+        let mut st = setup();
+        let receivers = [receiver(0), receiver(1)];
+        let pq_only = pq_only_uivk(&st, &receivers);
+        let account = import_uivk_account(&mut st, pq_only);
+        let with_orchard = orchard_uivk(&st, 5, Some(&receivers));
+
+        let upgraded = import_uivk_account(&mut st, with_orchard);
+
+        let height = st.wallet().chain_height().unwrap().unwrap();
+        let default_address = st.wallet().get_default_address(account, height).unwrap();
+        assert_eq!(upgraded, account);
+        assert_matches!(
+            &default_address,
+            Some(Address::Unified(ua)) if ua.has_orchard() && ua.has_zip273()
+        );
+        assert_eq!(
+            st.wallet()
+                .get_last_generated_address(account, height)
+                .unwrap(),
+            default_address
+        );
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn when_a_key_gains_a_post_quantum_list_the_wallet_does_not_issue_the_default_receiver_again() {
+        let mut st = setup();
+        let without_list = orchard_uivk(&st, 5, None);
+        let with_list = orchard_uivk(&st, 5, Some(&[receiver(0)]));
+        let account = import_uivk_account(&mut st, without_list);
+        let upgraded = import_uivk_account(&mut st, with_list);
+        let height = st.wallet().chain_height().unwrap().unwrap();
+
+        let default_address = st.wallet().get_default_address(account, height).unwrap();
+        let last_generated = st
+            .wallet()
+            .get_last_generated_address(account, height)
+            .unwrap();
+        let issued = st
+            .wallet_mut()
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY);
+
+        assert_eq!(account, upgraded);
+        assert_matches!(
+            &default_address,
+            Some(Address::Unified(ua)) if ua.zip273() == Some(&receiver(0))
+        );
+        assert_eq!(last_generated, default_address);
+        assert_matches!(
+            issued,
+            Err(SqliteClientError::PqWindowFull(indices)) if indices == (index(0)..=index(0))
+        );
     }
 
     #[test]
@@ -2675,11 +2811,11 @@ mod tests {
             .store_pq_p2sh_receivers(account, index(0), &[zero])
             .unwrap();
         st.wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap();
         let both = UnifiedAddressRequest::Custom(
             ReceiverRequirements::ORCHARD
-                .with_pq_p2sh(ReceiverRequirement::Require)
+                .with_zip273(ReceiverRequirement::Require)
                 .unwrap(),
         );
         assert_eq!(
@@ -2702,23 +2838,23 @@ mod tests {
             listed
                 .iter()
                 .any(|info| matches!(info.address(), Address::Unified(ua)
-            if ua.has_orchard() && ua.pq_p2sh() == Some(&receiver(0))))
+            if ua.has_orchard() && ua.zip273() == Some(&receiver(0))))
         );
         assert!(
             !listed
                 .iter()
                 .any(|info| matches!(info.address(), Address::Unified(ua)
-            if !ua.has_orchard() && ua.pq_p2sh() == Some(&receiver(0))))
+            if !ua.has_orchard() && ua.zip273() == Some(&receiver(0))))
         );
         assert_eq!(
             st.wallet()
-                .get_last_generated_address_matching(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+                .get_last_generated_address_matching(account, UnifiedAddressRequest::ZIP273_ONLY)
                 .unwrap(),
             None
         );
         let both = UnifiedAddressRequest::Custom(
             ReceiverRequirements::ORCHARD
-                .with_pq_p2sh(ReceiverRequirement::Require)
+                .with_zip273(ReceiverRequirement::Require)
                 .unwrap(),
         );
         assert!(
@@ -2751,7 +2887,7 @@ mod tests {
             .unwrap();
         let (ua, _) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         assert_eq!(listed_count(&st, account, &ua), 1);
@@ -2762,7 +2898,7 @@ mod tests {
         let mut st = setup();
         let uivk = pq_only_uivk(&st, &[receiver(0), receiver(1)]);
         let (default_address, _) = uivk
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .unwrap();
         let account = import_uivk_account(&mut st, uivk);
 
@@ -2774,7 +2910,7 @@ mod tests {
             .get_address_for_index(
                 account,
                 DiversifierIndex::from(1u32),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap();
@@ -2796,7 +2932,7 @@ mod tests {
 
         let (issued, _) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         // The external row at diversifier index 1 now holds the address of the issued
@@ -2806,7 +2942,7 @@ mod tests {
             .get_address_for_index(
                 account,
                 DiversifierIndex::from(1u32),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap()
             .unwrap();
@@ -2821,7 +2957,7 @@ mod tests {
         let mut st = setup();
         let uivk = pq_only_uivk(&st, &[receiver(0), receiver(1)]);
         let (default_address, _) = uivk
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .unwrap();
         let account = import_uivk_account(&mut st, uivk);
 
@@ -2829,8 +2965,8 @@ mod tests {
         // holds that address; the post-quantum row of the same receiver is not exposed.
         assert_eq!(exposure_height(&st, account, KeyScope::PqExternal, 0), None);
         for request in [
-            UnifiedAddressRequest::AllAvailableKeys,
-            UnifiedAddressRequest::PQ_P2SH_ONLY,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            UnifiedAddressRequest::ZIP273_ONLY,
         ] {
             assert_eq!(
                 st.wallet()
@@ -2850,7 +2986,7 @@ mod tests {
             .store_pq_p2sh_receivers(account, index(0), &[zero])
             .unwrap();
         st.wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         record_payment(&st, account, index(0), [1; 32], true);
@@ -2863,7 +2999,7 @@ mod tests {
             .unwrap();
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqReceiversNotProvisioned(range))
                 if range == (index(1)..=index(1))
         );
@@ -2885,10 +3021,10 @@ mod tests {
             .unwrap();
         let (ua, _) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(ua.pq_p2sh(), Some(&zero));
+        assert_eq!(ua.zip273(), Some(&zero));
 
         record_payment(&st, account, index(0), [1; 32], true);
         let paid_at = st.wallet().chain_height().unwrap().unwrap();
@@ -2896,7 +3032,7 @@ mod tests {
         // The payment has one confirmation, so the issue window stays at index 0.
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
         );
 
@@ -2906,10 +3042,10 @@ mod tests {
             .unwrap();
         let (ua, j) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(ua.pq_p2sh(), Some(&receiver(1)));
+        assert_eq!(ua.zip273(), Some(&receiver(1)));
         assert_eq!(j, DiversifierIndex::from(index(1).to_u32()));
     }
 
@@ -2924,7 +3060,7 @@ mod tests {
         st.wallet_mut().get_address_for_index(
             account,
             DiversifierIndex::from(key_index),
-            UnifiedAddressRequest::PQ_P2SH_ONLY,
+            UnifiedAddressRequest::ZIP273_ONLY,
         )
     }
 
@@ -2948,7 +3084,7 @@ mod tests {
             .unwrap();
         let (exp_address, _) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         let exp_exposure_height = exposure_height(&st, account, KeyScope::PqExternal, 0);
@@ -2974,21 +3110,21 @@ mod tests {
             .store_pq_p2sh_receivers(account, index(0), &[zero, receiver(1)])
             .unwrap();
         st.wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
         settle_payment(&mut st, account, index(0));
 
         let address = address_at(&mut st, account, 0).unwrap().unwrap();
 
-        assert_eq!(address.pq_p2sh(), Some(&zero));
+        assert_eq!(address.zip273(), Some(&zero));
         // The issue window still slides: the next issued receiver is that of key index 1.
         let (next, j) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(next.pq_p2sh(), Some(&receiver(1)));
+        assert_eq!(next.zip273(), Some(&receiver(1)));
         assert_eq!(j, DiversifierIndex::from(index(1).to_u32()));
     }
 
@@ -3005,14 +3141,14 @@ mod tests {
         settle_payment(&mut st, account, index(0));
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqReceiversNotProvisioned(range))
                 if range == (index(1)..=index(1))
         );
 
         let address = address_at(&mut st, account, 0).unwrap().unwrap();
 
-        assert_eq!(address.pq_p2sh(), Some(&zero));
+        assert_eq!(address.zip273(), Some(&zero));
     }
 
     #[test]
@@ -3028,7 +3164,7 @@ mod tests {
 
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
         );
     }
@@ -3045,7 +3181,7 @@ mod tests {
 
         let address = address_at(&mut st, account, 1).unwrap().unwrap();
 
-        assert_eq!(address.pq_p2sh(), Some(&receiver(1)));
+        assert_eq!(address.zip273(), Some(&receiver(1)));
     }
 
     #[test]
@@ -3059,15 +3195,15 @@ mod tests {
 
         let address = address_at(&mut st, account, 1).unwrap().unwrap();
 
-        assert_eq!(address.pq_p2sh(), Some(&receiver(1)));
+        assert_eq!(address.zip273(), Some(&receiver(1)));
         // The issue window still lies at key index 0, so `get_next_available_address` issues
         // the receiver of key index 0 next.
         let (next, j) = st
             .wallet_mut()
-            .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(next.pq_p2sh(), Some(&zero));
+        assert_eq!(next.zip273(), Some(&zero));
         assert_eq!(j, DiversifierIndex::from(index(0).to_u32()));
     }
 
@@ -3095,7 +3231,7 @@ mod tests {
             .unwrap();
         let request = UnifiedAddressRequest::Custom(
             ReceiverRequirements::ORCHARD
-                .with_pq_p2sh(ReceiverRequirement::Require)
+                .with_zip273(ReceiverRequirement::Require)
                 .unwrap(),
         );
 
@@ -3120,16 +3256,16 @@ mod tests {
         // window of size 1 holds only that index until a payment to it settles.
         assert_matches!(
             st.wallet_mut()
-                .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY),
+                .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY),
             Err(SqliteClientError::PqWindowFull(range)) if range == (index(0)..=index(0))
         );
         assert_eq!(exposure_height(&st, account, KeyScope::PqExternal, 1), None);
     }
 
     /// The post-quantum P2SH receiver that `output` pays.
-    fn paid_receiver<A>(output: &WalletTransparentOutput<A>) -> PqP2shReceiver {
+    fn paid_receiver<A>(output: &WalletTransparentOutput<A>) -> Zip273Receiver {
         match output.recipient() {
-            TransparentReceiver::PqP2sh(receiver) => receiver,
+            TransparentReceiver::Zip273(receiver) => receiver,
             TransparentReceiver::Legacy(_) => panic!("the output pays a legacy receiver"),
         }
     }
@@ -3229,7 +3365,7 @@ mod tests {
     fn receiver_balance(
         st: &TestStateT,
         account: AccountUuid,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
     ) -> Option<(TransparentKeyOrigin, Balance)> {
         let target_height = next_height(st);
         st.wallet()
@@ -3276,8 +3412,8 @@ mod tests {
     struct CreatedPayment {
         sender: AccountUuid,
         other_account: AccountUuid,
-        own: PqP2shReceiver,
-        other: PqP2shReceiver,
+        own: Zip273Receiver,
+        other: Zip273Receiver,
         prevout: OutPoint,
         mined_height: Option<BlockHeight>,
         target_height: TargetHeight,
@@ -3295,7 +3431,7 @@ mod tests {
         /// registers its key.
         fn new(
             st: &mut TestStateT,
-            receivers: [PqP2shReceiver; 3],
+            receivers: [Zip273Receiver; 3],
             prevout: OutPoint,
             output_excess: Zatoshis,
         ) -> Self {
@@ -3358,9 +3494,13 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(index, receiver)| {
+                    let output_pool = match receiver {
+                        TransparentReceiver::Legacy(_) => PoolType::LEGACY_TRANSPARENT,
+                        TransparentReceiver::Zip273(_) => PoolType::ZIP273_TRANSPARENT,
+                    };
                     let recipient = Recipient::External {
                         recipient_address: Address::from(receiver).to_zcash_address(st.network()),
-                        output_pool: PoolType::Transparent,
+                        output_pool,
                     };
                     SentTransactionOutput::from_parts(index, recipient, output_value, None)
                 })
@@ -3396,8 +3536,8 @@ mod tests {
     }
 
     /// Generates three distinct PQ receivers.
-    fn arb_distinct_receivers() -> impl Strategy<Value = [PqP2shReceiver; 3]> {
-        prop::array::uniform3(arb_pq_p2sh_receiver())
+    fn arb_distinct_receivers() -> impl Strategy<Value = [Zip273Receiver; 3]> {
+        prop::array::uniform3(arb_zip273_receiver())
             .prop_filter("three distinct receivers", |[a, b, c]| {
                 a != b && a != c && b != c
             })
@@ -3410,7 +3550,7 @@ mod tests {
             .into_iter()
             .filter_map(|r| match r {
                 TransactionDataRequest::TransactionsInvolvingAddress(request)
-                    if matches!(request.address(), TransparentReceiver::PqP2sh(_)) =>
+                    if matches!(request.address(), TransparentReceiver::Zip273(_)) =>
                 {
                     Some(request)
                 }
@@ -3445,7 +3585,7 @@ mod tests {
     proptest! {
         #[test]
         fn lookup_address_is_a_pq_only_revision_2_unified_address(
-            exp_receiver in arb_pq_p2sh_receiver(),
+            exp_receiver in arb_zip273_receiver(),
             start in 0..u32::MAX,
         ) {
             let start = BlockHeight::from(start);
@@ -3463,7 +3603,7 @@ mod tests {
 
                 prop_assert_eq!(actual_network, network.network_type());
                 prop_assert_eq!(revision, Revision::R2);
-                let exp_items = [Uitem::Data(Receiver::PqP2sh(exp_receiver))];
+                let exp_items = [Uitem::Data(Receiver::Zip273(exp_receiver))];
                 prop_assert_eq!(ua.items_as_parsed(), &exp_items);
             }
         }
@@ -3489,7 +3629,7 @@ mod tests {
     /// Stores `receivers` for the test account of a wallet on `network`, on which NU8 activates,
     /// and moves the chain tip past one default expiry delta from the first height of their
     /// history.
-    fn watched_receiver(network: LocalNetwork, receivers: &[PqP2shReceiver]) -> WatchedReceiver {
+    fn watched_receiver(network: LocalNetwork, receivers: &[Zip273Receiver]) -> WatchedReceiver {
         let mut st = setup_on(network);
         let account = st.test_account().unwrap();
         let account_id = account.id();
@@ -3531,8 +3671,8 @@ mod tests {
 
     /// Generates a list of at least two distinct receivers, which extends past the default
     /// window.
-    fn arb_several_distinct_pq_p2sh_receivers() -> impl Strategy<Value = Vec<PqP2shReceiver>> {
-        collection::vec(arb_pq_p2sh_receiver(), 2..=MAX_IMPORTED_RECEIVERS).prop_filter(
+    fn arb_several_distinct_pq_p2sh_receivers() -> impl Strategy<Value = Vec<Zip273Receiver>> {
+        collection::vec(arb_zip273_receiver(), 2..=MAX_IMPORTED_RECEIVERS).prop_filter(
             "the receivers are distinct",
             |list| {
                 let encodings = list.iter().map(|receiver| receiver.to_bytes());
@@ -3745,7 +3885,7 @@ mod tests {
 
         #[test]
         fn mixed_transparent_balances_keep_legacy_and_pq_separate(
-            receiver in arb_pq_p2sh_receiver(),
+            receiver in arb_zip273_receiver(),
             pq_outpoint in arb_outpoint(),
             legacy_outpoint in arb_outpoint(),
             pq_excess in arb_economic_excess(),
@@ -4066,7 +4206,7 @@ mod tests {
                     &wdb.params,
                     "view-only",
                     &AccountSource::Imported { purpose: AccountPurpose::ViewOnly, key_source: None },
-                    ViewingKey::Incoming(Box::new(uivk)),
+                    ViewingKey::incoming(uivk)?,
                     &birthday,
                     &GapLimits::default(),
                 )
@@ -4280,7 +4420,7 @@ mod tests {
                     &wdb.params,
                     "view-only",
                     &AccountSource::Imported { purpose: AccountPurpose::ViewOnly, key_source: None },
-                    ViewingKey::Incoming(Box::new(uivk)),
+                    ViewingKey::incoming(uivk)?,
                     &birthday,
                     &GapLimits::default(),
                 )
@@ -4522,7 +4662,7 @@ mod tests {
                 .execute(
                     "UPDATE transparent_received_outputs
                      SET coin_kind = :legacy_coin_kind, script = zeroblob(25)",
-                    named_params![":legacy_coin_kind": TransparentCoinKind::Legacy.encode()],
+                    named_params![":legacy_coin_kind": coin_kind_code(TransparentPool::Legacy)],
                 )
                 .unwrap();
 
@@ -4536,7 +4676,7 @@ mod tests {
                     row.get(0)
                 })
                 .unwrap();
-            prop_assert_eq!(kind, TransparentCoinKind::PqP2sh.encode());
+            prop_assert_eq!(kind, coin_kind_code(TransparentPool::Zip273));
             let balances = st.wallet().get_transparent_balances(
                 account,
                 next_height(&st),
@@ -4552,7 +4692,7 @@ mod tests {
             Scheme,
             bonsai::{KeyMode, PUBLIC_KEY_BYTES, PublicKey},
         };
-        use zcash_keys::keys::transparent::pq::{PqKeyOrigin, pq_receiver};
+        use zcash_keys::keys::zip273::{self, public_key_receiver};
 
         let mut st = setup();
         let account = st.test_account().unwrap();
@@ -4570,7 +4710,7 @@ mod tests {
             keys[1],
             keys[2],
         ];
-        let receivers = keys.iter().map(pq_receiver).collect::<Vec<_>>();
+        let receivers = keys.iter().map(public_key_receiver).collect::<Vec<_>>();
         st.wallet_mut()
             .store_pq_p2sh_receivers(account_id, PqKeyIndex::ZERO, &receivers)
             .unwrap();
@@ -4588,7 +4728,7 @@ mod tests {
         }
 
         let origin = |i| {
-            PqKeyOrigin::zip333(
+            zip273::KeyOrigin::zip333(
                 network,
                 zip32_account,
                 zip32::Scope::External,
@@ -4606,7 +4746,7 @@ mod tests {
     #[test]
     fn spending_key_origins_of_unknown_account_or_account_without_zip32_index_fail() {
         use transparent::bundle::pq::bonsai::{KeyMode, PUBLIC_KEY_BYTES, PublicKey};
-        use zcash_keys::keys::transparent::pq::pq_receiver;
+        use zcash_keys::keys::zip273::public_key_receiver;
 
         let mut st = setup();
         assert_matches!(
@@ -4616,7 +4756,7 @@ mod tests {
         );
 
         let key = PublicKey::from_bytes(&[7; PUBLIC_KEY_BYTES]).unwrap();
-        let uivk = pq_only_uivk(&st, &[pq_receiver(&key)]);
+        let uivk = pq_only_uivk(&st, &[public_key_receiver(&key)]);
         let imported = import_uivk_account(&mut st, uivk);
         st.wallet_mut()
             .register_pq_spending_key(imported, PqKeyIndex::ZERO, key, KeyMode::Regular)
@@ -4635,7 +4775,7 @@ mod tests {
         // Account creation stored the receiver at key index 0. A settled payment to that receiver
         // moves the watch window, so the wallet requests the receiver at key index 1.
         settle_payment(&mut st, account_id, PqKeyIndex::ZERO);
-        let zero = pq_receiver(&derived_public_key(
+        let zero = public_key_receiver(&derived_public_key(
             &st,
             test_account_index(&st),
             PqKeyIndex::ZERO,
@@ -4701,7 +4841,7 @@ mod tests {
         let public_key = derived_public_key(st, account_index, PqKeyIndex::ZERO);
         (
             0,
-            pq_receiver(&public_key).to_bytes().to_vec(),
+            public_key_receiver(&public_key).to_bytes().to_vec(),
             Some(public_key.as_bytes().to_vec()),
             Some(KeyMode::Regular.to_byte()),
         )
@@ -4826,7 +4966,7 @@ mod tests {
     /// Derives, from the test seed, the receivers that the wallet requests for the test
     /// account's ZIP 333 window, and stores them. Returns the stored receivers.
     #[cfg(feature = "pq-transparent-tests")]
-    fn provision_pq_receivers(st: &mut TestStateT) -> Vec<PqP2shReceiver> {
+    fn provision_pq_receivers(st: &mut TestStateT) -> Vec<Zip273Receiver> {
         let account_id = st.test_account().unwrap().id();
         let zip32_account = test_account_index(st);
 
@@ -4837,7 +4977,7 @@ mod tests {
             .unwrap();
         let start = *request.indices().start();
         let receivers = (start.to_u32()..=request.indices().end().to_u32())
-            .map(|i| pq_receiver(&derived_public_key(st, zip32_account, index(i))))
+            .map(|i| public_key_receiver(&derived_public_key(st, zip32_account, index(i))))
             .collect::<Vec<_>>();
         st.wallet_mut()
             .store_pq_p2sh_receivers(account_id, start, &receivers)
@@ -4849,7 +4989,7 @@ mod tests {
     #[cfg(feature = "pq-transparent-tests")]
     fn serve_pq_history(
         st: &mut TestStateT,
-        history: &[(PqP2shReceiver, BlockHeight, &Transaction)],
+        history: &[(Zip273Receiver, BlockHeight, &Transaction)],
     ) {
         let params = *st.network();
         loop {
@@ -4883,7 +5023,7 @@ mod tests {
         account: AccountUuid,
         change_key: PublicKey,
         paid_key: PublicKey,
-        paid_origin: PqKeyOrigin,
+        paid_origin: zip273::KeyOrigin,
         outpoint: OutPoint,
         value: Zatoshis,
     }
@@ -4957,7 +5097,7 @@ mod tests {
             let account = account.id();
             let signer = Self::signer(&state);
             let origin = |i| {
-                PqKeyOrigin::zip333(
+                zip273::KeyOrigin::zip333(
                     params.network_type(),
                     zip32_account,
                     Scope::External,
@@ -4970,8 +5110,8 @@ mod tests {
             let paid_index = index(Self::PAID_INDEX);
             let paid_origin = origin(paid_index);
             let paid_key = signer.public_key(&paid_origin).unwrap();
-            let change_receiver = pq_receiver(&change_key);
-            let paid_receiver = pq_receiver(&paid_key);
+            let change_receiver = public_key_receiver(&change_key);
+            let paid_receiver = public_key_receiver(&paid_key);
             let receivers = [change_receiver, paid_receiver];
             state
                 .wallet_mut()
@@ -5020,14 +5160,14 @@ mod tests {
             }
         }
 
-        fn signer(state: &TestStateT) -> SeedPqSigner {
-            SeedPqSigner::new(SecretVec::new(
+        fn signer(state: &TestStateT) -> zip273::SeedSigner {
+            zip273::SeedSigner::new(SecretVec::new(
                 state.test_seed().unwrap().expose_secret().clone(),
             ))
             .unwrap()
         }
 
-        fn payment_receiver() -> PqP2shReceiver {
+        fn payment_receiver() -> Zip273Receiver {
             receiver(255)
         }
 
@@ -5107,7 +5247,7 @@ mod tests {
         fn assert_spend(&mut self, txid: TxId) {
             let params = *self.state.network();
             let height = BlockHeight::from(next_height(&self.state));
-            let exp_change_receiver = pq_receiver(&self.change_key);
+            let exp_change_receiver = public_key_receiver(&self.change_key);
             let tx = self.state.wallet().get_transaction(txid).unwrap().unwrap();
             assert_eq!(tx.version(), TxVersion::V7);
             let bundle = tx.transparent_bundle().unwrap();
@@ -5154,22 +5294,23 @@ mod tests {
                 TransparentReceiver::from(exp_change_receiver)
             );
             assert_eq!(stored.value(), exp_change);
-            let sent: (u64, u32) = self
+            let sent: (u64, u32, u32) = self
                 .state
                 .wallet()
                 .conn()
                 .query_row(
-                    "SELECT SUM(sn.value), COUNT(*) FROM sent_notes sn
+                    "SELECT SUM(sn.value), COUNT(*), SUM(sn.output_pool = :pq) FROM sent_notes sn
                  JOIN transactions t ON t.id_tx = sn.transaction_id WHERE t.txid = :txid",
-                    named_params![":txid": txid.as_ref()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    named_params![":txid": txid.as_ref(), ":pq": pool_code(PoolType::ZIP273_TRANSPARENT)],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .unwrap();
             assert_eq!(
                 sent,
                 (
                     u64::from((Self::PAYMENT + Self::PAYMENT + exp_change).unwrap()),
-                    3
+                    3,
+                    u32::try_from(outputs.len()).unwrap()
                 )
             );
 
@@ -5267,7 +5408,7 @@ mod tests {
         let mut signer = PqSpendFixture::signer(&fixture.state);
         signer.register(fixture.paid_origin, fixture.paid_key);
         let mut failing_signer = PqSpendFixture::signer(&fixture.state);
-        let wrong_origin = PqKeyOrigin::zip333(
+        let wrong_origin = zip273::KeyOrigin::zip333(
             fixture.paid_origin.network(),
             fixture.paid_origin.account(),
             Scope::Internal,
@@ -5300,7 +5441,10 @@ mod tests {
         assert_matches!(
             execute(&keys),
             Err(Error::PqSigner(error))
-                if matches!(error.downcast_ref::<PqSignError>(), Some(PqSignError::Derivation(_)))
+                if matches!(
+                    error.downcast_ref::<zip273::SignError>(),
+                    Some(zip273::SignError::Derivation(_))
+                )
         );
         let keys = SpendingKeys::from_unified_spending_key(usk).with_pq_signer(signer);
         let txid = execute(&keys).unwrap().head;
@@ -5315,7 +5459,7 @@ mod tests {
         /// The actions of an Ironwood bundle with one output: the builder pads an Ironwood
         /// bundle to two actions.
         const IRONWOOD_SINGLE_OUTPUT_ACTIONS: u64 = 2;
-        let paid_pq_receiver = pq_receiver(&fixture.paid_key);
+        let paid_pq_receiver = public_key_receiver(&fixture.paid_key);
         let paid_receiver = TransparentReceiver::from(paid_pq_receiver);
         let target_height = next_height(&fixture.state);
         let height = BlockHeight::from(target_height);
@@ -5443,10 +5587,10 @@ mod tests {
     fn shielding_everything_reports_a_locked_zip333_coin_as_left_behind() {
         let mut fixture = PqSpendFixture::receive();
         let target_height = next_height(&fixture.state);
-        let paid_pq_receiver = pq_receiver(&fixture.paid_key);
+        let paid_pq_receiver = public_key_receiver(&fixture.paid_key);
         let paid_receiver = TransparentReceiver::from(paid_pq_receiver);
         let txid = TxId::from_bytes(*fixture.outpoint.hash());
-        let output = OutputRef::new(txid, PoolType::TRANSPARENT, fixture.outpoint.n());
+        let output = OutputRef::new(txid, PoolType::ZIP273_TRANSPARENT, fixture.outpoint.n());
         let owner = LockOwner::random(&mut test_rng());
         let lock_expiry = BlockHeight::from(target_height);
         fixture
@@ -5535,7 +5679,7 @@ mod tests {
                 .unwrap();
                 fixture.state.wallet_mut().put_received_transparent_utxo(&output).unwrap();
             }
-            let paid_pq_receiver = pq_receiver(&fixture.paid_key);
+            let paid_pq_receiver = public_key_receiver(&fixture.paid_key);
             let paid_receiver = TransparentReceiver::from(paid_pq_receiver);
             let legacy_receiver = TransparentReceiver::from(legacy_address);
             let sources = [legacy_receiver, paid_receiver];
@@ -5595,7 +5739,7 @@ mod tests {
                 .wallet()
                 .get_last_generated_address_matching(
                     account,
-                    UnifiedAddressRequest::AllAvailableKeys,
+                    UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip219),
                 )
                 .unwrap()
                 .unwrap()
@@ -5638,7 +5782,7 @@ mod tests {
                     utxo.outpoint().clone()
                 })
                 .collect();
-            let paid_receiver = TransparentReceiver::from(pq_receiver(&pq.paid_key));
+            let paid_receiver = TransparentReceiver::from(public_key_receiver(&pq.paid_key));
             let source_receivers = [TransparentReceiver::from(legacy_address), paid_receiver];
 
             Self {
@@ -5734,7 +5878,7 @@ mod tests {
     fn signer_registered_with_returned_origins_spends_zip333_coin() {
         let mut fixture = PqSpendFixture::receive();
         let paid_origin = fixture.paid_origin;
-        let change_origin = PqKeyOrigin::zip333(
+        let change_origin = zip273::KeyOrigin::zip333(
             paid_origin.network(),
             paid_origin.account(),
             Scope::External,
@@ -5784,7 +5928,7 @@ mod tests {
     #[test]
     fn pq_receipt_requires_non_coinbase_evidence_before_maturity() {
         let mut fixture = PqSpendFixture::receive();
-        let receiver = pq_receiver(&fixture.paid_key);
+        let receiver = public_key_receiver(&fixture.paid_key);
         let height = fixture.state.wallet().chain_height().unwrap().unwrap();
         // The UTXO stream supplies a mined height but no transaction or block index.
         let outpoint = OutPoint::new([3; 32], 0);
@@ -5860,7 +6004,7 @@ mod tests {
     fn zip333_gather_honors_budget_confirmations_coinbase_filter_and_locks() {
         let mut fixture = PqSpendFixture::receive();
         let target = next_height(&fixture.state);
-        let exp_receiver = TransparentReceiver::from(pq_receiver(&fixture.paid_key));
+        let exp_receiver = TransparentReceiver::from(public_key_receiver(&fixture.paid_key));
         let lock_filter = LockFilter::Policy(&LockedInputPolicy::Exclude);
         let gather = |state: &TestStateT, budget, confirmations, coinbase, lock_filter| {
             state
@@ -5927,7 +6071,7 @@ mod tests {
 
         let output = OutputRef::new(
             TxId::from_bytes(*fixture.outpoint.hash()),
-            PoolType::TRANSPARENT,
+            PoolType::ZIP273_TRANSPARENT,
             fixture.outpoint.n(),
         );
         let owner = LockOwner::random(&mut test_rng());
@@ -5958,7 +6102,7 @@ mod tests {
     fn assert_pq_balance(
         st: &TestStateT,
         account: AccountUuid,
-        receiver: PqP2shReceiver,
+        receiver: Zip273Receiver,
         confirmations_policy: ConfirmationsPolicy,
         expected: Balance,
         context: &str,
@@ -6010,7 +6154,7 @@ mod tests {
         let confirmations = |fixture: &PqSpendFixture| {
             u32::from(next_height(&fixture.state)) - u32::from(mined_height)
         };
-        let paid_receiver = pq_receiver(&fixture.paid_key);
+        let paid_receiver = public_key_receiver(&fixture.paid_key);
         let mut pending = Balance::ZERO;
         pending.add_pending_spendable_value(fixture.value).unwrap();
         let mut spendable = Balance::ZERO;
@@ -6120,7 +6264,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .value();
-        let change_pq_receiver = pq_receiver(&fixture.change_key);
+        let change_pq_receiver = public_key_receiver(&fixture.change_key);
         let change_receiver = TransparentReceiver::from(change_pq_receiver);
 
         let confirmations_policy = ConfirmationsPolicy::default();
@@ -6187,6 +6331,145 @@ mod tests {
                 &format!("{confirmations} confirmations"),
             );
         }
+    }
+
+    /// Returns the references to the coin of `fixture` in the post-quantum pool, which holds
+    /// the coin, and in the legacy pool, which does not.
+    #[cfg(feature = "pq-transparent-tests")]
+    fn pq_and_legacy_refs(fixture: &PqSpendFixture) -> (OutputRef, OutputRef) {
+        let txid = TxId::from_bytes(*fixture.outpoint.hash());
+        let index = fixture.outpoint.n();
+        let pq = OutputRef::new(txid, PoolType::ZIP273_TRANSPARENT, index);
+        let legacy = OutputRef::new(txid, PoolType::LEGACY_TRANSPARENT, index);
+        (pq, legacy)
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn zip333_lock_request_with_the_wrong_pool_locks_nothing() {
+        let mut fixture = PqSpendFixture::receive();
+        let expiry = BlockHeight::from(next_height(&fixture.state));
+        let (pq, exp_failed) = pq_and_legacy_refs(&fixture);
+        let owner = LockOwner::random(&mut test_rng());
+        let wallet = fixture.state.wallet_mut();
+
+        let result = wallet.lock_outputs(&[pq, exp_failed], owner, expiry);
+        let locked = wallet.get_locked_outputs(fixture.account).unwrap();
+
+        let exp_locked: [OutputRef; 0] = [];
+        assert!(matches!(result, Err(LockError::LockFailure(output)) if output == exp_failed));
+        assert_eq!(locked, exp_locked);
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn zip333_unlock_with_the_wrong_pool_keeps_the_lock() {
+        let mut fixture = PqSpendFixture::receive();
+        let expiry = BlockHeight::from(next_height(&fixture.state));
+        let (pq, legacy) = pq_and_legacy_refs(&fixture);
+        let owner = LockOwner::random(&mut test_rng());
+        let wallet = fixture.state.wallet_mut();
+        wallet.lock_outputs(&[pq], owner, expiry).unwrap();
+
+        let unlocked = wallet.unlock_output(&legacy, owner).unwrap();
+        let locked = wallet.get_locked_outputs(fixture.account).unwrap();
+
+        let exp_locked = [pq];
+        assert!(!unlocked);
+        assert_eq!(locked, exp_locked);
+    }
+
+    #[cfg(feature = "pq-transparent-tests")]
+    #[test]
+    fn zip333_unlocking_the_inputs_of_a_proposal_releases_a_pq_coin() {
+        let mut fixture = PqSpendFixture::receive();
+        let proposal = fixture.proposal();
+        let expiry = BlockHeight::from(next_height(&fixture.state));
+        let (pq, _) = pq_and_legacy_refs(&fixture);
+        let owner = LockOwner::random(&mut test_rng());
+        let wallet = fixture.state.wallet_mut();
+        wallet.lock_outputs(&[pq], owner, expiry).unwrap();
+
+        unlock_proposal_inputs(wallet, &proposal, owner).unwrap();
+        let locked = wallet.get_locked_outputs(fixture.account).unwrap();
+
+        let exp_locked: [OutputRef; 0] = [];
+        assert_eq!(locked, exp_locked);
+    }
+
+    #[cfg(all(feature = "pq-transparent-tests", feature = "pczt-tests"))]
+    #[test]
+    fn zip333_pczt_stores_pq_change_from_a_legacy_input() {
+        let mut fixture = PqSpendFixture::receive();
+        let state = &mut fixture.state;
+        let usk = state.test_account().unwrap().usk();
+        let (address, index) = usk.default_transparent_address();
+        let key = usk
+            .transparent()
+            .unwrap()
+            .derive_external_secret_key(index)
+            .unwrap();
+        let value = PqSpendFixture::RECEIPT;
+        let (height, _, funding_txid) =
+            state.generate_next_block_transparent(&[], &[(address, value)]);
+        state.scan_cached_blocks(height, 1);
+        let outpoint = OutPoint::new(funding_txid.into(), 0);
+        let script = Script::from(address.script());
+        let coin = TxOut::new(value, script);
+        let input =
+            WalletTransparentOutput::from_parts(outpoint, coin, Some(height), None, None, None)
+                .unwrap();
+        let target = next_height(state);
+        let fee = zip317::minimum_fee(state.network(), target.into());
+        let exp_change = (value - fee).unwrap();
+        let balance =
+            TransactionBalance::new(vec![ChangeValue::zip273_pq_transparent(exp_change)], fee)
+                .unwrap();
+        let proposal = Proposal::single_step(
+            TransactionRequest::empty(),
+            Default::default(),
+            vec![input],
+            None,
+            height,
+            balance,
+            StandardFeeRule::Zip317,
+            target,
+            ConfirmationsPolicy::MIN,
+            false,
+            true,
+        )
+        .unwrap()
+        .with_proposed_version(Some(TxVersion::V7));
+        let pczt = state
+            .create_pczt_from_proposal::<Infallible, _, Infallible>(
+                fixture.account,
+                OvkPolicy::Sender,
+                &proposal,
+                None,
+            )
+            .unwrap();
+        let network = state.network().network_type();
+        let mut signer = Signer::new(pczt, network).unwrap();
+        signer.sign_transparent(0, &key).unwrap();
+
+        let txid = extract_and_store_transaction_from_pczt::<_, <TestDb as InputSource>::NoteRef>(
+            state.wallet_mut(),
+            &test_clock(),
+            &mut test_rng(),
+            signer.finish(),
+            None,
+            None,
+        )
+        .unwrap();
+        let change = OutPoint::new(txid.into(), 0);
+        let stored =
+            get_wallet_transparent_output(state.wallet().conn(), state.network(), &change, None)
+                .unwrap()
+                .unwrap();
+
+        let exp_receiver = TransparentReceiver::from(public_key_receiver(&fixture.change_key));
+        assert_eq!(stored.recipient(), exp_receiver);
+        assert_eq!(stored.value(), exp_change);
     }
 
     #[cfg(all(feature = "pq-transparent-tests", feature = "pczt-tests"))]
@@ -6287,7 +6570,7 @@ mod tests {
             .pq_output_index(1)
             .unwrap();
         let change = OutPoint::new(txid.into(), change_index);
-        let change_receiver = TransparentReceiver::from(pq_receiver(&fixture.change_key));
+        let change_receiver = TransparentReceiver::from(public_key_receiver(&fixture.change_key));
 
         let default_policy = ConfirmationsPolicy::default();
         assert!(default_policy.allow_zero_conf_shielding());
@@ -6311,7 +6594,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .find(|output| {
-                    output.pool_type() == PoolType::Transparent
+                    matches!(output.pool_type(), PoolType::Transparent(_))
                         && output.output_index() == output_index
                 })
                 .expect("the wallet received the output")
@@ -6444,7 +6727,7 @@ mod tests {
         #[test]
         fn restore_pq_receipts_and_spend_from_seed_and_address_history(
             external_txid in any::<[u8; 32]>(),
-            outside_receiver in arb_pq_p2sh_receiver(),
+            outside_receiver in arb_zip273_receiver(),
         ) {
             restore_pq_receipts_and_spend(external_txid, outside_receiver);
         }
@@ -6454,7 +6737,7 @@ mod tests {
     /// payments, funded by outputs of the transaction `external_txid` outside the wallet, pay
     /// two receivers of the wallet; the second is spent to `outside_receiver` in its own block.
     #[cfg(feature = "pq-transparent-tests")]
-    fn restore_pq_receipts_and_spend(external_txid: [u8; 32], outside_receiver: PqP2shReceiver) {
+    fn restore_pq_receipts_and_spend(external_txid: [u8; 32], outside_receiver: Zip273Receiver) {
         // A non-dust payment.
         const PAYMENT: Zatoshis = Zatoshis::const_from_u64(100_000);
 
@@ -6466,7 +6749,7 @@ mod tests {
         let settled_at = first_height + (SETTLEMENT_DEPTH - 1);
         let second_height = settled_at + 1;
         // Account creation stored the receiver of the account's key at key index 0.
-        let first = pq_receiver(&derived_public_key(
+        let first = public_key_receiver(&derived_public_key(
             &original,
             test_account_index(&original),
             PqKeyIndex::ZERO,
@@ -6474,10 +6757,10 @@ mod tests {
         assert_eq!(stored_receivers(&original, account_id), vec![first]);
         let (issued, _) = original
             .wallet_mut()
-            .get_next_available_address(account_id, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account_id, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(issued.pq_p2sh(), Some(&first));
+        assert_eq!(issued.zip273(), Some(&first));
 
         let first_prevout = OutPoint::new(external_txid, 0);
         let receipt0 = pq_payment(
@@ -6491,10 +6774,10 @@ mod tests {
         let second = provision_pq_receivers(&mut original)[0];
         let (issued, _) = original
             .wallet_mut()
-            .get_next_available_address(account_id, UnifiedAddressRequest::PQ_P2SH_ONLY)
+            .get_next_available_address(account_id, UnifiedAddressRequest::ZIP273_ONLY)
             .unwrap()
             .unwrap();
-        assert_eq!(issued.pq_p2sh(), Some(&second));
+        assert_eq!(issued.zip273(), Some(&second));
         assert_eq!(stored_receivers(&original, account_id), vec![first, second]);
 
         let second_prevout = OutPoint::new(external_txid, 1);
@@ -6613,13 +6896,13 @@ mod tests {
     #[test]
     fn a_confirmed_pq_coin_at_a_receiver_with_a_registered_key_is_spendable() {
         use transparent::bundle::pq::bonsai::{KeyMode, PUBLIC_KEY_BYTES, PublicKey};
-        use zcash_keys::keys::transparent::pq::pq_receiver;
+        use zcash_keys::keys::zip273::public_key_receiver;
 
         let mut st = setup();
         let account = st.test_account().unwrap().id();
         let fixed_key = PublicKey::from_bytes(&[7; PUBLIC_KEY_BYTES]).unwrap();
         let public_key = key_index_zero_key_or(&st, account, fixed_key);
-        let receiver = pq_receiver(&public_key);
+        let receiver = public_key_receiver(&public_key);
         st.wallet_mut()
             .store_pq_p2sh_receivers(account, PqKeyIndex::ZERO, &[receiver])
             .unwrap();
@@ -6673,7 +6956,7 @@ mod tests {
     /// The public key and the origin that the test seed derives at key index `i` of the test
     /// account, in the default key mode.
     #[cfg(feature = "pq-transparent-tests")]
-    fn test_seed_key(st: &TestStateT, i: u32) -> (PublicKey, PqKeyOrigin) {
+    fn test_seed_key(st: &TestStateT, i: u32) -> (PublicKey, zip273::KeyOrigin) {
         let zip32_account = st
             .test_account()
             .unwrap()
@@ -6682,7 +6965,7 @@ mod tests {
             .key_derivation()
             .unwrap()
             .account_index();
-        let origin = PqKeyOrigin::zip333(
+        let origin = zip273::KeyOrigin::zip333(
             st.network().network_type(),
             zip32_account,
             Scope::External,
@@ -6690,7 +6973,7 @@ mod tests {
             Scheme::BONSAI,
             KeyMode::default(),
         );
-        let signer = SeedPqSigner::new(SecretVec::new(
+        let signer = zip273::SeedSigner::new(SecretVec::new(
             st.test_seed().unwrap().expose_secret().clone(),
         ))
         .unwrap();
@@ -6717,7 +7000,7 @@ mod tests {
         let account = st.test_account().unwrap().id();
         init_with_the_test_seed(&mut st);
         let (key, origin) = test_seed_key(&st, 0);
-        let receiver = pq_receiver(&key);
+        let receiver = public_key_receiver(&key);
         assert_eq!(stored_receivers(&st, account), [receiver]);
 
         // Remove the key, as for a receiver that an application stored before provisioning.
@@ -6757,7 +7040,7 @@ mod tests {
         let (next_key, next_origin) = test_seed_key(&st, 1);
         assert_eq!(
             stored_receivers(&st, account),
-            [receiver, pq_receiver(&next_key)]
+            [receiver, public_key_receiver(&next_key)]
         );
         assert_eq!(
             st.wallet().get_pq_spending_key_origins(account).unwrap(),
@@ -6799,7 +7082,7 @@ mod tests {
         // Key index 0 holds the receiver that the seed derives; key index 1 holds a receiver
         // that the seed does not derive. Neither has a key.
         let keys = [0, 1, 2].map(|i| test_seed_key(&st, i));
-        let first = pq_receiver(&keys[0].0);
+        let first = public_key_receiver(&keys[0].0);
         let foreign = receiver(9);
         st.wallet_mut()
             .store_pq_p2sh_receivers(account, PqKeyIndex::ZERO, &[first, foreign])
@@ -6811,7 +7094,7 @@ mod tests {
             init_with_the_test_seed(&mut st);
             assert_eq!(
                 stored_receivers(&st, account),
-                [first, foreign, pq_receiver(&keys[2].0)]
+                [first, foreign, public_key_receiver(&keys[2].0)]
             );
             assert_eq!(
                 st.wallet().get_pq_spending_key_origins(account).unwrap(),

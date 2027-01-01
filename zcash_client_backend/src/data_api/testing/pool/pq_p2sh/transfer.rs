@@ -4,12 +4,12 @@ use std::convert::Infallible;
 
 use assert_matches::assert_matches;
 use prost::Message;
-use zcash_address::unified::PqP2shReceiver;
+use zcash_address::unified::Zip273Receiver;
 use zcash_keys::{
     address::TransparentReceiver,
     keys::{
         UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey,
-        transparent::pq::{PqKeyIndex, receiver_output},
+        zip273::{PqKeyIndex, receiver_output},
     },
 };
 use zcash_primitives::{
@@ -25,6 +25,7 @@ use zcash_protocol::{
     local_consensus::LocalNetwork,
     value::Zatoshis,
     zip218::SAPLING_BLOCK_IO_LIMIT,
+    zip315::Epoch,
 };
 
 use crate::{
@@ -36,7 +37,7 @@ use crate::{
         locking::LockFilter,
         testing::{
             AddressType, DataStoreFactory, FakeCompactOutput, IronwoodFvk, TestBuilder, TestCache,
-            TestState,
+            TestState, nu8_network,
         },
         wallet::{
             ConfirmationsPolicy, TargetHeight,
@@ -141,7 +142,10 @@ fn funded_wallet_on<Dsf: DataStoreFactory, C: TestCache>(
     let account = st.test_account().unwrap().id();
     let legacy = *st
         .wallet()
-        .get_last_generated_address_matching(account, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap()
         .transparent()
@@ -149,7 +153,7 @@ fn funded_wallet_on<Dsf: DataStoreFactory, C: TestCache>(
         .unwrap();
     let (_, _, txid) = st.generate_next_block_transparent(&[], &[(legacy, NOTE_VALUE)]);
     st.scan_cached_blocks(first, 4);
-    (st, OutputRef::new(txid, PoolType::TRANSPARENT, 0))
+    (st, OutputRef::new(txid, PoolType::LEGACY_TRANSPARENT, 0))
 }
 
 /// Returns the post-quantum P2SH receiver that an account stores at key index 0, and stores
@@ -166,7 +170,7 @@ fn funded_wallet_on<Dsf: DataStoreFactory, C: TestCache>(
 fn provision<W: WalletWrite>(
     wallet: &mut W,
     account: <W as WalletRead>::AccountId,
-) -> PqP2shReceiver {
+) -> Zip273Receiver {
     match wallet
         .get_pq_receiver_for_index(account, PqKeyIndex::ZERO)
         .unwrap()
@@ -200,7 +204,7 @@ pub fn transfer_to_account_pq(
     };
     let take = |pool, amount| pools.contains(&pool).then_some(amount).flatten();
     let sources = PqTransferSources::new(
-        take(PoolType::TRANSPARENT, ALL),
+        take(PoolType::LEGACY_TRANSPARENT, ALL),
         take(PoolType::SAPLING, sapling),
         take(PoolType::ORCHARD, ALL),
         take(PoolType::IRONWOOD, ALL),
@@ -256,7 +260,7 @@ pub fn transfer_to_account_pq(
     assert_eq!(decoded.proposed_version(), Some(TxVersion::V7));
     let step = decoded.steps().first();
     for pool in [
-        PoolType::TRANSPARENT,
+        PoolType::LEGACY_TRANSPARENT,
         PoolType::SAPLING,
         PoolType::ORCHARD,
         PoolType::IRONWOOD,
@@ -302,7 +306,7 @@ pub fn transfer_to_account_pq(
     // An unmined payment counts as issuance.
     let next_address = st
         .wallet_mut()
-        .get_next_available_address(account.id(), UnifiedAddressRequest::PQ_P2SH_ONLY);
+        .get_next_available_address(account.id(), UnifiedAddressRequest::ZIP273_ONLY);
     assert!(next_address.is_err(), "the PQ issue window should be full");
 }
 
@@ -396,7 +400,10 @@ pub fn transfer_to_account_pq_selection_errors(dsf: impl DataStoreFactory, cache
     let target_height = TargetHeight::from(height + 1);
     let legacy = st
         .wallet()
-        .get_last_generated_address_matching(account, UnifiedAddressRequest::AllAvailableKeys)
+        .get_last_generated_address_matching(
+            account,
+            UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+        )
         .unwrap()
         .unwrap();
     let legacy = *legacy
@@ -434,7 +441,7 @@ pub fn transfer_to_account_pq_selection_errors(dsf: impl DataStoreFactory, cache
     // destination for a second proposal.
     let (issued, _) = st
         .wallet_mut()
-        .get_next_available_address(account, UnifiedAddressRequest::PQ_P2SH_ONLY)
+        .get_next_available_address(account, UnifiedAddressRequest::ZIP273_ONLY)
         .unwrap()
         .unwrap();
     let exp_recipient = pq_only_address_for(&chain, receiver);
@@ -586,7 +593,7 @@ pub fn transfer_to_account_pq_without_ironwood(dsf: impl DataStoreFactory, cache
     let mut st = TestBuilder::new()
         .with_data_store_factory(dsf)
         .with_block_cache(cache)
-        .with_network(super::nu8_network())
+        .with_network(nu8_network())
         .build();
     let chain = *st.network();
     let birthday = AccountBirthday::from_parts(
