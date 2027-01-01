@@ -302,3 +302,66 @@ fn only_a_wallet_that_relies_on_tags_asks_for_them_and_tags_its_change() {
         assert_eq!(ours, usize::from(by_tag));
     }
 }
+
+/// The places in the note tree of the change that a wallet paid to itself.
+fn change_places(st: &Wallet) -> Vec<Option<u32>> {
+    let conn = st.wallet().conn();
+    let mut change = conn
+        .prepare(
+            "SELECT commitment_tree_position FROM ironwood_received_notes
+             WHERE is_change = 1 AND switched_recipient IS NOT NULL",
+        )
+        .unwrap();
+    let places = change.query_map([], |row| row.get(0)).unwrap();
+    places.collect::<Result<_, _>>().unwrap()
+}
+
+/// A wallet can send a payment and only then start to rely on searches by tag. Its change has no tag
+/// in that case, so that no search leads to it. An app can also read the block of a payment without
+/// what the search found. The wallet still has the transaction, and must be able to spend the change.
+#[test]
+fn change_of_a_payment_that_was_not_mined_yet_can_be_spent_after_a_search_by_tag() {
+    for tagged in [false, true] {
+        let mut st = funded(TestDbFactory::default());
+        let network = *st.network();
+        let spending = keys(&st);
+        let account = st.test_account().unwrap().id();
+        let proposal = fund_and_propose(&mut st, 500_000);
+        let tree = store_tree(&mut st);
+        let birthday = st.wallet().get_account_birthday(account).unwrap();
+        let db = st.wallet_mut().db_mut();
+        let before = if tagged {
+            WalletHistory::restore_for_discovery(db, NETWORK, birthday)
+        } else {
+            WalletHistory::restore(db, NETWORK, birthday)
+        };
+        let id = create(db, &network, &spending, &proposal, &tree, &before.unwrap()).unwrap();
+        let sent = db.get_transaction(id).unwrap().unwrap();
+        assert_eq!(change_places(&st), [None]);
+
+        // The block comes without payloads, and the app does not add those that the search found.
+        let (height, prior) = mine(&mut st, &sent);
+        let by_tag = answer(resume(&st), &blocks(&st, height, 1).0);
+        assert_eq!(found(&by_tag).len(), usize::from(tagged));
+        assert!(queue(&mut st, &by_tag));
+        let ordinary = ordinary_blocks(&st, height, 1);
+        scan_without_payloads(&mut st, height, 1, &prior);
+        let db = st.wallet_mut().db_mut();
+        assert!(by_tag.record(db, &ordinary, height, 1).unwrap());
+
+        assert!(change_places(&st)[0].is_some());
+        assert!(can_send(&st));
+        // The wallet has no other money left, so that this spends the change.
+        let to = recipient(&st).encode(network.network_type());
+        let payment = pq_shielded::Payment::without_memo(
+            to.parse().unwrap(),
+            Zatoshis::const_from_u64(100_000),
+        );
+        let request = Request::IronwoodPayment(vec![payment]);
+        let next = propose(st.wallet().db(), &network, account, request, MIN).unwrap();
+        let tree = store_tree(&mut st);
+        let history = history(&st);
+        let db = st.wallet_mut().db_mut();
+        create(db, &network, &spending, &next, &tree, &history).unwrap();
+    }
+}
