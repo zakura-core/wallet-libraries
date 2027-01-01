@@ -618,3 +618,34 @@ fn shielded_signatures_accept_only_sighash_variant_zero() {
         assert_eq!(common_verdict(&bytes), Common::RejectedAtDecode, "{name}");
     }
 }
+
+/// The NU9 devnet accepted this payment in block 4,798,372. Seven PQ coins share one
+/// authorization and pay into Ironwood.
+#[test]
+fn a_mined_devnet_payment_with_seven_shared_inputs_matches_common() {
+    let bytes = include_bytes!("fixtures/v7/devnet-4798372-shared-392fefd1.bin");
+    let common =
+        Transaction::from_v7_envelope_with_pq_shielded(Envelope::read(&bytes[..]).unwrap())
+            .unwrap();
+    common.check_v7_transaction_rules().unwrap();
+    assert_eq!(
+        common.txid().to_string(),
+        "392fefd1b95afaeb4c57ec5265044c00ba4f418209347105c23b9e3913a772cb"
+    );
+
+    let (view, rest) = TransactionView::parse_prefix_with_pq_shielded(bytes).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(&view.txid(), common.txid().as_ref());
+    let fields = view.v7().unwrap();
+    assert!(fields.shared_pq_authorization());
+    assert!(fields.ironwood_joinsplit().is_some());
+    let inputs = common.pq_parts().unwrap().inputs();
+    assert_eq!(fields.pq_inputs().len(), inputs.len());
+    for (wire, typed) in fields.pq_inputs().iter().zip(inputs) {
+        assert_eq!(wire.prevout_txid, typed.prevout().hash());
+        assert_eq!(wire.prevout_index, typed.prevout().n());
+        assert_eq!(wire.script_sig, &typed.script_sig().0.0[..]);
+    }
+    let script_lengths: Vec<_> = inputs.iter().map(|i| i.script_sig().0.0.len()).collect();
+    assert_eq!(script_lengths, [7_858, 0, 0, 0, 0, 0, 0]);
+}
