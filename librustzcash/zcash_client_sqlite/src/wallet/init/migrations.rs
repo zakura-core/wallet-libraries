@@ -27,6 +27,7 @@ mod fix_broken_commitment_trees;
 mod fix_transparent_received_outputs;
 mod fix_v_transactions_expired_unmined;
 mod full_account_ids;
+mod hybrid_discovered_blocks;
 mod initial_setup;
 mod ironwood_enhance;
 mod ironwood_pool_code_views;
@@ -179,6 +180,7 @@ pub mod ids {
         fix_transparent_received_outputs::MIGRATION_ID as FIX_TRANSPARENT_RECEIVED_OUTPUTS,
         fix_v_transactions_expired_unmined::MIGRATION_ID as FIX_V_TRANSACTIONS_EXPIRED_UNMINED,
         full_account_ids::MIGRATION_ID as FULL_ACCOUNT_IDS,
+        hybrid_discovered_blocks::MIGRATION_ID as HYBRID_DISCOVERED_BLOCKS,
         initial_setup::MIGRATION_ID as INITIAL_SETUP,
         ironwood_enhance::MIGRATION_ID as IRONWOOD_ENHANCE,
         ironwood_pool_code_views::MIGRATION_ID as IRONWOOD_POOL_CODE_VIEWS,
@@ -475,6 +477,7 @@ pub(super) fn all_migrations<
         Box::new(pq_transparent_change_holds::Migration),
         Box::new(switched_ironwood_keys::Migration),
         Box::new(switched_viewing_keys::Migration),
+        Box::new(hybrid_discovered_blocks::Migration),
         #[cfg(feature = "recovery-trees")]
         Box::new(recovery_trees::Migration),
         #[cfg(feature = "recovery-trees")]
@@ -796,13 +799,13 @@ pub(crate) fn forget_txid_enhancement(conn: &rusqlite::Connection) {
 
 /// Leaf migrations as of the current repository state.
 #[cfg(not(feature = "recovery-trees"))]
-pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[switched_viewing_keys::MIGRATION_ID];
+pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[hybrid_discovered_blocks::MIGRATION_ID];
 
 /// Leaf migrations as of the current repository state.
 #[cfg(feature = "recovery-trees")]
 pub const CURRENT_LEAF_MIGRATIONS: &[Uuid] = &[
     frozen_recovery_paths::MIGRATION_ID,
-    switched_viewing_keys::MIGRATION_ID,
+    hybrid_discovered_blocks::MIGRATION_ID,
 ];
 
 pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
@@ -937,6 +940,7 @@ pub(crate) mod tests {
             ids::FIX_TRANSPARENT_RECEIVED_OUTPUTS,
             ids::FIX_V_TRANSACTIONS_EXPIRED_UNMINED,
             ids::FULL_ACCOUNT_IDS,
+            ids::HYBRID_DISCOVERED_BLOCKS,
             ids::INITIAL_SETUP,
             ids::IRONWOOD_POOL_CODE_VIEWS,
             ids::IRONWOOD_ENHANCE,
