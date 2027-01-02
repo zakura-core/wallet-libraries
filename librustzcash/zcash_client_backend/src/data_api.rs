@@ -421,7 +421,7 @@ impl AccountBalance {
     }
 
     /// Returns the [`Balance`] of Ironwood funds in the account, without those of
-    /// [`Self::switched_ironwood_balance`].
+    /// [`Self::switched_ironwood_balance`]. From NU9 on, this counts no note as uneconomic either.
     pub fn ironwood_balance(&self) -> &Balance {
         &self.ironwood_balance
     }
@@ -1905,8 +1905,9 @@ pub trait InputSource {
     /// `confirmations_policy` requires, except those in `exclude` and those that `lock_filter`
     /// rules out.
     ///
-    /// Leaves out a note while a later block that may spend it is unscanned. Unlike the other
-    /// selectors, it includes notes too small for an ordinary transaction to spend.
+    /// Leaves out a note while a later block that may spend it is unscanned. It includes
+    /// notes too small for an ordinary transaction to spend, as the other selectors do with
+    /// Ironwood notes from NU9 on.
     ///
     /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
     /// rehashed Ironwood note tree.

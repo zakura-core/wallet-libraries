@@ -39,6 +39,7 @@ const TO_HYBRID_ADDRESS: u8 = 3;
 const TO_HYBRID_CHANGE: u8 = 4;
 
 const BAD_REPLY: Error = Error::Invalid("The Keystone's answer isn't for this transaction");
+const KEEPS_KEYS: Error = Error::Invalid("A Keystone uses only switched keys");
 
 /// Which key of the account's own a coin is at. The device derives it, and what locks the coin.
 #[derive(Clone, Copy)]
@@ -159,6 +160,9 @@ impl<A: Copy> Draft<A> {
     ///
     /// The device needs almost two minutes to approve a key switch.
     pub fn keystone_request(&self) -> Result<Vec<u8>, Error> {
+        if self.proposal.terms.request.keeps_keys() {
+            return Err(KEEPS_KEYS);
+        }
         if !self.proposal.readable {
             return Err(Error::Invalid("A Keystone needs to read what it pays"));
         }
@@ -348,6 +352,7 @@ impl SpendingKeys {
                 }
                 reply
             }
+            ApprovalKind::SpendingKey(_) => return Err(KEEPS_KEYS),
             ApprovalKind::KeySwitch(proof) => {
                 let mut reply = start(KEY_SWITCH_REPLY);
                 reply.extend(self.keystone_shares());

@@ -4,7 +4,7 @@ use super::hybrid_ironwood::AccountTracker;
 use super::{keystone::CoinKey, *};
 use crate::recovery::RecoveryPath as CheckedPath;
 use orchard::{
-    PreQuantumSpendLimit,
+    PreQuantumSpendLimit, Proof,
     bundle::{
         commitments::{OpaquePayloadHash, hash_ironwood_opaque_payload},
         opaque_payloads::OpaquePayload,
@@ -68,7 +68,7 @@ fn orchard_path(path: &CheckedPath) -> Option<OrchardRecoveryPath> {
 
 /// Who gets an Ironwood note.
 pub(super) enum To {
-    /// The account, at the change address of its switched key.
+    /// The account, at the change address of its [`ViewingKeys::change_key`].
     Change,
     /// Whoever has this address, which has this receiver.
     Address(orchard::Address, ZcashAddress),
@@ -203,9 +203,10 @@ fn redeliver<const N: usize, const M: usize>(
 }
 
 /// Encrypts a JoinSplit that spends the next `N` of `inputs` with `fvk`, or with its `one_time`
-/// key, or zero-value notes once they run out, and makes `outputs` for the account of `keys`.
+/// key, or zero-value notes once they run out, and makes `outputs` for the account with this
+/// `change_key`.
 fn joinsplit<const N: usize, const M: usize>(
-    keys: &ViewingKeys,
+    change_key: &FullViewingKey,
     (fvk, one_time): (&FullViewingKey, Option<OneTimeKeyId>),
     anchor: RecoveryAnchor,
     inputs: &mut impl Iterator<Item = (orchard::Note, RecoveryPath)>,
@@ -224,7 +225,7 @@ fn joinsplit<const N: usize, const M: usize>(
     let spent = inputs.iter().map(|(note, _)| *note).collect();
     let notes = outputs.each_ref().map(|output| {
         let to = match output.to {
-            To::Change => change_address(&keys.switched),
+            To::Change => change_address(change_key),
             To::Address(receiver, _) | To::Padding(receiver) => receiver,
         };
         (to, NoteValue::from_raw(output.value))
@@ -233,7 +234,7 @@ fn joinsplit<const N: usize, const M: usize>(
         .map_err(Error::Proof)?;
     let ovks = outputs
         .each_ref()
-        .map(|output| output.sender.map(|scope| keys.switched.to_ovk(scope)));
+        .map(|output| output.sender.map(|scope| change_key.to_ovk(scope)));
     let sealed = std::array::from_fn(|i| (ovks[i].as_ref(), *outputs[i].memo.as_array()));
     let (js, witness) = JoinSplit::encrypt(witness, sealed, rng).map_err(failed)?;
     let (js, note_keys) = match delivery {
@@ -406,7 +407,8 @@ impl<A: Copy> Draft<A> {
         }
         Ok(Unsigned {
             record: Record {
-                switched: Some(keys.switched.clone()),
+                switched: (!self.proposal.terms.request.keeps_keys())
+                    .then(|| keys.switched.clone()),
                 delivery: self.delivery.as_ref().map(|delivery| delivery.again()),
                 ..Record::new(&self.proposal, &self.inputs, outputs)
             },
@@ -476,16 +478,18 @@ impl Built {
         }
 
         let mut open = vec![];
-        let (effects, witnesses) = if matches!(terms.request, Request::IronwoodPayment(_)) {
+        let change_key = keys.change_key(&terms.request);
+        let (effects, witnesses) = if terms.request.joinsplit_payments().is_some() {
             // See the function `joinsplits` for which notes each takes.
             let mut spent = spent.rchunks(JOINSPLIT_NOTES).flatten().cloned();
             let (mut joinsplits, mut fives, mut two) = (vec![], vec![], None);
+            // The notes are at the addresses that get the change, or all at one one-time address.
+            let one_time = inputs.joinsplits.first().and_then(|(_, key)| *key);
             for outputs in outputs.chunks(JOINSPLIT_NOTES) {
-                let fvk = &keys.switched;
                 if outputs.len() == JOINSPLIT_NOTES {
                     let made = joinsplit(
-                        keys,
-                        (fvk, None),
+                        change_key,
+                        (change_key, one_time),
                         anchor,
                         &mut spent,
                         outputs,
@@ -498,8 +502,8 @@ impl Built {
                     fives.push(witness);
                 } else {
                     let made = joinsplit(
-                        keys,
-                        (fvk, None),
+                        change_key,
+                        (change_key, one_time),
                         anchor,
                         &mut spent,
                         outputs,
@@ -530,7 +534,7 @@ impl Built {
                 let (count, one_time) = joinsplit_inputs.unwrap_or((0, None));
                 let (fvk, mut spent) = (&keys.legacy, spent.by_ref().take(count));
                 let made = joinsplit(
-                    keys,
+                    change_key,
                     (fvk, one_time),
                     anchor,
                     &mut spent,
@@ -588,7 +592,8 @@ pub struct Unsigned<A> {
     pub(super) built: Built,
 }
 
-/// The approval of one [`Unsigned`] transaction by the holder of its account's spending keys.
+/// The approval of one [`Unsigned`] transaction by the holder of its account's spending keys. That
+/// of a [`Request::ExistingKeyPayment`] has the spending key itself, so keep it as secret.
 pub struct Approval {
     /// The transaction.
     pub(super) sighash: [u8; 32],
@@ -598,8 +603,28 @@ pub struct Approval {
 pub(super) enum ApprovalKind {
     /// One signature for all of a payment's JoinSplits.
     Payment(Box<BonsaiAuthorization>),
+    /// The account's spending key, which each proof of a payment from its existing keys takes.
+    SpendingKey(SpendingKey),
     /// The proof that whoever holds the account's spending key approved a key switch.
     KeySwitch(KeySwitchAuthProof),
+}
+
+impl ApprovalKind {
+    /// Proves the JoinSplit of `witness`, which has the input at `first` in the approved payment as
+    /// its first one.
+    fn prove<const N: usize>(
+        &self,
+        key: &BonsaiJoinSplitKey<N>,
+        witness: &EncryptedWitness<N>,
+        sighash: [u8; 32],
+        first: u16,
+    ) -> Result<Proof, String> {
+        match self {
+            Self::Payment(signature) => key.prove(signature, witness, sighash, first),
+            Self::SpendingKey(sk) => key.prove_with_spending_key(sk, witness, sighash, first),
+            Self::KeySwitch(_) => unreachable!("it approves no payment"),
+        }
+    }
 }
 
 /// The position in its payment of the first input of the JoinSplit at `index`.
@@ -624,8 +649,10 @@ impl SpendingKeys {
         {
             return Err(Error::Invalid(WRONG_KEYS));
         }
+        let keeps_keys = unsigned.record.proposal.terms.request.keeps_keys();
         let sighash = built.effects.sighash();
         let kind = match &built.witnesses {
+            Witnesses::Payment { .. } if keeps_keys => ApprovalKind::SpendingKey(self.orchard),
             Witnesses::Payment { fives, two } => {
                 let inputs = payment_inputs(fives.len(), two.is_some());
                 let message = payment_message(&sighash, &inputs);
@@ -680,18 +707,21 @@ impl<A> Unsigned<A> {
         let mut proofs = vec![];
         let mut key_switch = None;
         match (&witnesses, &approval.kind) {
-            (Witnesses::Payment { fives, two }, ApprovalKind::Payment(signature)) => {
+            (
+                Witnesses::Payment { fives, two },
+                approval @ (ApprovalKind::Payment(_) | ApprovalKind::SpendingKey(_)),
+            ) => {
                 if !fives.is_empty() {
                     let key = BonsaiJoinSplitKey::<JOINSPLIT_NOTES>::new().map_err(Error::Proof)?;
                     for (index, witness) in fives.iter().enumerate() {
-                        let proof = key.prove(signature, witness, sighash, first_input(index));
+                        let proof = approval.prove(&key, witness, sighash, first_input(index));
                         proofs.push(proof.map_err(Error::Proof)?);
                     }
                 }
                 if let Some(witness) = two {
                     let first = first_input(fives.len());
                     let proof = BonsaiJoinSplitKey::<2>::new()
-                        .and_then(|key| key.prove(signature, witness, sighash, first));
+                        .and_then(|key| approval.prove(&key, witness, sighash, first));
                     proofs.push(proof.map_err(Error::Proof)?);
                 }
             }
@@ -786,7 +816,7 @@ impl<A: Copy> Proven<A> {
     }
 
     /// Stores the transaction, and marks the notes that it spends. Broadcast it after that. An
-    /// account without a switched key gets that of the transaction at the same time.
+    /// account without a switched key gets that of the transaction at the same time, if it has one.
     ///
     /// It refuses a transaction that can't be mined any more, because the account has spent one
     /// of its notes since [`prepare`], the chain it was built on was replaced, or it expired.

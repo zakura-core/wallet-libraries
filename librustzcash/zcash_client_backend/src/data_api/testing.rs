@@ -3044,6 +3044,12 @@ fn fake_compact_block_from_tx(
     }
 
     #[cfg(feature = "orchard")]
+    if let Some(bundle) = tx.orchard_key_switch() {
+        let spent = bundle.spends().iter().flat_map(|spend| spend.nullifiers);
+        ctx.orchard_spend_nullifiers = spent.map(|nf| nf.to_bytes().to_vec()).collect();
+    }
+
+    #[cfg(feature = "orchard")]
     if let Some(bundle) = tx.ironwood_joinsplits() {
         ctx.ironwood_bundle_variant = 1;
         let mut payloads = bundle.payloads().iter();
