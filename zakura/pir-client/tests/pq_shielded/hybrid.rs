@@ -954,6 +954,7 @@ async fn damaged_suffix_preserves_compact_and_replayed_notes() {
 #[test]
 fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
     let mut st = ready_wallet();
+    let keys = ViewingKey::new(keys(&st).payment_viewing_key().unwrap());
     let account = st.test_account().unwrap().id();
     let db = st.wallet_mut().db_mut();
     let birthday = db.get_account_birthday(account).unwrap();
@@ -961,8 +962,9 @@ fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
     db.retain_hybrid_addresses(account, 14).unwrap();
     let original = WalletHistory::restore(db, NETWORK, birthday)
         .unwrap()
-        .issue_address(db, account, 13)
+        .issue_address(db, account)
         .unwrap();
+    assert!(original == keys.receiver_at(14u32, zip32::Scope::External));
     let (tx, _) = payment_pair(&st, 9);
     let (height, _) = st.generate_next_block_from_tx(1, &tx);
     st.wallet_mut().update_chain_tip(height).unwrap();
@@ -975,8 +977,34 @@ fn restoring_issued_addresses_survives_a_rewind_and_discards_late_work() {
     let db = st.wallet_mut().db_mut();
     assert_ne!(db.public_context(tx.txid()).unwrap().as_ref(), Some(&old));
     let restored = WalletHistory::restore(db, NETWORK, birthday).unwrap();
-    assert_eq!(restored.issue_address(db, account, 13).unwrap(), original);
-    assert_eq!(db.hybrid_address_count(account).unwrap(), 14);
+    let next = restored.issue_address(db, account).unwrap();
+    assert!(next == keys.receiver_at(15u32, zip32::Scope::External));
+    assert_eq!(db.hybrid_address_count(account).unwrap(), 16);
+}
+
+/// Both kinds of address at one index have the same keys, so whoever sees both can link them.
+#[test]
+fn both_kinds_of_address_count_on_from_each_other() {
+    let mut st = ready_wallet();
+    let network = st.network().network_type();
+    let account = st.test_account().unwrap().id();
+    let keys = ViewingKey::new(keys(&st).payment_viewing_key().unwrap());
+    let db = st.wallet_mut().db_mut();
+    let birthday = db.get_account_birthday(account).unwrap();
+    let first = db.hybrid_address_count(account).unwrap();
+    // Both histories are older than the addresses that the other one gives out.
+    let scanning = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    let by_tag = WalletHistory::restore_for_discovery(db, NETWORK, birthday).unwrap();
+
+    for (index, asks) in (first..).zip([false, true, true, false]) {
+        let history = if asks { &by_tag } else { &scanning };
+        let address = history.issue_address(db, account).unwrap();
+        let prefix = if asks { "zpir" } else { "zu" };
+        assert!(address.encode(network).starts_with(prefix));
+        let expected = keys.receiver_at(index, zip32::Scope::External);
+        assert!(address == expected.with_pir_discovery(asks));
+        assert_eq!(db.hybrid_address_count(account).unwrap(), index + 1);
+    }
 }
 
 #[test]

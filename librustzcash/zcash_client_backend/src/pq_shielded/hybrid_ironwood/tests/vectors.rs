@@ -66,6 +66,11 @@ fn vectors() -> Value {
                 "scheme": address.to_bytes()[ua::SCHEME_OFFSET],
                 "raw_sha256": text(sha256(&[&address.to_bytes()])),
                 "text_sha256": text(sha256(&[address.encode(NETWORK.kind).as_bytes()])),
+                "pir_text_sha256": text(sha256(&[address
+                    .clone()
+                    .with_pir_discovery(true)
+                    .encode(NETWORK.kind)
+                    .as_bytes()])),
                 "ek_digest": text(key_digest(&NETWORK.genesis, address.encapsulation_key())),
                 "first_tag": text(first_tag(&NETWORK.genesis,&address)),
             })
@@ -85,7 +90,7 @@ fn vectors() -> Value {
     let unknown_schemes = [(0xfe, 32), (0xff, 1568)].map(|(scheme, data_len)| {
         let mut raw = first[..ua::DATA_OFFSET + data_len].to_vec();
         raw[ua::SCHEME_OFFSET] = scheme;
-        let encoded = ua::encode(NETWORK.kind, &raw).unwrap();
+        let encoded = ua::encode(NETWORK.kind, &raw, false).unwrap();
         let parsed = UnifiedAddress::decode(&TEST_NETWORK, &encoded).unwrap();
         assert_eq!(parsed.encode(&TEST_NETWORK), encoded);
         assert!(Address::parse(NETWORK.kind, &encoded).is_none());

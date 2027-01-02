@@ -132,7 +132,7 @@ to BLAKE2b-256. The UFVK and UIVK encodings stay the same.
 
 To recover an index, use the scoped Ironwood incoming viewing key to recover the ZIP 32
 index from the Ironwood receiver. The diversifier bytes are distinct from the index.
-Derive the whole hybrid receiver at that index and match both public keys exactly. Ignore the discovery preference when checking ownership. A full viewing key checks both scopes and reports the matching
+Derive the whole hybrid receiver at that index and match both public keys exactly. Ignore the prefix when checking ownership. A full viewing key checks both scopes and reports the matching
 scope and index. The delegated incoming key checks only the external scope.
 
 Recovery from an address works across the full index range. Seed restoration watches a
@@ -147,60 +147,87 @@ last, also if the app issues one later: a restore can find many addresses, and w
 newest blocks as many times. Watch-list positions are local to a wallet and never enter the
 key schedule. Channel and change counters remain 64-bit integers.
 
-Use `WalletHistory::issue_address` to save the highest issued index plus one in the
-wallet before sharing the address. A payment at index 9 opens index 10, but a
-rollback can erase that payment. The saved count survives and the scanner loads
+`WalletHistory::issue_address` gives out the next unused index, and saves the highest issued
+index plus one in the wallet before it returns the address. A payment at index 9 opens
+index 10, but a rollback can erase that payment. The saved count survives and the scanner loads
 it on restart. Back it up separately from the seed. On a fresh database, call
 `retain_hybrid_addresses` with that count or a trusted larger bound before
 replay. Standalone trackers use `watch_addresses` and the in-memory test wallet
 uses `restore_addresses`. Full scans try every output against watched addresses
 only. The seed alone cannot recover gaps beyond the discovery window.
 
+Both kinds of address below take their index from this one count, so a wallet never gives out one
+index as both. Whoever sees both kinds at one index can link them. Keep an address to show it again,
+since each call uses up an index. After a restore without the saved count, or in another copy of the
+wallet, an index that was given out but never paid can be given out again, also as the other kind.
+So can a paid one until such a restore has found its payment: finish the restore before giving out an
+address.
+
 The address at `(s, j)` is the Ironwood address of the payment viewing key at diversifier index
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:
 
 ```text
-raw = diversifier (11) || pk_d (32) || scheme (1) || flags (1) || scheme_data
+raw = diversifier (11) || pk_d (32) || scheme (1) || scheme_data
 scheme = 0x00
 scheme_data = ek (1,568)
-len(raw) = 1,613
+len(raw) = 1,612
 ```
 
 Payers get addresses of the external scope. Change goes to the internal address at index 0.
 
-Use a shielded-only Revision 2 [Unified Address](https://zips.z.cash/zip-0316) with
+Use a Revision 2 [Unified Address](https://zips.z.cash/zip-0316) with
 one receiver and no metadata. Wallets that issue or pay it must enable the `hybrid-kem` feature
 (`PQHybridIronwood`, provisional receiver typecode `0x05`). This assignment is temporary. The receiver data is exactly the raw bytes
 above. The typecode and length use CompactSize, so the inline item starts with
-`05 FD 4D 06`. Use ZIP 316 padding, F4Jumble and Bech32m with the network's
-shielded-only prefix (`zu`, `zutest` or `zuregtest`).
+`05 FD 4C 06`. Use ZIP 316 padding, F4Jumble and Bech32m with one of the prefixes below.
+
+The prefix tells the sender what to write in the 32-byte tag field of the payload. Both kinds of
+address hold the same receiver.
+
+| Address | Mainnet | Testnet | Regtest | Tag field |
+| --- | --- | --- | --- | --- |
+| Shielded-only | `zu` | `zutest` | `zuregtest` | Fresh random bytes |
+| PIR discovery | `zpir` | `zpirtest` | `zpirregtest` | A discovery tag, see below |
+
+The PIR discovery prefix is provisional: ZIP 316 does not define it yet. An address with this prefix
+holds one receiver of typecode `0x05` and nothing else. Reject it with any other receiver or with
+metadata. A reader that does not know the prefix rejects the address, so it can't pay without the tag.
+
+Set the prefix with `receiver.with_pir_discovery(true)`. The raw bytes do not say which kind the
+address is, so software that takes an address apart must keep its prefix. If the prefix is lost, the
+payment has random bytes in place of a tag, and only a full scan finds it.
+
+A PIR discovery address is less private than a shielded-only one. Its first-payment tag depends only
+on the address. So anyone who has the address can find the first payments to it, and anyone can see
+that two of them went to one address. For this reason it has a prefix of its own, and wallets should
+say so where they show it.
+
+Both kinds of address at one index hold the same keys, so anyone who sees both can link them. A
+wallet must not issue one index as both kinds. After a change of kind, issue a new index.
 
 The byte at offset 43 selects how the sender obtains the encapsulation key.
 Only `0x00` is defined. It carries the complete ML-KEM-1024 public key starting
-at offset 45. The outer length determines the scheme data length. There is no
+at offset 44. The outer length determines the scheme data length. There is no
 inner length field.
 
-Byte 44 holds discovery flags. The default `0x00` requires fresh random bytes
-in the 32-byte tag field and full scanning. Set bit zero (`0x01`) with
-`receiver.with_pir_discovery(true)` to request the tags below. Reject payment
-if any reserved bit is set. Both forms share keys and are publicly linkable.
-Reissue old addresses without the flags byte. The viewing key format is unchanged.
+An earlier layout had a byte of flags at offset 44 and a length of 1,613 bytes. Its addresses are
+not payable. Reissue them. The viewing key format is unchanged.
 
-A reader must require the 43-byte Ironwood component, scheme and flags. For any unknown scheme, preserve the entire receiver verbatim, including
+A reader must require the 43-byte Ironwood component and the scheme. For any unknown scheme, preserve the entire receiver verbatim, including
 the identifier and all remaining bytes, even when there are none. Re-encoding
 must reproduce the canonical address. A sender must refuse that receiver,
 even when the remaining bytes form a valid ML-KEM key. Never infer a scheme
 from the length or use the Ironwood component as a fallback.
 
-For scheme `0x00` require exactly 1,613 bytes. Check the Ironwood address and
+For scheme `0x00` require exactly 1,612 bytes. Check the Ironwood address and
 validate the ML-KEM key under FIPS 203 section 7.2 (all 1,024 coefficients are
 below 3,329). A malformed known scheme must fail validation. No earlier
 untagged encoding is payable. Its first key byte may now look like an unknown
 identifier, so it may survive as opaque data. Reissue those addresses.
 
 Reject a different network, prefix family, revision or typecode. Reject metadata
-and companion receivers, including an ordinary Orchard receiver. The scheme and flags select the derivation,
-discovery and note encryption rules described here.
+and companion receivers, including an ordinary Orchard receiver. The scheme and the prefix select the
+derivation, discovery and note encryption rules described here.
 
 A sender that can't pay an address in this scheme must refuse. It must never encrypt a payment to
 a hybrid address with ECDH alone. It must also refuse every internal address of its own account,
@@ -583,8 +610,9 @@ Rust code.
   `nk` and `rivk`. `external_root` is the delegated branch. `hybrid_ivk` is the
   97-byte item payload and `uivk_text_sha256` hashes the canonical Testnet UIVK.
   `index_le` is the 11-byte ZIP 32 index in little-endian hexadecimal.
-  `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the address text,
-  and `ek_digest` is `D`.
+  `scheme` is the numeric identifier in `raw`. `raw_sha256` and `text_sha256` are the hashes of `raw` and of the
+  shielded-only address text, `pir_text_sha256` is the hash of the PIR discovery address text, and
+  `ek_digest` is `D`.
 - `unknown_schemes` uses the first account's first external receiver. Replace
   the identifier with `scheme` and retain the first `data_len` key bytes.
   Both cases must round-trip with the given hashes and fail payment selection.
@@ -597,7 +625,7 @@ Rust code.
 ## Known limits
 
 - A server can hide a payment by withholding its tag or changing it. Only a full scan finds it.
-- A tag scan does not find a payment to an address that was given out without the discovery flag, nor
+- A tag scan does not find a payment to an address that was given out as a shielded-only address, nor
   change from a time when the wallet did not tag it. The wallet can't know that it misses them, unless
   it downloads their transaction for another note that it received or spent there.
 - A wallet that fetches only the blocks with a matching tag tells the server which blocks hold its

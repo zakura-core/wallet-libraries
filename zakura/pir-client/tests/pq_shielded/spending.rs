@@ -292,7 +292,7 @@ fn only_a_wallet_that_relies_on_tags_asks_for_them_and_tags_its_change() {
             WalletHistory::restore(db, NETWORK, birthday)
         };
         let history = history.unwrap();
-        let address = history.issue_address(db, account, 0).unwrap();
+        let address = history.issue_address(db, account).unwrap();
         assert_eq!(address.pir_discovery(), by_tag);
         let id = create(db, &network, &spending, &proposal, &tree, &history).unwrap();
         let sent = db.get_transaction(id).unwrap().unwrap();
