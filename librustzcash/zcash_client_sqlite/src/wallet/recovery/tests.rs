@@ -3171,3 +3171,196 @@ fn late_private_update_keeps_a_matching_compact_section_path() {
     assert!(db.get_recovery_path_at_head(1, &trusted).unwrap().is_some());
     assert!(db.recovery_notes(pool).unwrap()[0].section_path.is_none());
 }
+
+/// Gives the wallet the whole transaction of its Sapling notes in a block, as it has after
+/// downloading the transaction for the memo.
+fn store_sapling_transaction(test: &Test, height: u32) {
+    use sapling::{
+        bundle::{Bundle, GrothProofBytes, OutputDescription},
+        note::ExtractedNoteCommitment,
+        value::{NoteValue, ValueCommitTrapdoor, ValueCommitment},
+    };
+    use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
+    use zcash_protocol::{consensus::BranchId, value::ZatBalance};
+
+    let zero = NoteValue::from_raw(0);
+    let commitment =
+        || ValueCommitment::derive(zero, ValueCommitTrapdoor::from_bytes([0; 32]).unwrap());
+    let outputs: Vec<OutputDescription<GrothProofBytes>> = test
+        .chain()
+        .blocks
+        .iter()
+        .filter(|block| block.height == u64::from(height))
+        .flat_map(|block| &block.vtx)
+        .flat_map(|tx| &tx.outputs)
+        .map(|output| {
+            let mut ciphertext = [9; 580];
+            ciphertext[..52].copy_from_slice(&output.ciphertext);
+            OutputDescription::from_parts(
+                commitment(),
+                ExtractedNoteCommitment::from_bytes(&output.cmu[..].try_into().unwrap()).unwrap(),
+                <[u8; 32]>::try_from(&output.ephemeral_key[..])
+                    .unwrap()
+                    .into(),
+                ciphertext,
+                [0; 80],
+                [0; 192],
+            )
+        })
+        .collect();
+    let bundle = Bundle::from_parts(
+        vec![],
+        outputs,
+        ZatBalance::zero(),
+        sapling::bundle::Authorized {
+            binding_sig: [0; 64].into(),
+        },
+    );
+    let tx = TransactionData::<Authorized>::from_parts(
+        TxVersion::V4,
+        BranchId::Canopy,
+        0,
+        0.into(),
+        None,
+        None,
+        bundle,
+        None,
+    )
+    .freeze()
+    .unwrap();
+    let mut raw = vec![];
+    tx.write(&mut raw).unwrap();
+    let changed = test
+        .db()
+        .conn
+        .execute(
+            "UPDATE transactions SET raw = ? WHERE mined_height = ?",
+            params![raw, height],
+        )
+        .unwrap();
+    assert!(changed > 0);
+}
+
+/// The paths of the wallet's notes, made as from a head and its rows.
+fn private_paths(test: &Test, pool: Pool, trusted: &TreeState) -> Vec<RecoveryPath> {
+    let mut tree = GroupTree::new(pool, GroupLayout::PRODUCTION);
+    let leaves: Vec<_> = (0..)
+        .zip(test.leaves(pool, trusted.height))
+        .map(|(position, leaf)| Leaf::from_bytes(pool, &leaf).unwrap().hash(position))
+        .collect();
+    tree.append(0, &leaves).unwrap();
+    let head = tree.head(HeadBlock {
+        height: trusted.height,
+        block_hash: trusted.block_hash,
+        table_id: [0; 32],
+    });
+    let head = head.check(trusted).unwrap();
+    test.db()
+        .frozen_recovery_leaves(pool)
+        .unwrap()
+        .into_iter()
+        .map(|(position, leaf)| {
+            let leaf = leaf.unwrap();
+            RecoveryPath::new(head.path(position, &leaf, None).unwrap(), leaf, trusted).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn leaves_from_the_wallets_own_data_match_the_chain() {
+    for pool in [Pool::Sapling, Pool::Orchard] {
+        let test = Test::new(&[(pool, &[NOT, OWN]), (pool, &[OWN, NOT, OWN])]);
+        let on_chain = test.leaves(pool, test.tip());
+        if pool == Pool::Sapling {
+            // The note alone is not enough.
+            let unknown = test.db().frozen_recovery_leaves(pool).unwrap();
+            assert_eq!(unknown, [(1, None), (2, None), (4, None)]);
+            store_sapling_transaction(&test, START);
+            let first = test.db().frozen_recovery_leaves(pool).unwrap();
+            assert!(first[0].1.is_some() && first[1].1.is_none());
+            store_sapling_transaction(&test, START + 1);
+        }
+        let leaves = test.db().frozen_recovery_leaves(pool).unwrap();
+        assert_eq!(
+            leaves.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        for (position, leaf) in leaves {
+            assert_eq!(leaf.unwrap().as_bytes(), on_chain[position as usize]);
+        }
+    }
+    let test = Test::new(&[(Pool::Ironwood, &[OWN])]);
+    assert_eq!(
+        test.db().frozen_recovery_leaves(Pool::Ironwood).unwrap(),
+        []
+    );
+}
+
+#[test]
+fn a_downloaded_leaf_stands_in_for_a_missing_transaction() {
+    let mut test = Test::new(SAPLING);
+    let roots = RecoveryRoots::stored(Pool::Sapling, LEVEL);
+    test.update(&[roots]).unwrap();
+    let on_chain = test.leaves(Pool::Sapling, test.tip());
+    for (position, leaf) in test.db().frozen_recovery_leaves(Pool::Sapling).unwrap() {
+        assert_eq!(leaf.unwrap().as_bytes(), on_chain[position as usize]);
+    }
+}
+
+#[test]
+fn private_paths_need_no_download_and_end_with_their_block() {
+    for pool in [Pool::Sapling, Pool::Orchard] {
+        let mut test = Test::new(&[(pool, &[OWN, NOT, OWN])]);
+        if pool == Pool::Sapling {
+            store_sapling_transaction(&test, START);
+        }
+        test.extend_empty(2);
+        let trusted = test.trusted(pool, START + 1);
+        let paths = private_paths(&test, pool, &trusted);
+        let wallet = test.st.wallet_mut().db_mut();
+
+        // Another root, another chain and a note the wallet does not have are all refused.
+        let mut root = trusted;
+        root.root[0] ^= 1;
+        let mut fork = trusted;
+        fork.block_hash[0] ^= 1;
+        for wrong in [root, fork] {
+            assert!(matches!(
+                wallet.put_frozen_recovery_paths(pool, &wrong, &paths),
+                Err(SqliteClientError::RecoveryTreesChanged)
+            ));
+        }
+        wallet
+            .put_frozen_recovery_paths(pool, &trusted, &paths)
+            .unwrap();
+        let stored = |test: &Test, trusted: &TreeState| {
+            test.second_wallet()
+                .get_recovery_paths(LEVEL, pool, &[0, 2], trusted)
+                .unwrap()
+        };
+        let expected: Vec<_> = paths.into_iter().map(Some).collect();
+        assert_eq!(stored(&test, &trusted), expected);
+        assert!(
+            test.db()
+                .frozen_recovery_paths_ready(pool, &trusted)
+                .unwrap()
+        );
+        assert_eq!(test.requests(), []);
+
+        // They outlive the cleanup of downloaded data and a rollback to their block.
+        remove_dependents(&test.db().conn).unwrap();
+        test.roll_back(START + 1);
+        assert_eq!(stored(&test, &trusted), expected);
+
+        test.roll_back(START);
+        assert_eq!(stored(&test, &trusted), [None, None]);
+        let rows: u32 = test
+            .db()
+            .conn
+            .query_row("SELECT COUNT(*) FROM recovery_note_paths", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}

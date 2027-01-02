@@ -155,7 +155,11 @@ orchard = [
 ## Stores the Merkle paths of the wallet's notes in the rehashed note trees (see
 ## `zcash_client_backend::recovery`). A database opened with this feature has tables that builds
 ## without it do not know, so they refuse to open it.
-recovery-trees = ["dep:zakura-recovery-tree", "zcash_client_backend/recovery-trees"]
+recovery-trees = [
+    "dep:zakura-recovery-tree",
+    "dep:zcash_note_encryption",
+    "zcash_client_backend/recovery-trees",
+]
 
 ## Stores the viewing keys of `zcash_client_backend::pq_shielded` with which a wallet builds the
 ## NU9 transactions of a hardware account, and derives those of an account whose seed it has.

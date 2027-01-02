@@ -11,8 +11,9 @@ use zcash_client_backend::{
         service::compact_tx_streamer_client::CompactTxStreamerClient,
     },
     recovery::{
-        self, ROLLBACK_DEPTH, RecoveryHeadWrite, RecoveryProgress, RecoveryRoots, RecoveryTreeRead,
-        RecoveryTreeWrite, unconfirmed_section_ends, update_recovery_trees_with_progress,
+        self, FrozenRecoveryWrite, ROLLBACK_DEPTH, RecoveryHeadWrite, RecoveryProgress,
+        RecoveryRoots, RecoveryTreeRead, RecoveryTreeWrite, unconfirmed_section_ends,
+        update_recovery_trees_with_progress,
         zakura_recovery_tree::{Pool, RecoveryFrontier, SectionLevel, SectionRootsFile, TreeState},
     },
 };
@@ -20,7 +21,7 @@ use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
 
 use super::{
     transport::{self, Transport},
-    update_recovery_witnesses,
+    update_frozen_recovery_paths, update_recovery_witnesses,
 };
 
 const LEVEL: SectionLevel = SectionLevel::PRODUCTION;
@@ -95,6 +96,16 @@ impl<E> From<tonic::Status> for Error<E> {
             code => Self::Rpc(code),
         }
     }
+}
+
+/// The outcome of [`Ztreamer::update_private_frozen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrozenUpdate {
+    /// The tree that the stored paths lead to, or `None` if the pool has no notes.
+    pub tree: Option<TreeState>,
+    /// The unspent notes that got no path, because the wallet does not have their transaction.
+    /// See [`FrozenRecoveryWrite::frozen_recovery_leaves`].
+    pub notes_without_leaf: usize,
 }
 
 /// How far to prepare compact paths for a closing pool.
@@ -198,6 +209,63 @@ impl<'a> Ztreamer<'a> {
             .await
             .map_err(Error::Private)?;
         Ok(tree)
+    }
+
+    /// Fetch the paths of a Sapling or Orchard pool privately, without compact fallback.
+    ///
+    /// Like [`update_compact_frozen`](Self::update_compact_frozen), this checks that the tree did
+    /// not change between `last_active_height` and the scanned tip, and the paths are for the
+    /// tree at `last_active_height`. Unlike it, no request depends on where the wallet's notes
+    /// are. Before a pool closes, the height of the scanned tip gives paths for the tip.
+    ///
+    /// Supply the wallet-pir origin and a bounded HTTP client.
+    pub async fn update_private_frozen<D: FrozenRecoveryWrite, T: Transport>(
+        &self,
+        db: &mut D,
+        origin: &str,
+        http: &T,
+        pool: Pool,
+        last_active_height: u32,
+    ) -> Result<FrozenUpdate, Error<D::Error>> {
+        if pool == Pool::Ironwood {
+            return Err(Error::Invalid);
+        }
+        let (tip, tip_hash) = db
+            .get_max_height_hash()
+            .map_err(Error::Wallet)?
+            .ok_or(Error::Behind)?;
+        let hash = db
+            .get_block_hash(last_active_height.into())
+            .map_err(Error::Wallet)?
+            .ok_or(Error::Behind)?;
+        let tree = self
+            .verified_tree(db, pool, last_active_height, Some(hash.0))
+            .await?;
+        if u32::from(tip) != last_active_height {
+            let at_tip = self
+                .verified_tree(db, pool, tip.into(), Some(tip_hash.0))
+                .await?;
+            if at_tip.map(|t| (t.notes, t.root)) != tree.map(|t| (t.notes, t.root)) {
+                return Err(Error::Invalid);
+            }
+        }
+        let notes_without_leaf = match &tree {
+            None => 0,
+            Some(tree) => update_frozen_recovery_paths(origin, http, self.network, db, pool, tree)
+                .await
+                .map_err(|error| match error {
+                    super::UpdateError::HeadElsewhere(_) => Error::Behind,
+                    error => Error::Private(error),
+                })?,
+        };
+        // The scan may have been rewound or advanced during the requests.
+        if db.get_block_hash(tip).map_err(Error::Wallet)? != Some(tip_hash) {
+            return Err(Error::Behind);
+        }
+        Ok(FrozenUpdate {
+            tree,
+            notes_without_leaf,
+        })
     }
 
     /// Check that the scanned tip still has the final tree, then update paths only through closure.

@@ -26,6 +26,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `recovery::FrozenRecoveryWrite` stores paths of Sapling and Orchard notes that were fetched
+  privately, and gives the leaves of these notes from the wallet's own data.
 - `WalletRead::unplaced_hybrid_notes` lets a scan recognize previously received notes after a
   rewind when neither the full transaction nor the hybrid payload is available. By default
   it returns no notes.

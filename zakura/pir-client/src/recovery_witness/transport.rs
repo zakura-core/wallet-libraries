@@ -1,19 +1,26 @@
 //! Recovery witness lookups over a caller-supplied, bounded transport.
 //!
-//! Three routes below `{origin}/recovery-witness/v1`: `/head` serves the public head of the pool's
-//! tree, `/public/{table}` the [`SessionFile`] of the table with that ID in lowercase hex, and
-//! `/query` answers one encrypted query. No route names a group or a note.
+//! Three routes serve Ironwood below `{origin}/recovery-witness/v1`: `/head` serves the public head
+//! of the pool's tree, `/public/{table}` the [`SessionFile`] of the table with that ID in lowercase
+//! hex, and `/query` answers one encrypted query. Below `/sapling` and `/orchard` the same three
+//! serve those pools, with a [`SetSessionFile`]. No route names a group or a note.
 use super::{
-    CheckedGroup, CheckedHead, Client, Error, Head, LAYOUT, MAX_HEAD_BYTES, Pool, RESPONSE_BYTES,
-    SessionFile, expected_table,
+    CheckedGroup, CheckedHead, Client, Error, Head, LAYOUT, Pool, SessionFile, SetSessionFile,
+    expected_table, max_head_bytes,
 };
 use std::collections::BTreeMap;
 use zakura_pir_protocol::endpoint::{Endpoint, PirProduct};
 
-/// The URL of one recovery witness operation below the configured server base `origin`, keeping
-/// any base path. This is the only place recovery witness routes are composed.
-fn url(origin: &str, operation: &str) -> Result<String, Error> {
-    Ok(Endpoint::parse(origin)?.product_url(PirProduct::RecoveryWitness, operation)?)
+/// The URL of one recovery witness operation for `pool` below the configured server base
+/// `origin`, keeping any base path. This is the only place recovery witness routes are composed.
+fn url(origin: &str, pool: Pool, operation: &str) -> Result<String, Error> {
+    let pool = match pool {
+        Pool::Ironwood => "",
+        Pool::Sapling => "/sapling",
+        Pool::Orchard => "/orchard",
+    };
+    Ok(Endpoint::parse(origin)?
+        .product_url(PirProduct::RecoveryWitness, &format!("{pool}{operation}"))?)
 }
 
 /// Hosts supply their route policy, cancellation, and timeout for every request.
@@ -47,11 +54,13 @@ pub async fn head<T: Transport>(
     network: &str,
     pool: Pool,
 ) -> Result<Head, Error> {
-    let bytes = http.get(&url(origin, "/head")?, MAX_HEAD_BYTES).await?;
+    let bytes = http
+        .get(&url(origin, pool, "/head")?, max_head_bytes(pool))
+        .await?;
     Ok(Head::parse(&bytes, network, pool, LAYOUT)?)
 }
 
-/// Opens a session for the table a checked `head` names, or `None` if it names none.
+/// Opens a session for the table or set a checked `head` names, or `None` if it names none.
 pub async fn open<'a, T: Transport>(
     origin: &str,
     http: &T,
@@ -62,9 +71,11 @@ pub async fn open<'a, T: Transport>(
         return Ok(None);
     };
     let route = format!("/public/{}", hex::encode(id));
-    let file = http
-        .get(&url(origin, &route)?, SessionFile::MAX_BYTES)
-        .await?;
+    let limit = match head.pool() {
+        Pool::Ironwood => SessionFile::MAX_BYTES,
+        Pool::Sapling | Pool::Orchard => SetSessionFile::MAX_BYTES,
+    };
+    let file = http.get(&url(origin, head.pool(), &route)?, limit).await?;
     Client::open(head, network, &file).map(Some)
 }
 
@@ -81,10 +92,13 @@ pub async fn fetch<T: Transport>(
     wanted: impl IntoIterator<Item = u32>,
 ) -> Result<BTreeMap<u32, CheckedGroup>, Error> {
     let batch = client.prepare(wanted)?;
-    let route = url(origin, "/query")?;
+    let route = url(origin, client.head.pool(), "/query")?;
     let mut responses = Vec::with_capacity(batch.bodies().len());
     for body in batch.bodies() {
-        responses.push(http.post(&route, body.to_vec(), RESPONSE_BYTES).await);
+        responses.push(
+            http.post(&route, body.to_vec(), client.response_bytes())
+                .await,
+        );
     }
     let responses = responses.into_iter().collect::<Result<Vec<_>, _>>()?;
     batch.finish(&responses)

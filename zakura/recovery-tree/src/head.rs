@@ -55,8 +55,8 @@ pub enum HeadError {
         /// The section level in the head.
         section: u8,
     },
-    /// One table cannot cover this many notes.
-    #[error("{0} notes are more than one table can cover")]
+    /// The tables of this pool cannot cover this many notes.
+    #[error("{0} notes are more than the pool's tables can cover")]
     TooManyNotes(u64),
 }
 
@@ -217,7 +217,7 @@ impl Head {
         }
         let (height, block_hash) = (reader.u32()?, reader.array()?);
         let notes = reader.u64()?;
-        if notes > layout.max_notes() {
+        if notes > layout.max_notes(pool) {
             return Err(HeadError::TooManyNotes(notes));
         }
         let table_id = reader.array()?;
@@ -242,7 +242,8 @@ impl Head {
         ))
     }
 
-    /// The bytes [`parse`](Self::parse) reads: at most 24,629 with the production sizes.
+    /// The bytes [`parse`](Self::parse) reads. With the production sizes these are at most 24,629
+    /// for Ironwood and 81,973 for Sapling and Orchard.
     ///
     /// Refuses a network name that is not 1 to 64 bytes long.
     pub fn encode(&self, network: &str) -> Result<Vec<u8>, EncodingError> {
@@ -466,7 +467,7 @@ impl CheckedHead<'_> {
             return Err(HeadPathError::WrongRowLayout);
         }
         let layout = self.layout;
-        // The group is full and the layout covers at most 2^24 notes.
+        // The group is full and the layout covers at most 2^27 notes.
         let position = group << layout.group_level();
         let (level, root) = self
             .known_root(position)
@@ -588,7 +589,7 @@ impl CheckedGroup {
 
 /// The number of full groups in a tree of at most [`GroupLayout::max_notes`] notes.
 pub(crate) fn full_groups(layout: GroupLayout, notes: u64) -> u32 {
-    // At most 2^16, so it fits.
+    // At most 2^19, so it fits.
     (notes / layout.group_notes()) as u32
 }
 

@@ -248,9 +248,13 @@ fn a_growing_tree_refuses_gaps_and_rows_and_notes_it_does_not_have() {
 
 #[test]
 fn a_tree_with_more_groups_than_a_table_has_rows_is_refused() {
-    let most = small_groups().max_notes();
+    let most = small_groups().max_notes(POOL);
     assert_eq!(most, 131_072);
-    assert_eq!(GroupLayout::PRODUCTION.max_notes(), 16_777_216);
+    assert_eq!(GroupLayout::PRODUCTION.max_notes(POOL), 16_777_216);
+    // The older pools can fill their whole trees.
+    for pool in [Pool::Sapling, Pool::Orchard] {
+        assert_eq!(GroupLayout::PRODUCTION.max_notes(pool), 1 << pool.depth());
+    }
     let mut tree = GroupTree::new(POOL, small_groups());
     tree.append(0, &vec![[1; 32]; most as usize]).unwrap();
     assert_eq!(
@@ -432,12 +436,24 @@ fn the_largest_head_has_the_longest_network_name_and_the_documented_size() {
     bytes.extend(name.as_bytes());
     bytes.extend(b"I\x08\x10");
     bytes.extend([0; 4 + 32]);
-    bytes.extend((layout.max_notes() - 1).to_le_bytes());
+    bytes.extend((layout.max_notes(POOL) - 1).to_le_bytes());
     bytes.extend([0; 32]);
     bytes.extend([1; 3 * 255 * 32]);
     assert_eq!(bytes.len(), 24_629);
     let head = Head::parse(&bytes, &name, POOL, layout).unwrap();
     assert_eq!(head.encode(&name), Ok(bytes.clone()));
+
+    // A Sapling or Orchard tree has up to 2,047 full sections before the open one.
+    for (pool, byte) in [(Pool::Sapling, b'S'), (Pool::Orchard, b'O')] {
+        let mut bytes = bytes[..6 + 64 + 3 + 36].to_vec();
+        bytes[6 + 64] = byte;
+        bytes.extend((layout.max_notes(pool) - 1).to_le_bytes());
+        bytes.extend([0; 32]);
+        bytes.extend([1; (2047 + 2 * 255) * 32]);
+        assert_eq!(bytes.len(), 81_973);
+        let head = Head::parse(&bytes, &name, pool, layout).unwrap();
+        assert_eq!(head.encode(&name), Ok(bytes));
+    }
 
     // One more byte in the name is refused, although its length byte is right.
     let longer = "n".repeat(65);
@@ -460,7 +476,7 @@ fn cut_and_extended_heads_and_rows_are_refused() {
     head.extend([0; 32]);
     assert_eq!(parse(&head), Err(EncodingError::TrailingBytes(32).into()));
     // A large note count has to be backed by bytes.
-    let notes = small_groups().max_notes();
+    let notes = small_groups().max_notes(POOL);
     head[NOTES..NOTES + 8].copy_from_slice(&notes.to_le_bytes());
     assert_eq!(parse(&head), Err(EncodingError::Truncated.into()));
 

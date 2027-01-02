@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `recovery_witness`: formats for Sapling and Orchard trees, whose rows are split over up to eight
+  tables that one query covers (`Split`, `SetManifest`, `SetSession`, `SetSessionFile`).
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Changed

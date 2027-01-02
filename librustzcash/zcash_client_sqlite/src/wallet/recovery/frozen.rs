@@ -15,6 +15,15 @@ fn anchor(tree: &TreeState) -> Vec<u8> {
     bytes
 }
 
+/// The stored form of a path to the root of `trusted`.
+fn encode(trusted: &TreeState, path: &RecoveryPath) -> Vec<u8> {
+    let mut bytes = anchor(trusted);
+    for sibling in path.path().siblings().iter().flatten() {
+        bytes.extend_from_slice(sibling);
+    }
+    bytes
+}
+
 pub(super) fn store(
     conn: &rusqlite::Transaction,
     pool: Pool,
@@ -36,11 +45,71 @@ pub(super) fn store(
     )?;
     for note in notes(conn, pool)? {
         if let Some(path) = path(conn, tree, pool, note.position, trusted)? {
-            let mut bytes = anchor(trusted);
-            for sibling in path.path().siblings().iter().flatten() {
-                bytes.extend_from_slice(sibling);
-            }
-            save.execute(params![bytes, code(pool), note.position])?;
+            save.execute(params![encode(trusted, &path), code(pool), note.position])?;
+        }
+    }
+    Ok(())
+}
+
+/// Stores paths that were made without sections or a tail, with the leaves they start from.
+pub(super) fn put(
+    conn: &rusqlite::Transaction,
+    pool: Pool,
+    trusted: &TreeState,
+    paths: &[RecoveryPath],
+) -> Result<(), SqliteClientError> {
+    let fits = |path: &RecoveryPath| {
+        path.root() == &trusted.root && u64::from(path.path().position()) < trusted.notes
+    };
+    if pool == Pool::Ironwood || !paths.iter().all(fits) {
+        return Err(SqliteClientError::RecoveryTreesChanged);
+    }
+    check_tip(
+        conn,
+        (trusted.height, trusted.block_hash),
+        std::iter::empty(),
+    )?;
+    check_owned_positions(conn, pool, paths.iter().map(|path| path.path().position()))?;
+    let mut save = conn.prepare_cached(
+        "INSERT INTO recovery_note_paths (pool, position, leaf, frozen_path) VALUES (?, ?, ?, ?)
+         ON CONFLICT (pool, position) DO UPDATE
+         SET leaf = excluded.leaf, frozen_path = excluded.frozen_path",
+    )?;
+    for path in paths {
+        save.execute(params![
+            code(pool),
+            path.path().position(),
+            path.leaf().as_bytes(),
+            encode(trusted, path)
+        ])?;
+    }
+    Ok(())
+}
+
+/// Removes the paths to trees after a block above `height`.
+pub(super) fn forget_above(conn: &Connection, height: u32) -> Result<(), SqliteClientError> {
+    let mut forget = conn.prepare_cached(
+        "UPDATE recovery_note_paths SET frozen_path = NULL WHERE pool = ? AND position = ?",
+    )?;
+    let stored = conn
+        .prepare_cached(
+            "SELECT pool, position, substr(frozen_path, 1, 4) FROM recovery_note_paths
+             WHERE frozen_path IS NOT NULL",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (pool, position, anchor_height) in stored {
+        // Anything too short to hold a height is damaged, and no use either.
+        let kept = <[u8; 4]>::try_from(anchor_height)
+            .is_ok_and(|bytes| u32::from_le_bytes(bytes) <= height);
+        if !kept {
+            forget.execute(params![pool, position])?;
         }
     }
     Ok(())

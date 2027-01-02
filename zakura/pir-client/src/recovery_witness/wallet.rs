@@ -1,12 +1,12 @@
 //! The wallet step: brings the stored recovery witnesses of a wallet up to one block.
 use super::{
-    Error, Head, LAYOUT, TreeState,
+    CheckedHead, Error, Head, LAYOUT, Leaf, Pool, TreeState,
     transport::{self, Transport},
 };
 use std::num::NonZeroU16;
 use zcash_client_backend::recovery::{
-    RecoveryHeadWrite,
-    zakura_recovery_tree::{HeadCheckError, HeadPathError},
+    FrozenRecoveryWrite, RecoveryHeadWrite, RecoveryPath,
+    zakura_recovery_tree::{HeadCheckError, HeadPathError, LowerSiblings, PathError, SectionLevel},
 };
 use zcash_primitives::block::BlockHash;
 
@@ -23,6 +23,10 @@ pub enum UpdateError<DbErr> {
     /// The head does not describe the trusted tree.
     #[error(transparent)]
     Head(#[from] HeadCheckError),
+    /// The head has another tree than the trusted one, and is of a block before it or after the
+    /// wallet's last scanned block. Trying again later can help.
+    #[error("the head at height {0} cannot be compared with the trusted tree yet")]
+    HeadElsewhere(u32),
     /// A row does not fit the head, or the wallet's own note does not.
     #[error(transparent)]
     Note(#[from] HeadPathError),
@@ -109,23 +113,147 @@ pub async fn update_recovery_witnesses_with_min_queries<T: Transport, DbT: Recov
         if u64::from(note.position) < head.notes()
             && head.needs_row(note.position, &note.leaf, note.siblings.as_ref())?
         {
-            wanted.push((LAYOUT.group_of(note.position), note));
+            wanted.push((note.position, note.leaf));
         }
     }
-    let mut siblings = Vec::new();
-    if !wanted.is_empty() {
-        let client = transport::open(origin, http, &head, network)
-            .await?
-            .ok_or(Error::NoTable)?
-            .with_min_queries(min_queries);
-        let groups = wanted.iter().map(|(group, _)| *group);
-        let checked = transport::fetch(origin, http, &client, groups).await?;
-        for (group, note) in wanted {
-            let group = checked.get(&group).ok_or(Error::NotCovered(group))?;
-            let lower = group.siblings(note.position, &note.leaf)?;
-            siblings.push((note.position, note.leaf, lower));
-        }
-    }
+    let siblings = fetch_siblings(origin, http, network, &head, wanted, min_queries).await?;
     db.put_recovery_head(&head, &siblings)
         .map_err(UpdateError::Wallet)
+}
+
+/// The checked siblings of notes in full groups, through one batch. Without notes, this requests
+/// nothing.
+async fn fetch_siblings<T: Transport, DbErr>(
+    origin: &str,
+    http: &T,
+    network: &str,
+    head: &CheckedHead<'_>,
+    wanted: Vec<(u32, Leaf)>,
+    min_queries: NonZeroU16,
+) -> Result<Vec<(u32, Leaf, LowerSiblings)>, UpdateError<DbErr>> {
+    if wanted.is_empty() {
+        return Ok(vec![]);
+    }
+    let client = transport::open(origin, http, head, network)
+        .await?
+        .ok_or(Error::NoTable)?
+        .with_min_queries(min_queries);
+    let groups = wanted
+        .iter()
+        .map(|(position, _)| LAYOUT.group_of(*position));
+    let checked = transport::fetch(origin, http, &client, groups).await?;
+    wanted
+        .into_iter()
+        .map(|(position, leaf)| {
+            let group = LAYOUT.group_of(position);
+            let group = checked.get(&group).ok_or(Error::NotCovered(group))?;
+            let lower = group.siblings(position, &leaf)?;
+            Ok((position, leaf, lower))
+        })
+        .collect()
+}
+
+/// Stores the path of every unspent note of a Sapling or Orchard tree that has stopped growing,
+/// without telling the server where the notes are.
+///
+/// `trusted` is the tree from a source the caller trusts, after a block that the wallet has
+/// scanned. The head can be of any block at which the tree was the same. So for a closed pool,
+/// each note's path is fetched once. Before that, this works as long as the last block that
+/// changed the tree is at or before the one of `trusted`.
+///
+/// If paths for `trusted` are stored already, nothing is requested. Otherwise this downloads the
+/// pool's head and fetches the groups of all notes in one batch. An update that fails stores
+/// nothing. Nothing is downloaded from elsewhere.
+///
+/// The path starts from the note's leaf, which the wallet has to know itself
+/// ([`FrozenRecoveryWrite::frozen_recovery_leaves`]). Notes without one get no path. This returns
+/// their number. Only the download of whole sections, which shows the server roughly where a
+/// note is, can give them a path.
+///
+/// Afterwards [`get_recovery_paths`] gives the paths for `trusted`. `network` is the name given to
+/// [`transport::head`].
+///
+/// [`get_recovery_paths`]: zcash_client_backend::recovery::RecoveryTreeRead::get_recovery_paths
+pub async fn update_frozen_recovery_paths<T: Transport, DbT: FrozenRecoveryWrite>(
+    origin: &str,
+    http: &T,
+    network: &str,
+    db: &mut DbT,
+    pool: Pool,
+    trusted: &TreeState,
+) -> Result<usize, UpdateError<DbT::Error>> {
+    if pool == Pool::Ironwood {
+        return Err(Error::Unsupported.into());
+    }
+    let scanned = db
+        .get_block_hash(trusted.height.into())
+        .map_err(UpdateError::Wallet)?;
+    if scanned != Some(BlockHash(trusted.block_hash)) {
+        return Err(UpdateError::NotInWalletChain(trusted.height));
+    }
+    let mut notes = Vec::new();
+    let mut without_leaf = 0;
+    for (position, leaf) in db
+        .frozen_recovery_leaves(pool)
+        .map_err(UpdateError::Wallet)?
+    {
+        match leaf {
+            Some(leaf) if u64::from(position) < trusted.notes => notes.push((position, leaf)),
+            Some(_) => {}
+            None => without_leaf += 1,
+        }
+    }
+    let positions: Vec<_> = notes.iter().map(|(position, _)| *position).collect();
+    let stored = db
+        .get_recovery_paths(SectionLevel::PRODUCTION, pool, &positions, trusted)
+        .map_err(UpdateError::Wallet)?;
+    if stored.iter().all(Option::is_some) {
+        return Ok(without_leaf);
+    }
+
+    let head = transport::head(origin, http, network, pool).await?;
+    let block = head.block();
+    let same_tree = TreeState {
+        height: block.height,
+        block_hash: block.block_hash,
+        ..*trusted
+    };
+    let head = match head.check(&same_tree) {
+        Ok(head) => head,
+        Err(error) => {
+            let (tip, _) = db
+                .get_max_height_hash()
+                .map_err(UpdateError::Wallet)?
+                .ok_or(UpdateError::NotInWalletChain(trusted.height))?;
+            let comparable = trusted.height..=u32::from(tip);
+            return Err(if comparable.contains(&block.height) {
+                error.into()
+            } else {
+                UpdateError::HeadElsewhere(block.height)
+            });
+        }
+    };
+    let (mut in_full_groups, mut paths) = (Vec::new(), Vec::new());
+    for (position, leaf) in notes {
+        if head.needs_row(position, &leaf, None)? {
+            in_full_groups.push((position, leaf));
+        } else {
+            paths.push((head.path(position, &leaf, None)?, leaf));
+        }
+    }
+    let one = NonZeroU16::MIN;
+    for (position, leaf, siblings) in
+        fetch_siblings(origin, http, network, &head, in_full_groups, one).await?
+    {
+        paths.push((head.path(position, &leaf, Some(&siblings))?, leaf));
+    }
+    let paths = paths
+        .into_iter()
+        .map(|(path, leaf)| RecoveryPath::new(path, leaf, trusted))
+        .collect::<Result<Vec<_>, PathError>>()
+        // The checked head has the trusted root, and its paths lead there.
+        .map_err(|_| Error::Malformed)?;
+    db.put_frozen_recovery_paths(pool, trusted, &paths)
+        .map_err(UpdateError::Wallet)?;
+    Ok(without_leaf)
 }

@@ -9,6 +9,8 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- `WalletDb` implements `recovery::FrozenRecoveryWrite` with the `recovery-trees` feature. It needs
+  no migration.
 - `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
   payments, and scanned those from before a restore in full.
 

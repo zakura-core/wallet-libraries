@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `recovery_witness::server::SetServer` answers one query from every table of a Sapling or Orchard
+  tree, and shares unchanged tables with the server it replaces.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Changed

@@ -112,3 +112,42 @@ fn network_names_are_checked() {
     assert!(NoteTree::new(&"n".repeat(65), Pool::Ironwood).is_err());
     assert!(NoteTree::new(&"n".repeat(64), Pool::Ironwood).is_ok());
 }
+
+#[test]
+fn sets_reuse_known_setups_and_heads_name_them() {
+    let mut tree = NoteTree::new(NETWORK, Pool::Sapling).unwrap();
+    assert!(tree.set_rows().is_none());
+    let head = tree.set_head(None, 1, [1; 32]).unwrap();
+    assert_eq!(head.block().table_id, NO_TABLE_ID);
+
+    tree.append(0, &hashes(0, 600, 0)).unwrap();
+    let set = tree.set_rows().unwrap().build(|_, _| None).unwrap();
+    assert_eq!((set.manifest().groups, set.publics().len()), (2, 1));
+    let head = tree.set_head(Some(&set), 9, [2; 32]).unwrap();
+    assert_eq!(expected_table(&head).unwrap(), Some(set.id()));
+    assert!(matches!(
+        tree.set_head(None, 9, [2; 32]),
+        Err(PublishError::TableNeeded(2))
+    ));
+
+    // A setup of the right length is taken as it is, and one of another length is not.
+    let digest = set.manifest().data_sha256[0];
+    let again = |public: Vec<u8>| {
+        tree.set_rows()
+            .unwrap()
+            .build(|rows, data| {
+                assert_eq!((rows, *data), (2048, digest));
+                Some(public.clone())
+            })
+            .unwrap()
+    };
+    assert_eq!(again(set.publics()[0].clone()).id(), set.id());
+    assert_eq!(again(vec![1]).id(), set.id());
+
+    // Another group needs another set.
+    tree.append(600, &hashes(600, 800, 0)).unwrap();
+    assert!(matches!(
+        tree.set_head(Some(&set), 10, [3; 32]),
+        Err(PublishError::WrongGroups { table: 2, tree: 3 })
+    ));
+}

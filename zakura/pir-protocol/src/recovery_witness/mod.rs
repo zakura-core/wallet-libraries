@@ -22,6 +22,9 @@
 //!   response echoes the header, then carries the encrypted row. [`query_bytes`] and
 //!   [`RESPONSE_BYTES`] give their exact lengths.
 //!
+//! One table is enough for Ironwood. Sapling and Orchard trees are larger, so their rows are split
+//! over a set of tables that one query covers together, see [`Split`] and [`SetManifest`].
+//!
 //! Everything here parses structure only. A row proves nothing until
 //! [`CheckedHead::check_row`] compares it with a head whose root the wallet trusts.
 use sha2::{Digest, Sha256};
@@ -33,9 +36,14 @@ pub use zakura_recovery_tree::{
 #[cfg(feature = "native")]
 pub mod native;
 mod session;
+mod set;
 mod table;
 
 pub use session::{Session, SessionFile};
+pub use set::{
+    MAX_TABLES, SET_MAGIC, SET_SCHEMA, SetManifest, SetSession, SetSessionFile, Split,
+    TABLE_RESPONSE_BYTES, max_head_bytes, set_response_bytes,
+};
 pub use table::{Manifest, Table, decode_row, encode_row};
 
 /// The format every manifest names; another is [`Error::Unsupported`].
@@ -67,7 +75,8 @@ pub const PUBLIC_BYTES: usize = 2 * ROW_BYTES * 22 / 8;
 pub const RESPONSE_BYTES: usize = HEADER_BYTES + ROW_BYTES * 10 / 8;
 /// The packing key every request uploads: one 54-bit word per coefficient of one block.
 const KEY_BYTES: usize = 2048 * 54 / 8;
-/// Bound on a served head, read before parsing. The longest head, with a 64-byte network name
+/// Bound on a served Ironwood head, read before parsing; [`max_head_bytes`] has the other pools'.
+/// The longest head, with a 64-byte network name
 /// and 255 each of section roots, group roots and leaf hashes, is about 24 KB.
 pub const MAX_HEAD_BYTES: usize = 32 * 1024;
 

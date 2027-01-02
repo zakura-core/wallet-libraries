@@ -79,7 +79,8 @@
 //! again to repair the tail.
 //!
 //! With the `orchard` feature, `RecoveryHeadRead` and `RecoveryHeadWrite` also support
-//! paths from a public Ironwood head and private queries.
+//! paths from a public Ironwood head and private queries. [`FrozenRecoveryWrite`] stores such
+//! paths for Sapling and Orchard.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -111,6 +112,8 @@ use crate::{
     },
 };
 
+mod frozen;
+pub use frozen::FrozenRecoveryWrite;
 #[cfg(feature = "orchard")]
 mod head;
 #[cfg(feature = "orchard")]

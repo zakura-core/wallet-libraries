@@ -6,7 +6,8 @@
 //!   the number of notes.
 //! - `recovery_note_paths` shares one row per note. A section number marks a complete
 //!   section path. Without it, siblings cover only a PIR group and the leaf is optional.
-//!   For frozen pools the same row can also hold the verified path to the final root.
+//!   For frozen pools the same row can also hold the verified path to the final root. Such a path
+//!   needs neither sections nor a tail.
 //! - `recovery_tail_blocks` holds the leaf hashes of the blocks after those sections, and of
 //!   sections that a rollback can still reach.
 //!
@@ -18,8 +19,8 @@ use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 
 use zcash_client_backend::recovery::{
-    BlockRef, MAX_TAIL_BLOCKS, MAX_TAIL_HASHES, RecoveryNote, RecoveryPath, RecoveryTreeRead,
-    RecoveryTreeWrite, restore_tail,
+    BlockRef, FrozenRecoveryWrite, MAX_TAIL_BLOCKS, MAX_TAIL_HASHES, RecoveryNote, RecoveryPath,
+    RecoveryTreeRead, RecoveryTreeWrite, restore_tail,
     zakura_recovery_tree::{
         AnchorTree, Leaf, NodeHash, PathError, Pool, SectionLevel, SectionPath, SectionRoot,
         SectionRoots, TailBlock, TreeState,
@@ -171,6 +172,25 @@ impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> Reco
         end_height: u32,
     ) -> Result<(), Self::Error> {
         self.transactionally(|wdb| forget_tail(wdb.conn.0, pool, section, end_height))
+    }
+}
+
+impl<C: BorrowMut<Connection>, P: consensus::Parameters, CL: Clock, R: Rng> FrozenRecoveryWrite
+    for WalletDb<C, P, CL, R>
+{
+    fn frozen_recovery_leaves(&self, pool: Pool) -> Result<Vec<(u32, Option<Leaf>)>, Self::Error> {
+        in_one_read(self.conn.borrow(), |conn| {
+            leaves::leaves(conn, &self.params, pool)
+        })
+    }
+
+    fn put_frozen_recovery_paths(
+        &mut self,
+        pool: Pool,
+        trusted: &TreeState,
+        paths: &[RecoveryPath],
+    ) -> Result<(), Self::Error> {
+        self.transactionally(|wdb| frozen::put(wdb.conn.0, pool, trusted, paths))
     }
 }
 
@@ -361,7 +381,8 @@ pub(crate) fn paths(
         .collect()
 }
 
-/// Check both the downloaded block and any matching scan record in this read snapshot.
+/// Check both the downloaded block and any matching scan record in this read snapshot. A scanned
+/// block is enough by itself, since a path from private queries comes without a download.
 fn matches_anchor(
     conn: &Connection,
     pool: Pool,
@@ -371,11 +392,15 @@ fn matches_anchor(
         &format!(
             "SELECT EXISTS (
                 SELECT 1 FROM recovery_tail_blocks t LEFT JOIN blocks b ON b.height = t.height
-                WHERE t.pool = ? AND t.height = ? AND t.block_hash = ?
+                WHERE t.pool = ?1 AND t.height = ?2 AND t.block_hash = ?3
                   AND (b.height IS NULL OR b.hash = t.block_hash)
-                  AND COALESCE(b.{}_commitment_tree_size = ?, 1)
+                  AND COALESCE(b.{prefix}_commitment_tree_size = ?4, 1)
+            ) OR EXISTS (
+                SELECT 1 FROM blocks
+                WHERE height = ?2 AND hash = ?3
+                  AND COALESCE({prefix}_commitment_tree_size = ?4, 1)
             )",
-            table_prefix(pool)
+            prefix = table_prefix(pool)
         ),
         params![
             code(pool),
@@ -471,7 +496,7 @@ fn remove_dependents(conn: &Connection) -> Result<(), SqliteClientError> {
             FROM recovery_tail_blocks GROUP BY pool
          )
          DELETE FROM recovery_note_paths
-         WHERE siblings IS NULL AND NOT EXISTS (
+         WHERE siblings IS NULL AND frozen_path IS NULL AND NOT EXISTS (
             SELECT 1 FROM tails t
             WHERE t.pool = recovery_note_paths.pool
             AND recovery_note_paths.position >= t.first
@@ -502,6 +527,7 @@ pub(crate) fn truncate_to_height(
     )?;
     // A later head must recheck any siblings that survive this rollback.
     conn.execute("DELETE FROM recovery_heads WHERE height > ?", [height])?;
+    frozen::forget_above(conn, height)?;
     remove_dependents(conn)
 }
 
@@ -792,5 +818,6 @@ pub(crate) fn forget_tail(
 mod frozen;
 #[cfg(feature = "orchard")]
 mod head;
+mod leaves;
 #[cfg(all(test, feature = "orchard"))]
 mod tests;

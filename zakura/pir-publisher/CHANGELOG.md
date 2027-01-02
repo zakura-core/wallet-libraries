@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `recovery_witness`: publish Sapling and Orchard trees with `NoteTree::set_rows`, `SetRows::build`
+  and `NoteTree::set_head`. Building reuses the setups of unchanged tables.
+
+### Changed
+
+- `recovery_witness::NoteTree::rows` returns rows for Ironwood only.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Changed

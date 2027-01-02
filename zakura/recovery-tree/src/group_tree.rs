@@ -19,8 +19,8 @@ pub enum GroupTreeError {
         /// The first position given.
         found: u64,
     },
-    /// One table cannot cover this many notes.
-    #[error("{0} notes are more than one table can cover")]
+    /// The tables of this pool cannot cover this many notes.
+    #[error("{0} notes are more than the pool's tables can cover")]
     TooManyNotes(u64),
     /// The tree cannot be cut to more notes than it has.
     #[error("the tree has {notes} notes and cannot be cut to {wanted}")]
@@ -42,7 +42,8 @@ pub enum GroupTreeError {
 /// last unfinished group and the few nodes above.
 ///
 /// Everything is kept in memory. With the most notes one table can cover, that is up to about
-/// 1.1 GB, and up to 1.6 GB for a moment while its lists grow.
+/// 1.1 GB, and up to 1.6 GB for a moment while its lists grow. A full Sapling or Orchard tree
+/// takes eight times as much.
 ///
 /// It takes leaf hashes as they are. Hash each [`Leaf`](crate::Leaf) with its own position.
 ///
@@ -116,7 +117,7 @@ impl GroupTree {
         }
         // Slice lengths always fit in 64 bits, and two of them do not overflow together.
         let notes = expected + leaf_hashes.len() as u64;
-        if notes > self.layout.max_notes() {
+        if notes > self.layout.max_notes(self.pool) {
             return Err(GroupTreeError::TooManyNotes(notes));
         }
         let full_before = full_groups(self.layout, expected);
