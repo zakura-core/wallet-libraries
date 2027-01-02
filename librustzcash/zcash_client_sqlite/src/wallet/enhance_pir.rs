@@ -871,10 +871,16 @@ pub(crate) fn apply_records<P: Parameters>(
         else {
             return Ok(result);
         };
-        let mut keys = super::switched_key::get_keys(tx)?;
-        let keys: Vec<_> = (discovery::funding(tx, id_tx)?.iter())
-            .filter_map(|(account, _)| keys.remove(account))
-            .collect();
+        let mut switched = super::switched_key::get_keys(tx)?;
+        let mut keys = vec![];
+        for (account, _) in discovery::funding(tx, id_tx)? {
+            if let Some(key) = switched.remove(&account) {
+                keys.push(key);
+                // The account can also pay from its existing keys, which then encrypt the records.
+                let account = super::get_account(tx, params, account)?;
+                keys.extend(account.and_then(|a| a.ufvk()?.orchard().cloned()));
+            }
+        }
         if keys.is_empty() {
             return Ok(result);
         }

@@ -486,11 +486,13 @@ impl AccountTracker {
     /// Replay the outputs of a spend in the same order as a full transaction. Every
     /// output must open with this account's keys, including change and ordinary
     /// padding. A missing or damaged reply must never look like an unused counter.
+    /// A payment from the account's `existing` key has no hybrid outputs, so no counters.
     #[cfg(feature = "hybrid-kem")]
     pub(super) fn read_private_spend(
         &mut self,
         compact: &CompactTx,
         records: &[crate::data_api::enhance_pir::EnhanceRecord],
+        existing: Option<&orchard::keys::FullViewingKey>,
     ) -> bool {
         use crate::data_api::enhance_pir::storage::{SenderOutput, sender_output};
         let Ok(view) = compact.validated_ironwood(IronwoodProjection::CompactWithPayloads) else {
@@ -504,7 +506,10 @@ impl AccountTracker {
             match sender_output(action, record, self.key.payment_viewing_key()) {
                 Some(SenderOutput::Ordinary) => (),
                 Some(SenderOutput::Hybrid(note, key, tag)) => payments.push((note, key, tag)),
-                None => return false,
+                None => match existing.and_then(|key| sender_output(action, record, key)) {
+                    Some(SenderOutput::Ordinary) => (),
+                    _ => return false,
+                },
             }
         }
         for (note, key, tag) in payments {

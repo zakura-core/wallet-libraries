@@ -2446,71 +2446,73 @@ fn private_sender_recovery_needs_no_change_tag_and_rewinds_with_the_spend() {
     assert_eq!(count(&st), 0);
 }
 
+/// Answers private queries about `bodies` until none is left. Each paid `fee`, and the last has
+/// transparent outputs if `transparent`.
+pub(super) fn answer(st: &mut Wallet, bodies: &[Transaction], fee: u64, transparent: bool) {
+    use zcash_client_backend::data_api::enhance_pir::{
+        EnhancePirStoreResult, EnhancePirWork, EnhancePirWrite, EnhanceRecord, EnhanceRecordParts,
+        EnhanceTransactionMetadata,
+    };
+
+    let last = bodies.last().unwrap().txid();
+    let mut public = None;
+    for _ in 0..10 {
+        let work = st.wallet().db().transaction_enhancement_work().unwrap();
+        let mut asked = false;
+        for item in work {
+            let TransactionEnhancementWork::Private(work) = item else {
+                continue;
+            };
+            match work {
+                EnhancePirWork::Rediscover(request) => {
+                    let block = blocks_at(st, request.height.into());
+                    let db = st.wallet_mut().db_mut();
+                    db.rebuild_ironwood_enhancement(request, &block).unwrap();
+                    asked = true;
+                }
+                EnhancePirWork::Query(request) => {
+                    let id = request.request_id();
+                    let Some(tx) = bodies.iter().find(|tx| tx.txid() == id.txid()) else {
+                        continue;
+                    };
+                    asked = true;
+                    let mut outputs = tx.ironwood_joinsplits().unwrap().outputs();
+                    let output = outputs.nth(id.output_index() as usize).unwrap().output;
+                    let expiry = tx.expiry_height().into();
+                    let record = EnhanceRecord::from_parts(EnhanceRecordParts {
+                        enc_ciphertext_suffix: output.enc_ciphertext()[52..].try_into().unwrap(),
+                        cv_net: [0; 32],
+                        out_ciphertext: *output.out_ciphertext(),
+                        has_transparent_inputs: false,
+                        has_transparent_outputs: transparent && tx.txid() == last,
+                        metadata: EnhanceTransactionMetadata::new(expiry, Some(fee)).unwrap(),
+                    });
+                    let db = st.wallet_mut().db_mut();
+                    let result = db.apply_ironwood_enhance_record(request, &record).unwrap();
+                    // A reply that arrives after the switch to a public lookup changes nothing.
+                    if public == Some(tx.txid()) {
+                        assert_eq!(result, EnhancePirStoreResult::AlreadyResolved);
+                    } else if result == EnhancePirStoreResult::LwdRequired {
+                        public = Some(tx.txid());
+                    }
+                }
+                EnhancePirWork::Suspended(_) => (),
+            }
+        }
+        if !asked {
+            return;
+        }
+    }
+    panic!("the wallet keeps asking");
+}
+
 /// A restored wallet can read its newest blocks first, and then asks about a payment before it knows
 /// that it sent it. Compact blocks also don't show that a payment has transparent outputs. Neither
 /// keeps it from the records that it needs to send again.
 #[tokio::test]
 async fn private_sender_recovery_works_in_any_order_and_with_transparent_outputs() {
     use TransparentLedgerMode::{PrivateRequired, Public};
-    use zcash_client_backend::data_api::{
-        enhance_pir::{
-            EnhancePirStoreResult, EnhancePirWork, EnhancePirWrite, EnhanceRecord,
-            EnhanceRecordParts, EnhanceTransactionMetadata,
-        },
-        transparent_ledger::TransparentLedgerWrite as _,
-    };
-
-    /// Answers private queries until none is left.
-    fn answer(st: &mut Wallet, bodies: &[Transaction; 2], transparent: bool) {
-        let mut public = None;
-        for _ in 0..10 {
-            let work = st.wallet().db().transaction_enhancement_work().unwrap();
-            let mut asked = false;
-            for item in work {
-                let TransactionEnhancementWork::Private(work) = item else {
-                    continue;
-                };
-                asked |= !matches!(work, EnhancePirWork::Suspended(_));
-                match work {
-                    EnhancePirWork::Rediscover(request) => {
-                        let block = blocks_at(st, request.height.into());
-                        let db = st.wallet_mut().db_mut();
-                        db.rebuild_ironwood_enhancement(request, &block).unwrap();
-                    }
-                    EnhancePirWork::Query(request) => {
-                        let id = request.request_id();
-                        let tx = bodies.iter().find(|tx| tx.txid() == id.txid()).unwrap();
-                        let mut outputs = tx.ironwood_joinsplits().unwrap().outputs();
-                        let output = outputs.nth(id.output_index() as usize).unwrap().output;
-                        let expiry = tx.expiry_height().into();
-                        let record = EnhanceRecord::from_parts(EnhanceRecordParts {
-                            enc_ciphertext_suffix: output.enc_ciphertext()[52..]
-                                .try_into()
-                                .unwrap(),
-                            cv_net: [0; 32],
-                            out_ciphertext: *output.out_ciphertext(),
-                            has_transparent_inputs: false,
-                            has_transparent_outputs: transparent && tx.txid() == bodies[1].txid(),
-                            metadata: EnhanceTransactionMetadata::new(expiry, Some(800)).unwrap(),
-                        });
-                        let db = st.wallet_mut().db_mut();
-                        let result = db.apply_ironwood_enhance_record(request, &record).unwrap();
-                        // A reply that arrives after the switch to a public lookup changes nothing.
-                        if public == Some(tx.txid()) {
-                            assert_eq!(result, EnhancePirStoreResult::AlreadyResolved);
-                        } else if result == EnhancePirStoreResult::LwdRequired {
-                            public = Some(tx.txid());
-                        }
-                    }
-                    EnhancePirWork::Suspended(_) => (),
-                }
-            }
-            if !asked {
-                return;
-            }
-        }
-        panic!("the wallet keeps asking");
-    }
+    use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerWrite as _;
 
     for (mode, transparent, change, newest_first) in [
         (PrivateRequired, false, true, false),
@@ -2557,12 +2559,12 @@ async fn private_sender_recovery_works_in_any_order_and_with_transparent_outputs
         };
         for height in order {
             st.scan_cached_blocks(height, 1);
-            answer(&mut st, &bodies, transparent);
+            answer(&mut st, &bodies, 800, transparent);
         }
         let again = st.wallet().db().suggest_scan_ranges().unwrap();
         if again.iter().any(|range| range.block_range().contains(&tip)) {
             st.scan_cached_blocks(tip, 1);
-            answer(&mut st, &bodies, transparent);
+            answer(&mut st, &bodies, 800, transparent);
         }
 
         let db = st.wallet_mut().db_mut();
@@ -2598,7 +2600,7 @@ async fn private_sender_recovery_works_in_any_order_and_with_transparent_outputs
         st.wallet_mut().db_mut().truncate_to_height(first).unwrap();
         st.wallet_mut().update_chain_tip(tip).unwrap();
         st.scan_cached_blocks(tip, 1);
-        answer(&mut st, &bodies, transparent);
+        answer(&mut st, &bodies, 800, transparent);
         assert!(ready(&st), "{case}, mined again");
     }
 }
