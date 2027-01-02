@@ -186,7 +186,7 @@ address hold the same receiver, and its scheme means the same in both.
 | Address | Mainnet | Testnet | Regtest | Tag field |
 | --- | --- | --- | --- | --- |
 | Shielded-only | `zu` | `zutest` | `zuregtest` | Fresh random bytes |
-| PIR discovery | `zpir` | `zpirtest` | `zpirregtest` | A discovery tag, see below |
+| PIR discovery | `zd` | `zdtest` | `zdregtest` | A discovery tag, see below |
 
 The PIR discovery prefix is provisional: ZIP 316 does not define it yet. An address with this prefix
 holds one receiver of typecode `0x05` and nothing else. Reject it with any other receiver or with
