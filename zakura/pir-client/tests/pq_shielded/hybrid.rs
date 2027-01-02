@@ -2409,12 +2409,14 @@ fn private_sender_recovery_needs_no_change_tag_and_rewinds_with_the_spend() {
         .wallet()
         .conn()
         .query_row(
-            "SELECT value,memo FROM sent_notes WHERE output_index=0",
+            "SELECT value,memo,to_address FROM sent_notes WHERE output_index=0",
             [],
-            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(sent, (50_000, memo("hybrid").as_slice().to_vec()));
+    // The note doesn't tell that its address was a hybrid one.
+    let unknown = None::<String>;
+    assert_eq!(sent, (50_000, memo("hybrid").as_slice().to_vec(), unknown));
     st.wallet_mut().db_mut().truncate_to_height(first).unwrap();
     assert_eq!(count(&st), 0);
 }

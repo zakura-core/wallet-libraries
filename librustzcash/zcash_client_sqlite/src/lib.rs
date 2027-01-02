@@ -3232,7 +3232,15 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
                     |row| row.get(0).map(TxRef),
                 )?;
                 for sent in recovered_sends {
-                    wallet::put_recovered_ironwood_send(db.conn.0, tx_ref, sent)?;
+                    let (from, index) = (*sent.account(), sent.index());
+                    wallet::put_recovered_ironwood_send(
+                        db.conn.0,
+                        tx_ref,
+                        from,
+                        index,
+                        sent.note_value(),
+                        sent.memo(),
+                    )?;
                 }
             }
             Ok(true)
@@ -4450,7 +4458,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         let params = self.params.clone();
         put_ironwood_outputs(self, &params, tx_ref, funding_account, &decrypted, |_| ())?;
         for sent in &sent {
-            wallet::put_recovered_ironwood_send(self.conn.0, tx_ref, sent)?;
+            let (from, index) = (*sent.account(), sent.index());
+            wallet::put_recovered_ironwood_send(
+                self.conn.0,
+                tx_ref,
+                from,
+                index,
+                sent.note_value(),
+                sent.memo(),
+            )?;
         }
         Ok(())
     }

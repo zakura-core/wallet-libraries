@@ -1540,23 +1540,28 @@ pub(crate) fn apply<P: Parameters>(
             value,
             memo,
         } => {
-            let receiver = Receiver::Orchard(recipient);
-            let recipient_address =
-                super::select_receiving_address(tx, params, from_account, &receiver)?
-                    .unwrap_or_else(|| receiver.to_zcash_address(params.network_type()));
-            super::put_sent_output(
-                tx,
-                params,
-                from_account,
-                tx_ref,
-                id.output_index() as usize,
-                &Recipient::External {
-                    recipient_address,
-                    output_pool: PoolType::Shielded(ShieldedPool::Ironwood),
-                },
-                value,
-                Some(&memo),
-            )?;
+            let index = id.output_index() as usize;
+            if let Some(recipient) = recipient {
+                let receiver = Receiver::Orchard(recipient);
+                let recipient_address =
+                    super::select_receiving_address(tx, params, from_account, &receiver)?
+                        .unwrap_or_else(|| receiver.to_zcash_address(params.network_type()));
+                super::put_sent_output(
+                    tx,
+                    params,
+                    from_account,
+                    tx_ref,
+                    index,
+                    &Recipient::External {
+                        recipient_address,
+                        output_pool: PoolType::Shielded(ShieldedPool::Ironwood),
+                    },
+                    value,
+                    Some(&memo),
+                )?;
+            } else {
+                super::put_recovered_ironwood_send(tx, tx_ref, from_account, index, value, &memo)?;
+            }
             tx.execute(
                 "DELETE FROM ironwood_enhance_outgoing_queue WHERE commitment_tree_position = :position",
                 named_params![":position": u64::from(request.position())],

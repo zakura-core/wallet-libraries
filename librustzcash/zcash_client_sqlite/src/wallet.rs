@@ -6359,16 +6359,19 @@ pub(crate) fn put_sent_output<P: consensus::Parameters>(
 pub(crate) fn put_recovered_ironwood_send(
     conn: &rusqlite::Transaction,
     tx_ref: TxRef,
-    sent: &zcash_client_backend::DecryptedOutput<::orchard::Note, AccountUuid>,
+    from: AccountUuid,
+    index: usize,
+    value: Zatoshis,
+    memo: &MemoBytes,
 ) -> Result<(), SqliteClientError> {
-    let from = get_account_ref(conn, *sent.account())?;
+    let from = get_account_ref(conn, from)?;
     upsert_sent_output(
         conn,
         tx_ref,
-        sent.index(),
+        index,
         (from, None, None, PoolType::Shielded(ShieldedPool::Ironwood)),
-        sent.note_value(),
-        Some(sent.memo()),
+        value,
+        Some(memo),
     )
 }
 

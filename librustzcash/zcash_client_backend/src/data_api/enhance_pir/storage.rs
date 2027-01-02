@@ -73,7 +73,8 @@ pub enum IronwoodOutgoingResult<AccountId> {
     /// An outgoing plaintext was recovered with exactly one candidate account.
     Recovered {
         from_account: AccountId,
-        recipient: Address,
+        /// Unknown for a hybrid payment, since its note has only a part of the address.
+        recipient: Option<Address>,
         value: Zatoshis,
         memo: MemoBytes,
     },
@@ -458,15 +459,20 @@ fn validate_record<DbT: EnhancePirStorage>(
                 let Some(fvk) = account.ufvk().and_then(|k| k.orchard()) else {
                     continue;
                 };
-                let mut sent = recover_outgoing(fvk, &pending, record);
+                let ordinary = |key| {
+                    let (note, to, memo) = recover_outgoing(key, &pending, record)?;
+                    Some((note, Some(to), memo))
+                };
+                let mut sent = ordinary(fvk);
                 // Only a JoinSplit can spend the notes of a switched key.
                 if sent.is_none() && is_joinsplit(record) {
                     if let Some(key) = db.get_switched_ironwood_key(account_id)? {
-                        sent = recover_outgoing(&key, &pending, record);
+                        sent = ordinary(&key);
                         if sent.is_none()
                             && let Some(payload) = db.ironwood_payload(pending.request_id)?
                         {
-                            sent = recover_hybrid(&key, &pending, record, &payload);
+                            sent = recover_hybrid(&key, &pending, record, &payload)
+                                .map(|(note, memo)| (note, None, memo));
                         }
                     }
                 }
@@ -649,7 +655,7 @@ fn recover_hybrid<AccountId>(
     pending: &PendingIronwoodOutgoing<AccountId>,
     record: &EnhanceRecord,
     payload: &OpaquePayload,
-) -> Option<(Note, Address, [u8; 512])> {
+) -> Option<(Note, [u8; 512])> {
     let output = JoinSplitOutput::from_parts(
         Option::from(ExtractedNoteCommitment::from_bytes(&pending.cmx))?,
         EphemeralKeyBytes(pending.ephemeral_key),
@@ -659,7 +665,7 @@ fn recover_hybrid<AccountId>(
     let rho = Option::from(Rho::from_bytes(&pending.nullifier))?;
     let (note, memo, _) = zcash_keys::hybrid::delivery::Candidate::new(&output, rho, payload)
         .recover(&key.to_ovk(Scope::External))?;
-    Some((note, note.recipient(), memo))
+    Some((note, memo))
 }
 
 /// Decrypts an output that the holder of `fvk` sent. Like whole-transaction decryption, it leaves
