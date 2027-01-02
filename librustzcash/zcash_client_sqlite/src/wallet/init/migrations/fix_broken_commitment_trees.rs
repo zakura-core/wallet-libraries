@@ -226,6 +226,7 @@ fn truncate_to_height<P: consensus::Parameters>(
             #[cfg(feature = "transparent-inputs")]
             public_input_freshness: false,
             defer_bulk_nullifier_prune: false,
+            pending_wal_truncate: false,
         };
         wdb.with_sapling_tree_mut(|tree| {
             tree.truncate_to_checkpoint(&truncation_height)?;
