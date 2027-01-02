@@ -37,6 +37,46 @@ fn recovered_notes_reopen_and_spend_into_ordinary_change() {
     assert_eq!(change[0].spending_key_scope(), Scope::Internal);
 }
 
+/// Signs the one Ironwood spend of `pczt` that needs the account's key, and proves it.
+#[cfg(feature = "pczt-tests")]
+pub(super) fn sign_and_prove(
+    pczt: pczt::Pczt,
+    usk: &zcash_keys::keys::UnifiedSpendingKey,
+) -> pczt::Pczt {
+    use zcash_primitives::transaction::{
+        builder::cached_orchard_proving_key, components::orchard::bundle_version_for_branch,
+    };
+
+    let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+    let mut signer = pczt::roles::signer::Signer::new(pczt).unwrap();
+    let mut signed = 0;
+    for index in 0.. {
+        match signer.sign_ironwood(index, &ask) {
+            Ok(()) => signed += 1,
+            Err(pczt::roles::signer::Error::InvalidIndex) => break,
+            Err(pczt::roles::signer::Error::IronwoodSign(
+                orchard::pczt::SignerError::WrongSpendAuthorizingKey,
+            )) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(signed, 1);
+    let signed = signer.finish();
+    let branch =
+        zcash_protocol::consensus::BranchId::try_from(*signed.global().consensus_branch_id())
+            .unwrap();
+    let pk = cached_orchard_proving_key(
+        bundle_version_for_branch(branch, orchard::ValuePool::Ironwood)
+            .unwrap()
+            .circuit_version(),
+    )
+    .expect("the current Ironwood circuit supports proving");
+    pczt::roles::prover::Prover::new(signed)
+        .create_ironwood_proof(pk)
+        .unwrap()
+        .finish()
+}
+
 /// Software PCZT signing spends a one-time note: the PCZT carries the one-time FVK, and
 /// the account's spend authorizing key signs it.
 #[cfg(feature = "pczt-tests")]
@@ -47,9 +87,6 @@ fn pczt_signs_and_proves_a_one_time_spend() {
         data_api::wallet::{ConfirmationsPolicy, input_selection::GreedyInputSelector},
         fees::{DustOutputPolicy, StandardFeeRule, standard::SingleOutputChangeStrategy},
         wallet::OvkPolicy,
-    };
-    use zcash_primitives::transaction::{
-        builder::cached_orchard_proving_key, components::orchard::bundle_version_for_branch,
     };
 
     let mut st = ironwood_wallet();
@@ -109,34 +146,7 @@ fn pczt_signs_and_proves_a_one_time_spend() {
         .unwrap();
     assert_eq!(spends_with_key, 1);
 
-    let ask = orchard::keys::SpendAuthorizingKey::from(account.usk().orchard());
-    let mut signer = pczt::roles::signer::Signer::new(pczt).unwrap();
-    let mut signed = 0;
-    for index in 0.. {
-        match signer.sign_ironwood(index, &ask) {
-            Ok(()) => signed += 1,
-            Err(pczt::roles::signer::Error::InvalidIndex) => break,
-            Err(pczt::roles::signer::Error::IronwoodSign(
-                orchard::pczt::SignerError::WrongSpendAuthorizingKey,
-            )) => {}
-            Err(e) => panic!("{e:?}"),
-        }
-    }
-    assert_eq!(signed, 1);
-    let signed = signer.finish();
-    let branch =
-        zcash_protocol::consensus::BranchId::try_from(*signed.global().consensus_branch_id())
-            .unwrap();
-    let pk = cached_orchard_proving_key(
-        bundle_version_for_branch(branch, orchard::ValuePool::Ironwood)
-            .unwrap()
-            .circuit_version(),
-    )
-    .expect("the current Ironwood circuit supports proving");
-    let proven = pczt::roles::prover::Prover::new(signed)
-        .create_ironwood_proof(pk)
-        .unwrap()
-        .finish();
+    let proven = sign_and_prove(pczt, account.usk());
     assert!(proven.ironwood().zkproof().is_some());
     st.extract_and_store_transaction_from_pczt(proven).unwrap();
 }
