@@ -59,7 +59,10 @@ pub struct CompactBlock {
 /// it can optionally include the minimum necessary data to detect payments to transparent addresses
 /// related to your wallet.
 /// It can also include post-quantum (PQ) transparent inputs and outputs.
+<<<<<<< HEAD
 /// For v7 it also carries Orchard key-switch spends and Ironwood JoinSplits.
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactTx {
     /// The index of the transaction within the block.
@@ -124,6 +127,7 @@ pub struct CompactTx {
     /// evidence that the transaction has no PQ outputs.
     #[prost(message, repeated, tag = "11")]
     pub pq_vout: ::prost::alloc::vec::Vec<CompactPqTxOut>,
+<<<<<<< HEAD
     /// \[32\] Unpaired v7 Orchard spend nullifiers (key switches), in transaction
     /// order. Populated when `LightdInfo.pqShieldedSupport` is true; does not
     /// append note commitments.
@@ -163,6 +167,8 @@ pub struct CompactIronwoodOutput {
     /// \[1690\] Opaque payload when requested; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub opaque_payload: ::prost::alloc::vec::Vec<u8>,
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 /// A compact representation of a transparent transaction input.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

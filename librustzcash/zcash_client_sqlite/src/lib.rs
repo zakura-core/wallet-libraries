@@ -5,6 +5,31 @@
 //! combination with [`zcash_client_backend`], it provides a full implementation of a SQLite-backed
 //! client for the Zcash network.
 //!
+//! # Scope
+//!
+//! This crate provides SQLite storage for a Zcash wallet:
+//!
+//! - implementations of the [`zcash_client_backend`] storage traits ([`WalletDb`],
+//!   [`BlockDb`]);
+//! - the wallet database schema, with the migrations that produce the schema
+//!   ([`wallet::init`]);
+//! - storage for note commitment trees ([`wallet::commitment_tree`]);
+//! - storage for pool migration state ([`pool_migration`]). This module implements the
+//!   storage traits from the `zcash_pool_migration` crate;
+//! - a way to run several wallet operations in one database transaction
+//!   ([`WalletDb::transactionally`]);
+//! - behind the `zewif` feature flag: wallet import from a ZeWIF (Zcash Wallet
+//!   Interchange Format) document.
+//!
+//! The following belong in other crates:
+//!
+//! - a wallet operation whose result does not depend on the storage system:
+//!   `zcash_client_backend`. Change computation is one example. This crate calls such an
+//!   operation, and does not implement the operation a second time;
+//! - the planning of a pool migration: `zcash_pool_migration`;
+//! - the canonical binary encoding of a type that this crate stores as a blob. This crate
+//!   calls the `read` and `write` functions that another crate provides for the type.
+//!
 //! # Design
 //!
 //! The light client is built around two SQLite databases:
@@ -40,7 +65,11 @@
 
 use incrementalmerkletree::Position;
 use nonempty::NonEmpty;
+<<<<<<< HEAD
 use rand_core::Rng;
+=======
+use rand::Rng;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 use secrecy::{ExposeSecret, SecretVec};
 use shardtree::{ShardTree, error::ShardTreeError, store::ShardStore};
 use zcash_client_backend::data_api::status::{
@@ -68,6 +97,10 @@ use std::{
     num::NonZeroU32,
     ops::Range,
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use subtle::ConditionallySelectable;
 use tracing::warn;
@@ -88,8 +121,13 @@ use zcash_client_backend::{
     TransferType,
     data_api::{
         self, Account, AccountBirthday, AccountMeta, AccountPurpose, AccountSource, AddressInfo,
+<<<<<<< HEAD
         BlockMetadata, ConsolidationNotes, DecryptedTransaction, InputSource, NoteFilter,
         NullifierQuery, OutputLockStore, ReceivedNotes, ReceivedTransactionOutput,
+=======
+        BlockMetadata, ChangeReceivers, DecryptedTransaction, InputSource, NoteFilter,
+        NullifierQuery, OutputLockStore, PutBlocksError, ReceivedNotes, ReceivedTransactionOutput,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         SAPLING_SHARD_HEIGHT, ScannedBlock, SeedRelevance, SentTransaction, TargetValue,
         TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletSummary, WalletWrite,
         Zip32Derivation,
@@ -97,17 +135,17 @@ use zcash_client_backend::{
         chain::{BlockSource, ChainState, CommitmentTreeRoot},
         error::{FindAccountForAddressError, LockError, RewindError},
         ll::{
-            self, LowLevelWalletRead, LowLevelWalletWrite, ReceivedSaplingOutput,
-            wallet::store_decrypted_tx,
+            self, LowLevelWalletRead, LowLevelWalletWrite, PutBlockMetaError,
+            ReceivedSaplingOutput, wallet::store_decrypted_tx,
         },
         scanning::{ScanPriority, ScanRange},
-        wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter},
+        wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight, input_selection::LockFilter},
     },
     proto::compact_formats::CompactBlock,
     wallet::{LockOwner, Note, NoteId, OutputRef, ReceivedNote, WalletTransparentOutput, WalletTx},
 };
 use zcash_keys::{
-    address::UnifiedAddress,
+    address::{Address, UnifiedAddress},
     keys::{
         AddressGenerationError::*, ReceiverRequirement, UnifiedAddressRequest,
         UnifiedFullViewingKey, UnifiedIncomingViewingKey, UnifiedSpendingKey,
@@ -122,11 +160,12 @@ use zcash_protocol::{
     consensus::{self, BlockHeight, TxIndex},
     memo::Memo,
     value::Zatoshis,
+    zip315,
 };
 use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 
 use crate::{
-    error::SqliteClientError,
+    error::{PutBlocksTransactionError, SqliteClientError},
     wallet::{chain_tip_height, commitment_tree::SqliteShardStore},
 };
 #[cfg(feature = "transparent-inputs")]
@@ -136,12 +175,15 @@ use wallet::{
     commitment_tree::{self, put_shard_roots},
     common::{TableConstants, unspent_notes_meta},
     scanning::replace_queue_entries,
-    upsert_address,
 };
 
 #[cfg(feature = "orchard")]
-use zcash_client_backend::data_api::{
-    IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, ll::ReceivedOrchardOutput,
+use zcash_client_backend::{
+    data_api::{
+        IRONWOOD_SHARD_HEIGHT, ORCHARD_SHARD_HEIGHT, ll::ReceivedOrchardOutput,
+        zip318::classify_decrypted_tx,
+    },
+    decrypt_transaction,
 };
 
 #[cfg(feature = "transparent-inputs")]
@@ -149,21 +191,31 @@ use {
     crate::wallet::transparent::ephemeral::schedule_ephemeral_address_checks,
     ::transparent::{
         address::TransparentAddress,
-        bundle::OutPoint,
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
+        bundle::{OutPoint, pq::bonsai},
     },
     ReceiverRequirement::*,
     std::time::SystemTime,
+    zcash_address::unified::Zip273Receiver,
     zcash_client_backend::{
         data_api::{
-            CoinbaseFilter, TransactionsInvolvingAddress, TransparentBalances,
-            ll::wallet::generate_transparent_gap_addresses,
+            CoinbaseFilter, PqReceiverRequest, TransactionExpiry, TransactionsInvolvingAddress,
+            TransparentBalances, ll::wallet::generate_transparent_gap_addresses,
         },
         decrypt_transaction_with_switched_keys,
         fees::StandardFeeRule,
-        wallet::TransparentAddressMetadata,
+        wallet::{TransparentAddressMetadata, TransparentAddressObservation},
     },
-    zcash_keys::keys::transparent::gap_limits::{AddressStore, GapLimits},
+    zcash_keys::{
+        address::TransparentReceiver,
+        keys::{
+            transparent::{
+                NonHardenedChildIndex, TransparentKeyScope,
+                gap_limits::{AddressStore, GapLimits, ReconcileOutcome},
+                window::Window,
+            },
+            zip273::{self, PqKeyIndex},
+        },
+    },
 };
 
 // `AddressCodec` is used only by `find_account_for_ephemeral_address`, which is
@@ -182,17 +234,20 @@ use {
 };
 
 #[cfg(any(test, feature = "test-dependencies", feature = "transparent-inputs"))]
-use {crate::wallet::encoding::KeyScope, zcash_keys::address::Address};
+use crate::wallet::encoding::KeyScope;
 
 #[cfg(any(test, feature = "test-dependencies", not(feature = "orchard")))]
 use zcash_protocol::PoolType;
 
-use rusqlite::hooks::{AuthAction, Authorization};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 #[cfg(feature = "unstable")]
 use {
     crate::chain::{BlockMeta, fsblockdb_with_blocks},
     std::{fs, io, path::PathBuf},
 };
+
+#[cfg(feature = "zip-48")]
+use {zcash_client_backend::data_api::Zip48Cosigner, zcash_keys::keys::transparent::zip48};
 
 pub mod chain;
 pub mod error;
@@ -321,6 +376,17 @@ pub use wallet::transparent_ledger::session::TransparentPirSession;
 /// A wrapper for the SQLite connection to the wallet database, along with a capability to read the
 /// system from the clock. A `WalletDb` encapsulates the full set of capabilities that are required
 /// in order to implement the [`WalletRead`], [`WalletWrite`] and [`WalletCommitmentTrees`] traits.
+///
+#[cfg_attr(
+    feature = "transparent-inputs",
+    doc = "
+Transparent coin storage supports legacy and PQ receivers; coin selection supports legacy coins.
+The transparent address metadata methods return `None` for PQ receivers, including in their
+original positions in batch queries. PQ history requests track completion per receiver;
+[`WalletWrite::notify_address_checked`] returns [`SqliteClientError::PqHistoryFilterMismatch`]
+for a PQ receiver's request that is not for mined transactions and all outputs.
+Marking a PQ receiver as exposed returns [`SqliteClientError::AddressNotRecognized`]."
+)]
 pub struct WalletDb<C, P, CL, R> {
     conn: C,
     params: P,
@@ -356,6 +422,113 @@ pub struct WalletHandleModes {
     /// Payload enhancement policy.
     #[cfg(feature = "orchard")]
     pub enhancement: EnhancementMode,
+}
+
+/// Wallet balances, heights, and subtree indices without scan-progress accounting.
+///
+/// This is the portion of [`WalletSummary`] that applications need when they already
+/// track sync progress through their own scan loop. Computing
+/// [`WalletSummary::progress`] requires scanning every stored `blocks` row against
+/// `scan_queue`, which can dominate `get_wallet_summary` for deep or fragmented
+/// wallets. [`WalletDb::get_wallet_snapshot`] returns this type and skips that work.
+///
+/// All fields are read inside a single SQLite transaction so the snapshot is
+/// internally consistent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletSnapshot<AccountId: Eq + std::hash::Hash> {
+    account_balances: HashMap<AccountId, zcash_client_backend::data_api::AccountBalance>,
+    chain_tip_height: BlockHeight,
+    fully_scanned_height: BlockHeight,
+    next_sapling_subtree_index: u64,
+    #[cfg(feature = "orchard")]
+    next_orchard_subtree_index: u64,
+    #[cfg(feature = "orchard")]
+    next_ironwood_subtree_index: u64,
+}
+
+impl<AccountId: Eq + std::hash::Hash> WalletSnapshot<AccountId> {
+    /// Constructs a new [`WalletSnapshot`] from its constituent parts.
+    pub fn new(
+        account_balances: HashMap<AccountId, zcash_client_backend::data_api::AccountBalance>,
+        chain_tip_height: BlockHeight,
+        fully_scanned_height: BlockHeight,
+        next_sapling_subtree_index: u64,
+        #[cfg(feature = "orchard")] next_orchard_subtree_index: u64,
+        #[cfg(feature = "orchard")] next_ironwood_subtree_index: u64,
+    ) -> Self {
+        Self {
+            account_balances,
+            chain_tip_height,
+            fully_scanned_height,
+            next_sapling_subtree_index,
+            #[cfg(feature = "orchard")]
+            next_orchard_subtree_index,
+            #[cfg(feature = "orchard")]
+            next_ironwood_subtree_index,
+        }
+    }
+
+    /// Returns the balances of accounts in the wallet, keyed by account ID.
+    pub fn account_balances(
+        &self,
+    ) -> &HashMap<AccountId, zcash_client_backend::data_api::AccountBalance> {
+        &self.account_balances
+    }
+
+    /// Returns the height of the current chain tip.
+    pub fn chain_tip_height(&self) -> BlockHeight {
+        self.chain_tip_height
+    }
+
+    /// Returns the height below which all blocks have been scanned by the wallet, ignoring blocks
+    /// below the wallet birthday.
+    pub fn fully_scanned_height(&self) -> BlockHeight {
+        self.fully_scanned_height
+    }
+
+    /// Returns the Sapling subtree index that should start the next range of subtree roots.
+    pub fn next_sapling_subtree_index(&self) -> u64 {
+        self.next_sapling_subtree_index
+    }
+
+    /// Returns the Orchard subtree index that should start the next range of subtree roots.
+    #[cfg(feature = "orchard")]
+    pub fn next_orchard_subtree_index(&self) -> u64 {
+        self.next_orchard_subtree_index
+    }
+
+    /// Returns the Ironwood subtree index that should start the next range of subtree roots.
+    #[cfg(feature = "orchard")]
+    pub fn next_ironwood_subtree_index(&self) -> u64 {
+        self.next_ironwood_subtree_index
+    }
+
+    /// Returns whether or not wallet scanning is complete.
+    pub fn is_synced(&self) -> bool {
+        self.chain_tip_height == self.fully_scanned_height
+    }
+
+    /// Combines this snapshot with a precomputed
+    /// [`Progress`](zcash_client_backend::data_api::Progress) value.
+    ///
+    /// Used by [`WalletRead::get_wallet_summary`] so that balance work is not
+    /// duplicated between the snapshot and full-summary paths.
+    pub fn into_wallet_summary(
+        self,
+        progress: zcash_client_backend::data_api::Progress,
+    ) -> WalletSummary<AccountId> {
+        WalletSummary::new(
+            self.account_balances,
+            self.chain_tip_height,
+            self.fully_scanned_height,
+            progress,
+            self.next_sapling_subtree_index,
+            #[cfg(feature = "orchard")]
+            self.next_orchard_subtree_index,
+            #[cfg(feature = "orchard")]
+            self.next_ironwood_subtree_index,
+        )
+    }
 }
 
 /// A wrapper for a SQLite transaction affecting the wallet database.
@@ -408,8 +581,8 @@ const EXTENSION_SCHEMA_PREFIX: &str = "ext_";
 ///
 /// # Authorization policy
 ///
-/// Every statement executed through this type runs under a SQLite authorizer that is
-/// installed only for the duration of that single statement. The authorizer:
+/// Every statement executed through this type runs under a SQLite authorizer that restricts
+/// only the statements executed through this type. The authorizer:
 ///
 /// - **allows** reads (`SELECT`, and reads of individual rows and columns) against any
 ///   table, so that extension statements may reference wallet data (for example, to
@@ -432,24 +605,60 @@ const EXTENSION_SCHEMA_PREFIX: &str = "ext_";
 /// [`WalletMigrator::with_external_migrations`]: crate::wallet::init::WalletMigrator::with_external_migrations
 pub struct ExtensionTransaction<'conn> {
     conn: &'conn rusqlite::Connection,
+    restricted: &'conn AtomicBool,
 }
 
-/// Removes the extension authorizer from a connection when dropped, ensuring the wallet's
-/// own statements are never subject to it (including when an extension statement fails).
+/// A connection with an authorizer that applies [`extension_authorizer`] while `restricted` is
+/// set, and allows every statement otherwise.
+///
+/// Dropping this value removes the authorizer from the connection.
 struct AuthorizerGuard<'conn> {
-    conn: &'conn rusqlite::Connection,
+    conn: &'conn mut rusqlite::Connection,
+    restricted: Arc<AtomicBool>,
+}
+
+impl<'conn> AuthorizerGuard<'conn> {
+    /// Installs the authorizer on `conn`, with `restricted` not set.
+    ///
+    /// Replaces any authorizer that `conn` has. Returns an error if SQLite refuses the
+    /// authorizer.
+    fn install(conn: &'conn mut rusqlite::Connection) -> Result<Self, rusqlite::Error> {
+        let restricted = Arc::new(AtomicBool::new(false));
+        let authorizer_restricted = Arc::clone(&restricted);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if authorizer_restricted.load(Ordering::Relaxed) {
+                extension_authorizer(ctx)
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+        Ok(Self { conn, restricted })
+    }
 }
 
 impl Drop for AuthorizerGuard<'_> {
     fn drop(&mut self) {
-        self.conn.authorizer(
-            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-        );
+        // If the removal fails, the authorizer stays, and allows every statement.
+        let _ = self
+            .conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
+/// Lifts the restriction of an [`AuthorizerGuard`] when dropped, so that the wallet's own
+/// statements are never subject to it (including when an extension statement fails).
+struct Restriction<'conn> {
+    restricted: &'conn AtomicBool,
+}
+
+impl Drop for Restriction<'_> {
+    fn drop(&mut self) {
+        self.restricted.store(false, Ordering::Relaxed);
     }
 }
 
 /// The authorizer callback enforcing the [`ExtensionTransaction`] policy.
-fn extension_authorizer(ctx: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+fn extension_authorizer(ctx: AuthContext<'_>) -> Authorization {
     let allow_if_extension = |table: &str| {
         if table.starts_with(EXTENSION_SCHEMA_PREFIX) {
             Authorization::Allow
@@ -477,14 +686,17 @@ fn extension_authorizer(ctx: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hook
 }
 
 impl<'conn> ExtensionTransaction<'conn> {
-    /// Runs `f` with the extension authorizer installed on the connection, removing it
-    /// again (even on error or panic) before returning.
+    /// Runs `f` with the statements of the connection restricted to those that
+    /// [`extension_authorizer`] allows, and lifts the restriction (even on error or panic)
+    /// before returning.
     fn with_authorizer<T>(
         &self,
         f: impl FnOnce() -> Result<T, rusqlite::Error>,
     ) -> Result<T, rusqlite::Error> {
-        self.conn.authorizer(Some(extension_authorizer));
-        let _guard = AuthorizerGuard { conn: self.conn };
+        self.restricted.store(true, Ordering::Relaxed);
+        let _restriction = Restriction {
+            restricted: self.restricted,
+        };
         f()
     }
 
@@ -856,6 +1068,62 @@ impl<C: Borrow<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     }
 }
 
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletDb<C, P, CL, R> {
+    /// The anchor-retention policy this wallet applies when it scans: the policy that its
+    /// [`WalletWrite::put_blocks`] passes to `put_blocks`, which a store that maintains this
+    /// wallet's note commitment trees by other means must apply as well, so that both retain
+    /// exactly the same anchors.
+    ///
+    /// Once the NU6.3 (Ironwood) activation height is reached, checkpoints on the anchor
+    /// retention grids are retained as durable anchors. The activation height is `None` (and so
+    /// anchor retention is inactive) on networks that do not yet have an assigned NU6.3
+    /// activation height.
+    ///
+    /// The grids are this wallet's configured interval TOGETHER WITH the interval every
+    /// in-flight migration was committed under. The latter comes from the database, not from
+    /// configuration: a migration's transfers are anchored to boundaries of its committed grid
+    /// and are provable only while those checkpoints survive, so an application that reopens the
+    /// wallet without reapplying a non-default interval must not thereby cause a scan to pass a
+    /// boundary that migration still needs. Retaining the union costs at most a few extra
+    /// checkpoints and makes that failure unreachable.
+    pub fn anchor_retention(&self) -> Result<Option<AnchorRetention>, SqliteClientError> {
+        self.params
+            .activation_height(consensus::NetworkUpgrade::Nu6_3)
+            .map(|from_height| {
+                let committed = pool_migration::active_anchor_bucket_intervals(self.conn.borrow())?;
+                Ok(AnchorRetention::union(
+                    from_height,
+                    zcash_protocol::zip318::BlockSpacing::for_network(&self.params),
+                    core::iter::once(self.anchor_retention_interval).chain(committed),
+                ))
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// Returns wallet balances, heights, and subtree indices without computing scan progress.
+    ///
+    /// Callers that track sync progress outside of [`WalletSummary::progress`] can
+    /// use this method to obtain the same balance and metadata information as
+    /// [`WalletRead::get_wallet_summary`] without computing the
+    /// `subtree_scan_progress` aggregates.
+    ///
+    /// Returns `Ok(None)` when the wallet has no chain tip or birthday, matching
+    /// the early-exit conditions of [`WalletRead::get_wallet_summary`]. Unlike
+    /// that method, a missing progress estimate does not force `None` — progress
+    /// is simply not computed.
+    pub fn get_wallet_snapshot(
+        &self,
+        confirmations_policy: ConfirmationsPolicy,
+    ) -> Result<Option<WalletSnapshot<AccountUuid>>, SqliteClientError> {
+        wallet::get_wallet_snapshot(
+            &self.conn.borrow().unchecked_transaction()?,
+            &self.params,
+            confirmations_policy,
+        )
+    }
+}
+
 impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     /// Shares the in-memory Enhance allowance across serialized handles of this wallet.
     /// Keep the session alive across syncs; a fresh session resets the allowance.
@@ -929,8 +1197,8 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     ///
     /// This has two main uses:
     /// - Ensuring that several [`WalletRead`] and/or [`WalletWrite`] operations either
-    ///   all succeed, or nothing happens. If an error occurs inside the given function,
-    ///   any operations completed by it are rolled back.
+    ///   all succeed, or nothing happens. If the given function returns an error, its
+    ///   writes are rolled back.
     /// - Amortizing the cost of database transactionality. If several identical
     ///   operations are planned in sequence (e.g. [`WalletWrite::store_decrypted_tx`]),
     ///   this function can be used to avoid the overhead of a separate database
@@ -992,6 +1260,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     /// [`ExtensionTransaction`] for the exact authorization policy. In particular, writes
     /// are permitted only against tables whose names begin with the `ext_` prefix.
     ///
+    /// This method replaces any SQLite authorizer that the application installed on the
+    /// connection, and does not restore that authorizer when it returns.
+    ///
     /// # Examples
     ///
     /// ```ignore
@@ -1022,10 +1293,15 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             &ExtensionTransaction<'_>,
         ) -> Result<A, E>,
     {
+<<<<<<< HEAD
         let tx = self.conn.borrow_mut().transaction()?;
         #[cfg(feature = "orchard")]
         let session = self.enhance_pir_session.transaction();
         let transparent_session = self.transparent_pir_session.transaction();
+=======
+        let guard = AuthorizerGuard::install(self.conn.borrow_mut())?;
+        let tx = guard.conn.transaction()?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         let mut wdb = WalletDb {
             conn: SqlTransaction(&tx),
             params: &self.params,
@@ -1046,7 +1322,10 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
             defer_bulk_nullifier_prune: false,
         };
         // Both handles hold shared references to the same transaction, so aliasing is fine.
-        let ext = ExtensionTransaction { conn: &tx };
+        let ext = ExtensionTransaction {
+            conn: &tx,
+            restricted: &guard.restricted,
+        };
         let result = f(&mut wdb, &ext)?;
         tx.commit()?;
         #[cfg(feature = "orchard")]
@@ -1066,6 +1345,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
     {
         self.transactionally(|wdb| {
             if let Some(anchor_height) = chain_tip_height(wdb.conn.0)? {
+<<<<<<< HEAD
                 wallet::commitment_tree::check_witnesses(
                     zcash_protocol::consensus::Parameters::activation_height(
                         &wdb.params,
@@ -1074,6 +1354,9 @@ impl<C: BorrowMut<rusqlite::Connection>, P, CL, R> WalletDb<C, P, CL, R> {
                     wdb.conn.0,
                     anchor_height,
                 )
+=======
+                wallet::commitment_tree::check_witnesses(wdb.conn.0, &wdb.params, anchor_height)
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             } else {
                 Ok(vec![])
             }
@@ -1528,21 +1811,32 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
         outpoint: &OutPoint,
         target_height: TargetHeight,
     ) -> Result<Option<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
+<<<<<<< HEAD
         wallet::transparent_ledger::with_read_snapshot(self.conn.borrow(), |conn| {
             let authority = self.input_authority(conn, target_height)?;
             self.admitted_transparent_output(conn, outpoint, target_height, &authority)
         })
+=======
+        wallet::transparent::get_wallet_transparent_output(
+            self.conn.borrow(),
+            &self.params,
+            outpoint,
+            Some(target_height),
+        )
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     #[cfg(feature = "transparent-inputs")]
     fn get_spendable_transparent_outputs(
         &self,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
         output_filter: CoinbaseFilter,
         lock_filter: LockFilter<'_>,
     ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
+<<<<<<< HEAD
         wallet::transparent_ledger::with_read_snapshot(self.conn.borrow(), |conn| {
             let authority = self.input_authority(conn, target_height)?;
             wallet::transparent_ledger::check_address_owners(
@@ -1564,17 +1858,31 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                 &authority,
             )
         })
+=======
+        wallet::transparent::get_spendable_transparent_outputs_for_addresses(
+            self.conn.borrow(),
+            &self.params,
+            std::slice::from_ref(address),
+            target_height,
+            confirmations_policy,
+            spend_purpose,
+            output_filter,
+            lock_filter,
+        )
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     #[cfg(feature = "transparent-inputs")]
     fn get_spendable_transparent_outputs_for_addresses(
         &self,
-        addresses: &[TransparentAddress],
+        addresses: &[TransparentReceiver],
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
         output_filter: CoinbaseFilter,
         lock_filter: LockFilter<'_>,
     ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
+<<<<<<< HEAD
         wallet::transparent_ledger::with_read_snapshot(self.conn.borrow(), |conn| {
             let authority = self.input_authority(conn, target_height)?;
             wallet::transparent_ledger::check_address_owners(
@@ -1596,6 +1904,34 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                 &authority,
             )
         })
+=======
+        wallet::transparent::get_spendable_transparent_outputs_for_addresses(
+            self.conn.borrow(),
+            &self.params,
+            addresses,
+            target_height,
+            confirmations_policy,
+            spend_purpose,
+            output_filter,
+            lock_filter,
+        )
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn get_immature_coinbase_outputs_for_addresses(
+        &self,
+        addresses: &[TransparentReceiver],
+        target_height: TargetHeight,
+        output_filter: CoinbaseFilter,
+    ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
+        wallet::transparent::get_immature_coinbase_outputs_for_addresses(
+            self.conn.borrow(),
+            &self.params,
+            addresses,
+            target_height,
+            output_filter,
+        )
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -1603,9 +1939,10 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
         &self,
         account: Self::AccountId,
         target_height: TargetHeight,
+        tx_version: zcash_primitives::transaction::TxVersion,
         confirmations_policy: ConfirmationsPolicy,
         output_filter: CoinbaseFilter,
-        address_allow_list: Option<&[TransparentAddress]>,
+        address_allow_list: Option<&[TransparentReceiver]>,
         target_value: TargetValue,
         max_inputs: usize,
         fee_rule: &StandardFeeRule,
@@ -1664,7 +2001,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
             &self.params,
             account,
             target_height,
+            tx_version,
             confirmations_policy,
+<<<<<<< HEAD
             exclude,
             ShieldedPool::Ironwood,
             wallet::common::NoteKeys::Switched,
@@ -1700,8 +2039,53 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
             wallet::common::NoteKeys::Switched,
             |params, pool, row| wallet::orchard::to_received_note(conn, params, pool, row),
             wallet::common::NoteRequest::Unspent,
+=======
+            output_filter,
+            address_allow_list,
+            target_value,
+            wallet::transparent::GatherLimit::Count(max_inputs),
+            &std::collections::BTreeSet::new(),
+            fee_rule,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             lock_filter,
         )
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn select_spendable_pq_outputs(
+        &self,
+        account: Self::AccountId,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        output_filter: CoinbaseFilter,
+        receivers: Option<&[TransparentReceiver]>,
+        exclude: &std::collections::BTreeSet<OutPoint>,
+        target_value: TargetValue,
+        max_input_bytes: usize,
+        lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
+        wallet::transparent::select_spendable_transparent_outputs(
+            self.conn.borrow(),
+            &self.params,
+            account,
+            target_height,
+            zcash_primitives::transaction::TxVersion::V7,
+            confirmations_policy,
+            output_filter,
+            receivers,
+            target_value,
+            wallet::transparent::GatherLimit::PqBytes(max_input_bytes),
+            exclude,
+            &StandardFeeRule::Zip317,
+            lock_filter,
+        )
+    }
+
+    fn get_change_receivers(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<ChangeReceivers, Self::Error> {
+        wallet::get_change_receivers(self.conn.borrow(), &self.params, account)
     }
 
     /// Returns metadata for the spendable notes in the wallet.
@@ -1719,6 +2103,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                 zcash_protocol::consensus::NetworkUpgrade::Nu7,
             ),
             self.conn.borrow(),
+            &self.params,
             ShieldedPool::Sapling,
             target_height,
             account_id,
@@ -1734,6 +2119,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                 zcash_protocol::consensus::NetworkUpgrade::Nu7,
             ),
             self.conn.borrow(),
+            &self.params,
             ShieldedPool::Orchard,
             target_height,
             account_id,
@@ -1751,6 +2137,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
                 zcash_protocol::consensus::NetworkUpgrade::Nu7,
             ),
             self.conn.borrow(),
+            &self.params,
             ShieldedPool::Ironwood,
             target_height,
             account_id,
@@ -1765,10 +2152,12 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> InputSour
             sapling_pool_meta,
             orchard_pool_meta,
             ironwood_pool_meta,
+            self.get_change_receivers(account_id)?,
         ))
     }
 }
 
+<<<<<<< HEAD
 #[cfg(feature = "orchard")]
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api::HybridAddressStore
     for WalletDb<C, P, CL, R>
@@ -2038,11 +2427,17 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R>
 
 impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRead
     for WalletDb<C, P, CL, R>
+=======
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters + zip315::Parameters, CL, R>
+    WalletRead for WalletDb<C, P, CL, R>
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 {
     type Error = SqliteClientError;
     type AccountId = AccountUuid;
     type Account = wallet::Account;
 
+    /// Returns a vector with the IDs of all accounts known to this wallet, in the order in which
+    /// the accounts were created.
     fn get_account_ids(&self) -> Result<Vec<Self::AccountId>, Self::Error> {
         Ok(wallet::get_account_ids(self.conn.borrow())?)
     }
@@ -2143,6 +2538,22 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         wallet::get_account_for_ufvk(self.conn.borrow(), &self.params, ufvk)
     }
 
+    #[cfg(feature = "zip-48")]
+    fn get_zip48_full_viewing_key(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Option<zip48::FullViewingKey>, Self::Error> {
+        wallet::zip48::get_full_viewing_key(self.conn.borrow(), &self.params, account)
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn get_zip48_cosigner(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Option<Zip48Cosigner>, Self::Error> {
+        wallet::zip48::get_cosigner(self.conn.borrow(), &self.params, account)
+    }
+
     fn list_addresses(&self, account: Self::AccountId) -> Result<Vec<AddressInfo>, Self::Error> {
         wallet::list_addresses(self.conn.borrow(), &self.params, account)
     }
@@ -2172,6 +2583,22 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
             request,
         )
         .map(|res| res.map(|(addr, _)| addr))
+    }
+
+    fn get_default_address(
+        &self,
+        account: Self::AccountId,
+        height: BlockHeight,
+    ) -> Result<Option<Address>, Self::Error> {
+        wallet::get_default_address(self.conn.borrow(), &self.params, account, height)
+    }
+
+    fn get_last_generated_address(
+        &self,
+        account: Self::AccountId,
+        height: BlockHeight,
+    ) -> Result<Option<Address>, Self::Error> {
+        wallet::get_last_generated_address(self.conn.borrow(), &self.params, account, height)
     }
 
     fn get_account_birthday(&self, account: Self::AccountId) -> Result<BlockHeight, Self::Error> {
@@ -2341,12 +2768,34 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
     }
 
     #[cfg(feature = "transparent-inputs")]
+    fn get_unspent_transparent_outpoints(
+        &self,
+    ) -> Result<HashMap<OutPoint, Self::AccountId>, Self::Error> {
+        wallet::transparent::get_unspent_outpoints(self.conn.borrow())
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn get_transparent_receiver_accounts(
+        &self,
+    ) -> Result<
+        HashMap<TransparentReceiver, (Self::AccountId, Option<TransparentKeyScope>)>,
+        Self::Error,
+    > {
+        Ok(
+            wallet::transparent::get_receiver_accounts(self.conn.borrow(), &self.params)?
+                .into_iter()
+                .map(|(address, owner)| (address.into(), owner))
+                .collect(),
+        )
+    }
+
+    #[cfg(feature = "transparent-inputs")]
     fn get_transparent_receivers(
         &self,
         account: Self::AccountId,
         include_change: bool,
         include_standalone: bool,
-    ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
+    ) -> Result<HashMap<TransparentReceiver, TransparentAddressMetadata>, Self::Error> {
         let key_scopes = Some(KeyScope::EXTERNAL)
             .into_iter()
             .chain(include_change.then_some(KeyScope::INTERNAL))
@@ -2356,7 +2805,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
             )
             .collect::<Vec<_>>();
 
-        wallet::transparent::get_transparent_receivers(
+        let legacy_receivers = wallet::transparent::get_transparent_receivers(
             self.conn.borrow(),
             &self.params,
             &self.gap_limits,
@@ -2364,6 +2813,44 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
             &key_scopes[..],
             None,
             false,
+        )?;
+        // The wallet stores post-quantum P2SH receivers only in the external key scope, so the
+        // result holds them whatever the values of `include_change` and `include_standalone`.
+        let pq_receivers = wallet::transparent::pq::watched_receivers(
+            self.conn.borrow(),
+            wallet::get_account_ref(self.conn.borrow(), account)?,
+            self.gap_limits.pq_external(),
+        )?;
+
+        Ok(legacy_receivers
+            .into_iter()
+            .map(|(address, metadata)| (address.into(), metadata))
+            .chain(
+                pq_receivers
+                    .into_iter()
+                    .map(|(receiver, metadata)| (receiver.into(), metadata)),
+            )
+            .collect())
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn get_pq_receiver_for_index(
+        &self,
+        account: Self::AccountId,
+        index: PqKeyIndex,
+    ) -> Result<Option<Zip273Receiver>, Self::Error> {
+        wallet::transparent::pq::receiver_for_index(self.conn.borrow(), account, index)
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn get_pq_spending_key_origins(
+        &self,
+        account: Self::AccountId,
+    ) -> Result<Vec<(bonsai::PublicKey, zip273::KeyOrigin)>, Self::Error> {
+        wallet::transparent::pq::spending_key_origins(
+            self.conn.borrow(),
+            self.params.network_type(),
+            account,
         )
     }
 
@@ -2416,15 +2903,71 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
     fn get_transparent_address_metadata(
         &self,
         account: Self::AccountId,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
     ) -> Result<Option<TransparentAddressMetadata>, Self::Error> {
-        wallet::transparent::get_transparent_address_metadata(
+        match address {
+            TransparentReceiver::Legacy(address) => {
+                wallet::transparent::get_transparent_address_metadata(
+                    self.conn.borrow(),
+                    &self.params,
+                    &self.gap_limits,
+                    account,
+                    address,
+                )
+            }
+            TransparentReceiver::Zip273(receiver) => wallet::transparent::pq::address_metadata(
+                self.conn.borrow(),
+                account,
+                receiver,
+                self.gap_limits.pq_external(),
+            ),
+        }
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn get_transparent_addresses_metadata(
+        &self,
+        account: Self::AccountId,
+        addresses: &[TransparentReceiver],
+    ) -> Result<Vec<Option<TransparentAddressMetadata>>, Self::Error> {
+        let legacy = addresses
+            .iter()
+            .filter_map(|addr| addr.legacy().copied())
+            .collect::<Vec<_>>();
+        let legacy_metadata = wallet::transparent::get_transparent_addresses_metadata(
             self.conn.borrow(),
             &self.params,
             &self.gap_limits,
             account,
-            address,
-        )
+            &legacy,
+        )?;
+        let mut legacy_metadata = legacy_metadata.into_iter();
+        addresses
+            .iter()
+            .map(|addr| match addr {
+                TransparentReceiver::Legacy(_) => Ok(legacy_metadata.next().flatten()),
+                TransparentReceiver::Zip273(_) => {
+                    self.get_transparent_address_metadata(account, addr)
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn recognize_internal_addresses(
+        &self,
+        account: Self::AccountId,
+        addresses: &[TransparentAddress],
+    ) -> Result<Vec<Option<NonHardenedChildIndex>>, Self::Error> {
+        let account_ref = wallet::get_account_ref(self.conn.borrow(), account)?;
+        Ok(wallet::transparent::recognize_internal_addresses(
+            self.conn.borrow(),
+            &self.params,
+            &self.gap_limits,
+            account_ref,
+            addresses,
+        )?
+        .into_indices())
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -2433,7 +2976,22 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         wallet::transparent::utxo_query_height(self.conn.borrow(), account_ref, &self.gap_limits)
     }
 
+    #[cfg(feature = "transparent-inputs")]
+    fn pq_p2sh_receiver_request(
+        &self,
+        account_id: Self::AccountId,
+    ) -> Result<Option<PqReceiverRequest<Self::AccountId>>, Self::Error> {
+        let account_ref = wallet::get_account_ref(self.conn.borrow(), account_id)?;
+        Ok(wallet::transparent::pq::receiver_request(
+            self.conn.borrow(),
+            account_ref,
+            self.gap_limits.pq_external(),
+        )?
+        .map(|indices| PqReceiverRequest::from_parts(account_id, indices)))
+    }
+
     fn transaction_data_requests(&self) -> Result<Vec<TransactionDataRequest>, Self::Error> {
+<<<<<<< HEAD
         wallet::transparent_ledger::with_read_snapshot(self.conn.borrow(), |conn| {
             // Transparent spend-detection and address-history requests are public discovery.
             // Resolve their authority, chain tip, and rows from one snapshot so a concurrent
@@ -2460,6 +3018,25 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
                         .into_iter()
                         .flatten(),
                 );
+=======
+        if let Some(_chain_tip_height) = wallet::chain_tip_height(self.conn.borrow())? {
+            let iter =
+                wallet::transaction_data_requests(self.conn.borrow(), &self.params)?.into_iter();
+
+            #[cfg(feature = "transparent-inputs")]
+            let iter = iter
+                .chain(wallet::transparent::transaction_data_requests(
+                    self.conn.borrow(),
+                    &self.params,
+                    _chain_tip_height,
+                )?)
+                .chain(wallet::transparent::pq::history_requests(
+                    self.conn.borrow(),
+                    &self.params,
+                    _chain_tip_height,
+                    self.gap_limits.pq_external(),
+                )?);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
                 Ok(iter.collect())
             } else {
@@ -2475,6 +3052,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
         txid: TxId,
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
+        spend_purpose: SpendPurpose,
     ) -> Result<Vec<ReceivedTransactionOutput>, Self::Error> {
         let outputs = wallet::get_received_outputs(
             self.conn.borrow(),
@@ -2482,6 +3060,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletRea
             txid,
             target_height,
             confirmations_policy,
+<<<<<<< HEAD
         )?;
         // Without current transparent authority, transparent outputs are not spendable however
         // many confirmations they gain.
@@ -2532,6 +3111,9 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> Transacti
             self.conn.borrow(),
             mode,
             self.transparent_ledger_mode,
+=======
+            spend_purpose,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         )
     }
     fn transaction_status_work_for(
@@ -3440,8 +4022,8 @@ impl<C, P, CL, R> WalletDb<C, P, CL, R> {
 }
 
 #[cfg(any(test, feature = "test-dependencies"))]
-impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletTest
-    for WalletDb<C, P, CL, R>
+impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters + zip315::Parameters, CL, R>
+    WalletTest for WalletDb<C, P, CL, R>
 {
     fn get_tx_history(
         &self,
@@ -3568,6 +4150,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletTes
                 zcash_protocol::consensus::NetworkUpgrade::Nu7,
             ),
             self.conn.borrow(),
+            &self.params,
             outpoint,
             target_height,
             &wallet::transparent_ledger::InputAuthority::Public,
@@ -3578,8 +4161,7 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> WalletTes
         &self,
         protocol: ShieldedPool,
     ) -> Result<Vec<ReceivedNote<Self::NoteRef, Note>>, <Self as InputSource>::Error> {
-        let (target_height, _) = self
-            .get_target_and_anchor_heights(NonZeroU32::MIN)?
+        let target_height = wallet::mempool_height(self.conn.borrow())?
             .ok_or(SqliteClientError::ChainHeightUnknown)?;
 
         let TableConstants {
@@ -3683,8 +4265,17 @@ where
     }
 }
 
+<<<<<<< HEAD
 impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     for WalletDb<C, P, CL, R>
+=======
+impl<
+    C: BorrowMut<rusqlite::Connection>,
+    P: consensus::Parameters + zip315::Parameters,
+    CL: Clock,
+    R: Rng,
+> WalletWrite for WalletDb<C, P, CL, R>
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 {
     type UtxoRef = UtxoId;
 
@@ -3726,11 +4317,42 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         })
     }
 
+    #[cfg(feature = "zip-48")]
+    fn import_account_zip48(
+        &mut self,
+        account_name: &str,
+        fvk: &zip48::FullViewingKey,
+        birthday: &AccountBirthday,
+        key_source: Option<&str>,
+        cosigner: Option<&Zip48Cosigner>,
+    ) -> Result<Self::Account, <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| {
+            wdb.import_account_zip48(account_name, fvk, birthday, key_source, cosigner)
+        })
+    }
+
     fn delete_account(
         &mut self,
         account_uuid: <Self as WalletRead>::AccountId,
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.transactionally(|wdb| wdb.delete_account(account_uuid))
+    }
+
+    fn set_account_name(
+        &mut self,
+        account_uuid: <Self as WalletRead>::AccountId,
+        name: &str,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.set_account_name(account_uuid, name))
+    }
+
+    #[cfg(feature = "transparent-key-import")]
+    fn import_standalone_transparent_address(
+        &mut self,
+        account: <Self as WalletRead>::AccountId,
+        address: TransparentAddress,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.import_standalone_transparent_address(account, address))
     }
 
     #[cfg(feature = "transparent-key-import")]
@@ -3808,12 +4430,29 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         self.transactionally(|wdb| wdb.prune_scan_queue_below(height, retain_with_priority))
     }
 
+    fn queue_rescan(
+        &mut self,
+        range: Range<BlockHeight>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.queue_rescan(range))
+    }
+
+    fn queue_recovery(
+        &mut self,
+        pool: ShieldedPool,
+        from: BlockHeight,
+        to: Option<BlockHeight>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.queue_recovery(pool, from, to))
+    }
+
     #[tracing::instrument(skip_all, fields(height = blocks.first().map(|b| u32::from(b.height())), count = blocks.len()))]
     #[allow(clippy::type_complexity)]
     fn put_blocks(
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
+<<<<<<< HEAD
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.transactionally(|wdb| {
             wdb.defer_bulk_nullifier_prune = true;
@@ -3877,6 +4516,14 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
             }
         }
         Ok(())
+=======
+    ) -> Result<(), PutBlocksError<<Self as WalletRead>::Error>> {
+        self.transactionally(|wdb| {
+            wdb.put_blocks(from_state, blocks)
+                .map_err(PutBlocksTransactionError::Batch)
+        })
+        .map_err(PutBlocksTransactionError::into_put_blocks_error)
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     fn put_received_transparent_utxo(
@@ -3958,9 +4605,10 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         n: usize,
+        expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
-        self.transactionally(|wdb| wdb.reserve_next_n_ephemeral_addresses(account_id, n))
+        self.transactionally(|wdb| wdb.reserve_next_n_ephemeral_addresses(account_id, n, expiry))
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -3968,9 +4616,41 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         n: usize,
+        expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
-        self.transactionally(|wdb| wdb.reserve_next_n_internal_addresses(account_id, n))
+        self.transactionally(|wdb| wdb.reserve_next_n_internal_addresses(account_id, n, expiry))
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        account_id: <Self as WalletRead>::AccountId,
+        start: PqKeyIndex,
+        receivers: &[Zip273Receiver],
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.store_pq_p2sh_receivers(account_id, start, receivers))
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn register_pq_spending_key(
+        &mut self,
+        account: <Self as WalletRead>::AccountId,
+        index: PqKeyIndex,
+        public_key: bonsai::PublicKey,
+        mode: bonsai::KeyMode,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.register_pq_spending_key(account, index, public_key, mode))
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn expose_internal_addresses(
+        &mut self,
+        account_id: <Self as WalletRead>::AccountId,
+        addresses: &[TransparentAddress],
+        expiry: TransactionExpiry,
+    ) -> Result<Vec<Option<NonHardenedChildIndex>>, <Self as WalletRead>::Error> {
+        self.transactionally(|wdb| wdb.expose_internal_addresses(account_id, addresses, expiry))
     }
 
     fn set_transaction_status(
@@ -3991,7 +4671,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
     #[cfg(feature = "transparent-inputs")]
     fn schedule_next_check(
         &mut self,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
         offset_seconds: u32,
     ) -> Result<Option<SystemTime>, <Self as WalletRead>::Error> {
         self.transactionally(|wdb| wdb.schedule_next_check(address, offset_seconds))
@@ -4000,7 +4680,7 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
     #[cfg(feature = "transparent-inputs")]
     fn mark_transparent_addresses_exposed(
         &mut self,
-        exposures: &[(TransparentAddress, BlockHeight)],
+        exposures: &[(TransparentReceiver, BlockHeight)],
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.transactionally(|wdb| wdb.mark_transparent_addresses_exposed(exposures))
     }
@@ -4068,6 +4748,7 @@ where
     }
 }
 
+<<<<<<< HEAD
 /// Puts the payloads that an earlier scan of the same block saved into a transaction from a scan
 /// that did not have them all. The block does not confirm a payload, so the saved one stays.
 #[cfg(feature = "orchard")]
@@ -4486,6 +5167,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
 }
 
 impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
+=======
+impl<P: consensus::Parameters + zip315::Parameters, CL: Clock, R: Rng> WalletWrite
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     for WalletDb<SqlTransaction<'_>, P, CL, R>
 {
     type UtxoRef = UtxoId;
@@ -4530,10 +5214,19 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                 ),
                 key_source: key_source.map(|s| s.to_owned()),
             },
-            wallet::ViewingKey::Full(Box::new(ufvk)),
+            wallet::ViewingKey::full(ufvk)?,
             birthday,
             #[cfg(feature = "transparent-inputs")]
             &self.gap_limits,
+        )?;
+        #[cfg(feature = "pq-transparent")]
+        wallet::transparent::pq::provision_new_account(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account.internal_id(),
+            seed,
+            zip32_account_index,
         )?;
 
         Ok((account.id(), usk))
@@ -4571,10 +5264,19 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                 ),
                 key_source: key_source.map(|s| s.to_owned()),
             },
-            wallet::ViewingKey::Full(Box::new(ufvk)),
+            wallet::ViewingKey::full(ufvk)?,
             birthday,
             #[cfg(feature = "transparent-inputs")]
             &self.gap_limits,
+        )?;
+        #[cfg(feature = "pq-transparent")]
+        wallet::transparent::pq::provision_new_account(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account.internal_id(),
+            seed,
+            account_index,
         )?;
 
         Ok((account, usk))
@@ -4596,9 +5298,30 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                 purpose,
                 key_source: key_source.map(|s| s.to_owned()),
             },
-            wallet::ViewingKey::Full(Box::new(ufvk.to_owned())),
+            wallet::ViewingKey::full(ufvk.to_owned())?,
             birthday,
             #[cfg(feature = "transparent-inputs")]
+            &self.gap_limits,
+        )
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn import_account_zip48(
+        &mut self,
+        account_name: &str,
+        fvk: &zip48::FullViewingKey,
+        birthday: &AccountBirthday,
+        key_source: Option<&str>,
+        cosigner: Option<&Zip48Cosigner>,
+    ) -> Result<Self::Account, <Self as WalletRead>::Error> {
+        wallet::zip48::import_account(
+            self.conn.0,
+            &self.params,
+            account_name,
+            fvk,
+            birthday,
+            key_source,
+            cosigner,
             &self.gap_limits,
         )
     }
@@ -4610,14 +5333,44 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         wallet::delete_account(self.conn.0, account_uuid)
     }
 
+    fn set_account_name(
+        &mut self,
+        account_uuid: <Self as WalletRead>::AccountId,
+        name: &str,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::set_account_name(self.conn.0, account_uuid, name)
+    }
+
+    #[cfg(feature = "transparent-key-import")]
+    fn import_standalone_transparent_address(
+        &mut self,
+        account: <Self as WalletRead>::AccountId,
+        address: TransparentAddress,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::import_standalone_transparent_address(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account,
+            address,
+        )
+        .map(|_inserted| ())
+    }
+
     #[cfg(feature = "transparent-key-import")]
     fn import_standalone_transparent_pubkey(
         &mut self,
         account: <Self as WalletRead>::AccountId,
         pubkey: secp256k1::PublicKey,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::import_standalone_transparent_pubkey(self.conn.0, &self.params, account, pubkey)
-            .map(|_inserted| ())
+        wallet::import_standalone_transparent_pubkey(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account,
+            pubkey,
+        )
+        .map(|_inserted| ())
     }
 
     #[cfg(feature = "transparent-key-import")]
@@ -4626,8 +5379,14 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         account: <Self as WalletRead>::AccountId,
         pubkeys: &[secp256k1::PublicKey],
     ) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::import_standalone_transparent_pubkeys(self.conn.0, &self.params, account, pubkeys)
-            .map(|_inserted| ())
+        wallet::import_standalone_transparent_pubkeys(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account,
+            pubkeys,
+        )
+        .map(|_inserted| ())
     }
 
     #[cfg(feature = "transparent-key-import")]
@@ -4636,7 +5395,13 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         account: <Self as WalletRead>::AccountId,
         script: zcash_script::script::Redeem,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        wallet::import_standalone_transparent_script(self.conn.0, &self.params, account, script)
+        wallet::import_standalone_transparent_script(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account,
+            script,
+        )
     }
 
     fn get_next_available_address(
@@ -4661,6 +5426,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         diversifier_index: DiversifierIndex,
         request: UnifiedAddressRequest,
     ) -> Result<Option<UnifiedAddress>, <Self as WalletRead>::Error> {
+<<<<<<< HEAD
         let account = self
             .get_account(account)?
             .ok_or(SqliteClientError::AccountUnknown)?;
@@ -4700,6 +5466,60 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             }
             if index.increment().is_err() {
                 break;
+=======
+        if let Some(account) = self.get_account(account)? {
+            match account.uivk().address(diversifier_index, request) {
+                Ok(address) => {
+                    let chain_tip_height = wallet::chain_tip_height(self.conn.borrow())?;
+                    let recorded = wallet::upsert_address_and_reconcile(
+                        self.conn.borrow(),
+                        &self.params,
+                        account.internal_id(),
+                        diversifier_index,
+                        &address,
+                        Some(chain_tip_height.unwrap_or(account.birthday())),
+                        true,
+                        #[cfg(feature = "transparent-inputs")]
+                        &self.gap_limits,
+                    );
+
+                    match recorded {
+                        Ok(_) => Ok(Some(address)),
+                        // The wallet exposed this address with the default receivers of another
+                        // epoch. The table keeps the address that the wallet first exposed.
+                        Err(SqliteClientError::DiversifierIndexReuse(_, exposed))
+                            if matches!(request, UnifiedAddressRequest::AllAvailableKeys(_))
+                                && wallet::is_default_type_address(
+                                    &account.uivk(),
+                                    diversifier_index,
+                                    &exposed,
+                                ) =>
+                        {
+                            Ok(Some(address))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                #[cfg(feature = "transparent-inputs")]
+                Err(InvalidTransparentChildIndex(_)) => Ok(None),
+                Err(InvalidSaplingDiversifierIndex(_)) => Ok(None),
+                // The UIVK lacks the post-quantum P2SH receiver that the request requires. The
+                // wallet then gives out the receiver that it stores at the key index equal to
+                // `diversifier_index`, which a signer may have provisioned.
+                #[cfg(feature = "transparent-inputs")]
+                Err(e) => match wallet::pq_requirements(&account, request) {
+                    Some(requirements) => wallet::expose_stored_pq_address(
+                        self.conn.0,
+                        &self.params,
+                        &account,
+                        diversifier_index,
+                        requirements,
+                    ),
+                    None => Err(SqliteClientError::AddressGeneration(e)),
+                },
+                #[cfg(not(feature = "transparent-inputs"))]
+                Err(e) => Err(SqliteClientError::AddressGeneration(e)),
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             }
         }
         Ok(addresses)
@@ -4726,13 +5546,51 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         wallet::scanning::prune_scan_queue_below(self.conn.0, height, retain_with_priority)
     }
 
+    fn queue_rescan(
+        &mut self,
+        range: Range<BlockHeight>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::scanning::queue_rescan(self.conn.0, range)
+    }
+
+    fn queue_recovery(
+        &mut self,
+        pool: ShieldedPool,
+        from: BlockHeight,
+        to: Option<BlockHeight>,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        wallet::scanning::queue_recovery(self.conn.0, &self.params, pool, from, to)
+    }
+
     #[allow(clippy::type_complexity)]
     fn put_blocks(
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<<Self as WalletRead>::AccountId>>,
+<<<<<<< HEAD
     ) -> Result<(), <Self as WalletRead>::Error> {
         self.store_scanned_blocks(from_state, blocks)
+=======
+    ) -> Result<(), PutBlocksError<<Self as WalletRead>::Error>> {
+        let anchor_retention = self.anchor_retention().map_err(PutBlocksError::Wallet)?;
+        let chain_tip = wallet::chain_tip_height(self.conn.borrow())
+            .map_err(|e| PutBlocksError::Wallet(SqliteClientError::from(e)))?;
+
+        ll::wallet::put_blocks::<_, _, SqliteClientError, commitment_tree::Error>(
+            self,
+            &self.params.clone(),
+            #[cfg(feature = "transparent-inputs")]
+            self.gap_limits,
+            from_state,
+            blocks,
+            chain_tip,
+            anchor_retention.as_ref(),
+        )
+        .map_err(|error| match error {
+            ll::wallet::PutBlocksError::Continuity(error) => PutBlocksError::Continuity(error),
+            other => PutBlocksError::Wallet(SqliteClientError::from(other)),
+        })
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     fn put_received_transparent_utxo(
@@ -4740,7 +5598,36 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         _output: &WalletTransparentOutput<<Self as WalletRead>::AccountId>,
     ) -> Result<Self::UtxoRef, <Self as WalletRead>::Error> {
         #[cfg(feature = "transparent-inputs")]
+<<<<<<< HEAD
         return self.put_received_utxo(_output, None);
+=======
+        return {
+            if let Some(mined_height) = _output.mined_height() {
+                wallet::scanning::extend_chain_tip_to(self.conn.0, &self.params, mined_height)?;
+            }
+            let (account_id, _, key_scope, utxo_id) =
+                wallet::transparent::put_received_transparent_utxo(
+                    self.conn.0,
+                    &self.params,
+                    &self.gap_limits,
+                    _output,
+                )?;
+
+            if let Some(t_key_scope) = <Option<TransparentKeyScope>>::from(key_scope) {
+                wallet::transparent::generate_gap_addresses(
+                    self.conn.0,
+                    &self.params,
+                    &self.gap_limits,
+                    account_id,
+                    t_key_scope,
+                    UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
+                    true,
+                )?;
+            }
+
+            Ok(utxo_id)
+        };
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         #[cfg(not(feature = "transparent-inputs"))]
         panic!(
@@ -4752,6 +5639,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         d_tx: DecryptedTransaction<Transaction, <Self as WalletRead>::AccountId>,
     ) -> Result<(), <Self as WalletRead>::Error> {
+        if let Some(mined_height) = d_tx.mined_height() {
+            wallet::scanning::extend_chain_tip_to(self.conn.0, &self.params, mined_height)?;
+        }
         let chain_tip = wallet::chain_tip_height(self.conn.borrow())?
             .ok_or(SqliteClientError::ChainHeightUnknown)?;
         #[cfg(feature = "orchard")]
@@ -4816,6 +5706,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         transactions: &[SentTransaction<<Self as WalletRead>::AccountId>],
     ) -> Result<(), <Self as WalletRead>::Error> {
+<<<<<<< HEAD
         // Consuming transparent inputs requires transparent authority, checked before each
         // transaction is staged; a failure rolls back the whole batch. Transparent inputs are
         // read from the transaction itself rather than from caller-supplied metadata, and this
@@ -4841,6 +5732,31 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                 wallet::switched_key::set_key(self.conn.0, &self.params, account, key)?;
             }
             wallet::store_transaction_to_be_sent(
+=======
+        // Every account's key, not just the sending one, and for the same reason the enhance path
+        // uses every account's: `is_send_to_self` is refuted by an output on an address that is
+        // the wallet's but EXTERNAL to the account. Decrypting under the sender's key alone would
+        // leave a cross-account output undecryptable and therefore uncounted, so a transaction
+        // paying another account of this same wallet could be judged send-to-self here and not
+        // send-to-self once it mined, which is precisely the relabelling the classification's
+        // monotonicity contract forbids.
+        #[cfg(feature = "orchard")]
+        let ufvks = self.get_unified_full_viewing_keys()?;
+        // The wallet's OWN grid, not the specified default. Unlike the enhance path — which cannot
+        // reach it through `LowLevelWalletRead` and documents that it settles for the defaults
+        // because no clause it can answer consults the grid — this site has the store in hand, so
+        // it can simply ask. That keeps it correct by construction rather than by an argument that
+        // would have to be revisited if `PoolMigrationParams` ever gained a second overridable
+        // value.
+        #[cfg(feature = "orchard")]
+        let zip318 = self.pool_migration_params(&self.params);
+        #[cfg(feature = "orchard")]
+        let chain_tip = chain_tip_height(self.conn.0)?;
+
+        for sent_tx in transactions {
+            #[cfg_attr(not(feature = "orchard"), allow(unused_variables))]
+            let tx_ref = wallet::store_transaction_to_be_sent(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 self.conn.0,
                 #[cfg(feature = "orchard")]
                 &self.transparent_pir_session,
@@ -4849,6 +5765,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                 &self.gap_limits,
                 sent_tx,
             )?;
+<<<<<<< HEAD
             #[cfg(feature = "orchard")]
             wallet::one_time_ivk::swap::record_funded_refund_keys(
                 self.conn.0,
@@ -4861,6 +5778,38 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
                 &self.params,
                 [*sent_tx.tx().txid().as_ref()],
             )?;
+=======
+
+            // Record how the transaction classifies against ZIP 318 in the same database
+            // transaction as the record itself, so a transaction the wallet BUILT is labelled from
+            // the moment it is stored rather than only once it has mined and been enhanced. The
+            // ordinary send flow can produce a canonical crossing — `propose_transfer` consults
+            // `is_canonical_crossing` when shaping a step — and until now such a transaction sat
+            // in the wallet's own history reading "not classified" despite the wallet having had
+            // complete evidence for it all along.
+            //
+            // This is the same one-moment argument `finalize_and_store_proved` makes for migration
+            // transactions, and it uses the same evidence source, so the predicate has one
+            // implementation rather than one per store. The outputs are recovered by trial
+            // decryption rather than from the `SentTransaction`'s own outputs because
+            // `classify_decrypted_tx` is that single implementation; re-deriving its evidence from
+            // a different output representation would be a second copy to keep in step.
+            //
+            // The transaction is not mined, so no mined height is available; the enhance path
+            // passes the chain tip in the same situation.
+            #[cfg(feature = "orchard")]
+            {
+                let decrypted =
+                    decrypt_transaction(&self.params, None, chain_tip, sent_tx.tx(), &ufvks);
+                let classification = classify_decrypted_tx(
+                    sent_tx.tx(),
+                    decrypted.orchard_outputs(),
+                    decrypted.ironwood_outputs(),
+                    &zip318,
+                );
+                wallet::put_zip318_classification(self.conn.0, tx_ref, classification)?;
+            }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         }
         Ok(())
     }
@@ -4869,26 +5818,41 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         max_height: BlockHeight,
     ) -> Result<BlockHeight, <Self as WalletRead>::Error> {
+<<<<<<< HEAD
         let height = wallet::truncate_to_height(
+=======
+        let truncated_height = wallet::truncate_to_height(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             self.conn.0,
             &self.params,
             #[cfg(feature = "transparent-inputs")]
             &self.gap_limits,
             max_height,
         )?;
+<<<<<<< HEAD
         #[cfg(feature = "orchard")]
         wallet::enhance_pir::retain_live_failures(self.conn.0, &self.enhance_pir_session)?;
         Ok(height)
+=======
+        wallet::truncate_pq_history_to(self.conn.0, truncated_height)?;
+        Ok(truncated_height)
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     fn truncate_to_chain_state(
         &mut self,
         chain_state: ChainState,
     ) -> Result<(), <Self as WalletRead>::Error> {
+<<<<<<< HEAD
         wallet::truncate_to_chain_state(self, chain_state)?;
         #[cfg(feature = "orchard")]
         wallet::enhance_pir::retain_live_failures(self.conn.0, &self.enhance_pir_session)?;
         Ok(())
+=======
+        let target_height = chain_state.block_height();
+        wallet::truncate_to_chain_state(self, chain_state)?;
+        wallet::truncate_pq_history_to(self.conn.0, target_height)
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     fn rewind_to_chain_state(
@@ -4915,16 +5879,18 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         n: usize,
+        expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         let account_id = wallet::get_account_ref(self.conn.0, account_id)?;
         let reserved = wallet::transparent::reserve_next_n_addresses(
             self.conn.0,
             &self.params,
+            &self.gap_limits,
             account_id,
             TransparentKeyScope::EPHEMERAL,
-            self.gap_limits.ephemeral(),
             n,
+            expiry,
         )?;
 
         Ok(reserved.into_iter().map(|(_, a, m)| (a, m)).collect())
@@ -4935,19 +5901,78 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         n: usize,
+        expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         let account_id = wallet::get_account_ref(self.conn.0, account_id)?;
         let reserved = wallet::transparent::reserve_next_n_addresses(
             self.conn.0,
             &self.params,
+            &self.gap_limits,
             account_id,
             TransparentKeyScope::INTERNAL,
-            self.gap_limits.internal(),
             n,
+            expiry,
         )?;
 
         Ok(reserved.into_iter().map(|(_, a, m)| (a, m)).collect())
+    }
+
+    /// When provisioning receivers inside [`WalletDb::transactionally`], propagate a
+    /// provisioning error to roll back the enclosing transaction. If the batch fails partway
+    /// through and the closure handles the error and returns `Ok`, receivers inserted earlier
+    /// in the batch can be committed.
+    #[cfg(feature = "transparent-inputs")]
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        account_id: <Self as WalletRead>::AccountId,
+        start: PqKeyIndex,
+        receivers: &[Zip273Receiver],
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        let account_ref = wallet::get_account_ref(self.conn.0, account_id)?;
+        wallet::transparent::pq::store_receivers(
+            self.conn.0,
+            &self.params,
+            account_ref,
+            start,
+            receivers,
+        )
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn register_pq_spending_key(
+        &mut self,
+        account: <Self as WalletRead>::AccountId,
+        index: PqKeyIndex,
+        public_key: bonsai::PublicKey,
+        mode: bonsai::KeyMode,
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        let account = wallet::get_account_ref(self.conn.0, account)?;
+        wallet::transparent::pq::register_spending_key(
+            self.conn.0,
+            account,
+            index,
+            public_key,
+            mode,
+        )
+    }
+
+    #[cfg(feature = "zip-48")]
+    fn expose_internal_addresses(
+        &mut self,
+        account_id: <Self as WalletRead>::AccountId,
+        addresses: &[TransparentAddress],
+        expiry: TransactionExpiry,
+    ) -> Result<Vec<Option<NonHardenedChildIndex>>, <Self as WalletRead>::Error> {
+        let account_id = wallet::get_account_ref(self.conn.0, account_id)?;
+        wallet::transparent::expose_internal_addresses(
+            self.conn.0,
+            &self.params,
+            &self.gap_limits,
+            account_id,
+            addresses,
+            expiry,
+        )
     }
 
     fn set_transaction_status(
@@ -4955,6 +5980,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         txid: TxId,
         status: data_api::TransactionStatus,
     ) -> Result<(), <Self as WalletRead>::Error> {
+        if let data_api::TransactionStatus::Mined(mined_height) = status {
+            wallet::scanning::extend_chain_tip_to(self.conn.0, &self.params, mined_height)?;
+        }
         wallet::set_transaction_status(
             self.conn.0,
             &self.transparent_pir_session,
@@ -4976,7 +6004,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     #[cfg(feature = "transparent-inputs")]
     fn schedule_next_check(
         &mut self,
-        address: &TransparentAddress,
+        address: &TransparentReceiver,
         offset_seconds: u32,
     ) -> Result<Option<SystemTime>, <Self as WalletRead>::Error> {
         wallet::transparent::schedule_next_check(
@@ -4984,7 +6012,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             &self.params,
             &self.clock,
             &mut self.rng,
-            address,
+            *address,
             offset_seconds,
         )
     }
@@ -4992,7 +6020,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
     #[cfg(feature = "transparent-inputs")]
     fn mark_transparent_addresses_exposed(
         &mut self,
-        exposures: &[(TransparentAddress, BlockHeight)],
+        exposures: &[(TransparentReceiver, BlockHeight)],
     ) -> Result<(), <Self as WalletRead>::Error> {
         wallet::transparent::mark_transparent_addresses_exposed(
             self.conn.0,
@@ -5007,21 +6035,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
         request: TransactionsInvolvingAddress,
         as_of_height: BlockHeight,
     ) -> Result<(), <Self as WalletRead>::Error> {
-        if let Some(requested_end) = request.block_range_end() {
-            // block_end_height is end-exclusive
-            if as_of_height != requested_end - 1 {
-                return Err(SqliteClientError::NotificationMismatch {
-                    expected: requested_end - 1,
-                    actual: as_of_height,
-                });
-            }
-        }
-
-        wallet::transparent::update_observed_unspent_heights(
+        wallet::transparent::notify_address_checked(
             self.conn.0,
             &self.params,
+<<<<<<< HEAD
             request.address(),
             request.block_range_start(),
+=======
+            request,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             as_of_height,
         )
     }
@@ -5095,6 +6117,14 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
     }
 
     #[cfg(feature = "transparent-inputs")]
+    fn find_account_for_pq_p2sh_receiver(
+        &self,
+        receiver: &Zip273Receiver,
+    ) -> Result<Option<Self::AccountId>, Self::Error> {
+        wallet::transparent::pq::account_for_receiver(self.conn.borrow(), receiver)
+    }
+
+    #[cfg(feature = "transparent-inputs")]
     fn detect_accounts_transparent<'t>(
         &self,
         spends: impl Iterator<Item = &'t transparent::bundle::OutPoint>,
@@ -5145,26 +6175,32 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
                 zcash_protocol::consensus::NetworkUpgrade::Nu7,
             ),
             self.conn.borrow(),
+            &self.params,
             outpoint,
             target_height,
             &wallet::transparent_ledger::InputAuthority::Public,
         )
     }
 
-    fn get_txs_spending_transparent_outputs_of(
+    fn get_unknown_fee_spenders_of(
         &self,
         tx_ref: Self::TxRef,
     ) -> Result<Vec<(Self::TxRef, Transaction)>, Self::Error> {
-        wallet::get_txs_spending_transparent_outputs_of(self.conn.borrow(), &self.params, tx_ref)
+        wallet::get_unknown_fee_spenders_of(self.conn.borrow(), &self.params, tx_ref)
     }
 
     fn detect_sapling_spend(
         &self,
         nf: &::sapling::Nullifier,
     ) -> Result<Option<Self::TxRef>, Self::Error> {
+<<<<<<< HEAD
         wallet::query_nullifier_map(
             self.conn.borrow(),
             &self.transparent_pir_session,
+=======
+        wallet::find_or_create_spending_tx_for_nullifier(
+            self.conn.borrow(),
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             ShieldedPool::Sapling,
             nf,
         )
@@ -5175,9 +6211,14 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         &self,
         nf: &::orchard::note::Nullifier,
     ) -> Result<Option<Self::TxRef>, Self::Error> {
+<<<<<<< HEAD
         wallet::query_nullifier_map(
             self.conn.borrow(),
             &self.transparent_pir_session,
+=======
+        wallet::find_or_create_spending_tx_for_nullifier(
+            self.conn.borrow(),
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             ShieldedPool::Orchard,
             &nf.to_bytes(),
         )
@@ -5188,9 +6229,14 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         &self,
         nf: &::orchard::note::Nullifier,
     ) -> Result<Option<Self::TxRef>, Self::Error> {
+<<<<<<< HEAD
         wallet::query_nullifier_map(
             self.conn.borrow(),
             &self.transparent_pir_session,
+=======
+        wallet::find_or_create_spending_tx_for_nullifier(
+            self.conn.borrow(),
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             ShieldedPool::Ironwood,
             &nf.to_bytes(),
         )
@@ -5213,6 +6259,27 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
     }
 }
 
+<<<<<<< HEAD
+=======
+/// Re-derivation of a transaction's funding attribution, for the write paths that link a spend of
+/// a wallet output without recording the spending transaction's own recipients.
+impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL, R>
+    WalletDb<C, P, CL, R>
+{
+    /// Links a spend by the transaction `spending_tx` through `link`, and records that
+    /// transaction's funded outputs if the link is the first evidence that a wallet account funded
+    /// it. See [`wallet::attribution::link_spend`].
+    fn link_spend<T>(
+        &self,
+        spending_tx: TxRef,
+        link: impl FnOnce(&rusqlite::Transaction<'a>) -> Result<T, SqliteClientError>,
+    ) -> Result<T, SqliteClientError> {
+        let conn = self.conn.borrow();
+        wallet::attribution::link_spend(conn, &self.params, spending_tx, || link(conn))
+    }
+}
+
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clock, R: Rng>
     LowLevelWalletWrite for WalletDb<C, P, CL, R>
 {
@@ -5227,7 +6294,15 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         #[cfg(feature = "orchard")] orchard_action_count: u32,
         #[cfg(feature = "orchard")] ironwood_commitment_tree_size: u32,
         #[cfg(feature = "orchard")] ironwood_action_count: u32,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), PutBlockMetaError<Self::Error>> {
+        // A block stored at this height with a different hash means that the chain has
+        // reorganized below the scanned range. Report that before anything is overwritten.
+        if let Some(stored) = wallet::stored_block_hash(self.conn.borrow(), block_height)
+            .map_err(PutBlockMetaError::Storage)?
+            && stored != block_hash
+        {
+            return Err(PutBlockMetaError::HashMismatch { stored });
+        }
         wallet::put_block(
             self.conn.borrow(),
             block_height,
@@ -5244,6 +6319,7 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             #[cfg(feature = "orchard")]
             ironwood_action_count,
         )
+        .map_err(PutBlockMetaError::Storage)
     }
 
     fn put_tx_meta(
@@ -5282,6 +6358,9 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         txid: TxId,
         status: data_api::TransactionStatus,
     ) -> Result<(), Self::Error> {
+        if let data_api::TransactionStatus::Mined(mined_height) = status {
+            wallet::scanning::extend_chain_tip_to(self.conn.borrow(), &self.params, mined_height)?;
+        }
         wallet::set_transaction_status(
             self.conn.borrow(),
             &self.transparent_pir_session,
@@ -5300,14 +6379,23 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         target_or_mined_height: Option<BlockHeight>,
         spent_in: Option<Self::TxRef>,
     ) -> Result<(), Self::Error> {
-        wallet::sapling::put_received_note(
-            self.conn.borrow(),
-            &self.params,
-            output,
-            tx_ref,
-            target_or_mined_height,
-            spent_in,
-        )?;
+        let put = |conn: &rusqlite::Transaction<'a>| {
+            wallet::sapling::put_received_note(
+                conn,
+                &self.params,
+                output,
+                tx_ref,
+                target_or_mined_height,
+                spent_in,
+                #[cfg(feature = "transparent-inputs")]
+                &self.gap_limits,
+            )
+        };
+
+        match spent_in {
+            Some(spent_in) => self.link_spend(spent_in, put),
+            None => put(self.conn.borrow()),
+        }?;
 
         Ok(())
     }
@@ -5317,7 +6405,9 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         nf: &::sapling::Nullifier,
         tx_ref: Self::TxRef,
     ) -> Result<bool, Self::Error> {
-        wallet::sapling::mark_sapling_note_spent(self.conn.borrow(), tx_ref, nf)
+        self.link_spend(tx_ref, |conn| {
+            wallet::sapling::mark_sapling_note_spent(conn, tx_ref, nf)
+        })
     }
 
     fn track_block_sapling_nullifiers(
@@ -5336,6 +6426,7 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         target_or_mined_height: Option<BlockHeight>,
         spent_in: Option<Self::TxRef>,
     ) -> Result<(), Self::Error> {
+<<<<<<< HEAD
         wallet::orchard::put_received_note(
             self.conn.borrow(),
             &self.transparent_pir_session,
@@ -5346,6 +6437,26 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             target_or_mined_height,
             spent_in,
         )?;
+=======
+        let put = |conn: &rusqlite::Transaction<'a>| {
+            wallet::orchard::put_received_note(
+                conn,
+                &self.params,
+                ShieldedPool::Orchard,
+                output,
+                tx_ref,
+                target_or_mined_height,
+                spent_in,
+                #[cfg(feature = "transparent-inputs")]
+                &self.gap_limits,
+            )
+        };
+
+        match spent_in {
+            Some(spent_in) => self.link_spend(spent_in, put),
+            None => put(self.conn.borrow()),
+        }?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         Ok(())
     }
@@ -5358,6 +6469,7 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         target_or_mined_height: Option<BlockHeight>,
         spent_in: Option<Self::TxRef>,
     ) -> Result<(), Self::Error> {
+<<<<<<< HEAD
         wallet::orchard::put_received_note(
             self.conn.borrow(),
             &self.transparent_pir_session,
@@ -5368,6 +6480,26 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             target_or_mined_height,
             spent_in,
         )?;
+=======
+        let put = |conn: &rusqlite::Transaction<'a>| {
+            wallet::orchard::put_received_note(
+                conn,
+                &self.params,
+                ShieldedPool::Ironwood,
+                output,
+                tx_ref,
+                target_or_mined_height,
+                spent_in,
+                #[cfg(feature = "transparent-inputs")]
+                &self.gap_limits,
+            )
+        };
+
+        match spent_in {
+            Some(spent_in) => self.link_spend(spent_in, put),
+            None => put(self.conn.borrow()),
+        }?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         Ok(())
     }
@@ -5394,7 +6526,9 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         nf: &::orchard::note::Nullifier,
         tx_ref: Self::TxRef,
     ) -> Result<bool, Self::Error> {
-        wallet::orchard::mark_orchard_note_spent(self.conn.borrow(), tx_ref, nf)
+        self.link_spend(tx_ref, |conn| {
+            wallet::orchard::mark_orchard_note_spent(conn, tx_ref, nf)
+        })
     }
 
     #[cfg(feature = "orchard")]
@@ -5403,7 +6537,9 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         nf: &::orchard::note::Nullifier,
         tx_ref: Self::TxRef,
     ) -> Result<bool, Self::Error> {
-        wallet::orchard::mark_ironwood_note_spent(self.conn.borrow(), tx_ref, nf)
+        self.link_spend(tx_ref, |conn| {
+            wallet::orchard::mark_ironwood_note_spent(conn, tx_ref, nf)
+        })
     }
 
     #[cfg(feature = "orchard")]
@@ -5438,9 +6574,18 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
         )
     }
 
-    fn prune_tracked_nullifiers(&mut self, pruning_depth: u32) -> Result<(), Self::Error> {
+    #[cfg(feature = "transparent-inputs")]
+    fn track_block_transparent_spends(
+        &mut self,
+        block_height: BlockHeight,
+        spends: &[(TxIndex, TxId, Vec<OutPoint>)],
+    ) -> Result<(), Self::Error> {
+        wallet::insert_transparent_spend_locator_map(self.conn.borrow(), block_height, spends)
+    }
+
+    fn prune_tracked_spends(&mut self, pruning_depth: u32) -> Result<(), Self::Error> {
         if let Some(meta) = wallet::block_fully_scanned(self.conn.borrow(), &self.params)? {
-            wallet::prune_nullifier_map(
+            wallet::prune_spend_maps(
                 self.conn.borrow(),
                 meta.block_height().saturating_sub(pruning_depth),
                 self.defer_bulk_nullifier_prune,
@@ -5493,11 +6638,29 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             output,
             observation_height,
             known_unspent,
+<<<<<<< HEAD
             wallet::transparent_ledger::ProjectionOrigin::LegacyPublic,
+=======
+            wallet::transparent::GapAdvance::Immediate,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         )?;
         self.attribute_unattributed_spenders(output.outpoint())?;
 
         Ok((account_uuid, key_scope.as_transparent()))
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn put_transparent_address_observations(
+        &mut self,
+        tx_ref: Self::TxRef,
+        observations: &[TransparentAddressObservation],
+    ) -> Result<(), Self::Error> {
+        wallet::transparent::observations::put_observations(
+            self.conn.borrow(),
+            &self.params,
+            tx_ref,
+            observations,
+        )
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -5528,14 +6691,14 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
     #[cfg(feature = "transparent-inputs")]
     fn queue_transparent_spend_detection(
         &mut self,
-        receiving_address: TransparentAddress,
+        receiver: TransparentReceiver,
         tx_ref: Self::TxRef,
         output_index: u32,
     ) -> Result<(), Self::Error> {
         wallet::transparent::queue_transparent_spend_detection(
             self.conn.borrow(),
             &self.params,
-            receiving_address,
+            receiver,
             tx_ref,
             output_index,
         )
@@ -5958,6 +7121,7 @@ impl<P: consensus::Parameters, CL, R> WalletCommitmentTrees
 
 #[cfg(feature = "transparent-inputs")]
 impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clock, R: Rng>
+<<<<<<< HEAD
     WalletDb<C, P, CL, R>
 {
     /// Adds a transparent UTXO that a UTXO query reported as of `checked_at`, the chain height the
@@ -6087,18 +7251,20 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
 
 #[cfg(feature = "transparent-inputs")]
 impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clock, R: Rng>
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     AddressStore for WalletDb<C, P, CL, R>
 {
     type Error = SqliteClientError;
     type AccountRef = AccountRef;
 
-    fn find_gap_start(
+    fn watch_window(
         &self,
         account_ref: Self::AccountRef,
         key_scope: TransparentKeyScope,
-        gap_limit: u32,
-    ) -> Result<Option<NonHardenedChildIndex>, Self::Error> {
-        wallet::transparent::find_gap_start(self.conn.borrow(), account_ref, key_scope, gap_limit)
+        size: NonZeroU32,
+    ) -> Result<Option<Window<NonHardenedChildIndex>>, Self::Error> {
+        wallet::transparent::watch_window(self.conn.borrow(), account_ref, key_scope, size)
     }
 
     fn store_address_range(
@@ -6113,6 +7279,26 @@ impl<'a, C: Borrow<rusqlite::Transaction<'a>>, P: consensus::Parameters, CL: Clo
             account_id,
             key_scope,
             list,
+        )
+    }
+
+    fn reconcile_stored_addresses(
+        &mut self,
+        _account_id: Self::AccountRef,
+        _key_scope: TransparentKeyScope,
+        added: &[(Address, TransparentAddress, NonHardenedChildIndex)],
+    ) -> Result<ReconcileOutcome, Self::Error> {
+        // The shared reconciliation helper is address-keyed, and derives each address's account
+        // and key scope from its `addresses` row rather than taking them as arguments: its other
+        // callers — standalone receiver import, and the whole-book pass that account creation
+        // and the index migration run — have no single `(account, key scope)` to supply. The
+        // uniqueness index on `cached_transparent_receiver_address` makes that derivation a
+        // function, so the trait's arguments carry no information the row does not.
+        wallet::transparent::observations::reconcile_address_range(
+            self.conn.borrow(),
+            &self.params,
+            &self.gap_limits,
+            added,
         )
     }
 }
@@ -6649,29 +7835,44 @@ mod tests {
     use uuid::Uuid;
     #[cfg(feature = "orchard")]
     use zcash_client_backend::data_api::error::FindAccountForAddressError;
-    use zcash_client_backend::data_api::{
-        Account, AccountBirthday, AccountPurpose, AccountSource, SAPLING_SHARD_HEIGHT,
-        WalletCommitmentTrees, WalletRead, WalletTest, WalletWrite,
-        chain::{ChainState, CommitmentTreeRoot},
-        testing::{TestBuilder, TestState},
+    use zcash_client_backend::{
+        data_api::{
+            Account, AccountBirthday, AccountPurpose, AccountSource, MaxSpendMode,
+            SAPLING_SHARD_HEIGHT, WalletCommitmentTrees, WalletRead, WalletTest, WalletWrite,
+            chain::{ChainState, CommitmentTreeRoot},
+            testing::{AddressType, TestBuilder, TestState},
+            wallet::ConfirmationsPolicy,
+        },
+        fees::StandardFeeRule,
+        wallet::OvkPolicy,
     };
     use zcash_keys::{
-        address::{Address, UnifiedAddress},
+        address::{Address, TransparentReceiver, UnifiedAddress},
         keys::{
             ReceiverRequirement::*, UnifiedAddressRequest, UnifiedFullViewingKey,
             UnifiedIncomingViewingKey, UnifiedSpendingKey,
         },
     };
     use zcash_primitives::block::BlockHash;
-    use zcash_protocol::{consensus, local_consensus::LocalNetwork};
+    use zcash_protocol::{
+        consensus, local_consensus::LocalNetwork, value::Zatoshis, zip315::Epoch,
+    };
     use zip32::DiversifierIndex;
+    #[cfg(feature = "orchard")]
+    use {
+        zcash_client_backend::data_api::error::Error,
+        zcash_protocol::{PoolType, zip315::Parameters as _},
+    };
 
     #[cfg(any(feature = "orchard", feature = "transparent-inputs"))]
     use crate::testing::BlockCache;
     use crate::{
         AccountUuid,
         error::SqliteClientError,
-        testing::db::{TestDb, TestDbFactory},
+        testing::{
+            BlockCache,
+            db::{TestDb, TestDbFactory},
+        },
         util::Clock as _,
         wallet::MIN_SHIELDED_DIVERSIFIER_OFFSET,
     };
@@ -6679,22 +7880,42 @@ mod tests {
     use incrementalmerkletree::Hashable as _;
     #[cfg(feature = "unstable")]
     use {
-        crate::testing::FsBlockCache,
-        zcash_client_backend::data_api::testing::AddressType,
-        zcash_keys::keys::sapling,
-        zcash_protocol::{consensus::NetworkConstants, value::Zatoshis},
+        crate::testing::FsBlockCache, zcash_keys::keys::sapling,
+        zcash_protocol::consensus::NetworkConstants,
     };
     #[cfg(all(feature = "orchard", feature = "transparent-inputs"))]
     use {
         crate::{AccountRef, wallet::transparent},
-        ::transparent::keys::{NonHardenedChildIndex, TransparentKeyScope},
-        rusqlite::named_params,
+        zcash_client_backend::data_api::TransactionExpiry,
+        zcash_keys::keys::transparent::NonHardenedChildIndex,
     };
     #[cfg(feature = "transparent-inputs")]
     use {
         crate::{GapLimits, wallet::transparent::transaction_data_requests},
+<<<<<<< HEAD
         std::collections::BTreeSet,
         zcash_client_backend::data_api::TransactionDataRequest,
+=======
+        ::transparent::{
+            address::TransparentAddress,
+            bundle::{OutPoint, TxOut},
+        },
+        proptest::prelude::*,
+        rusqlite::named_params,
+        secp256k1::{PublicKey, SecretKey},
+        std::{collections::BTreeSet, num::NonZeroU8},
+        zcash_address::unified::testing::arb_zip273_receiver,
+        zcash_client_backend::{data_api::TransactionDataRequest, wallet::WalletTransparentOutput},
+        zcash_keys::keys::{
+            transparent::{
+                TransparentKeyScope,
+                zip48::{P2shFullViewingKey, P2shKey},
+            },
+            zip273::receiver_output,
+        },
+        zcash_primitives::block::testing::arb_block_hash,
+        zcash_protocol::{consensus::BlockHeight, value::testing::arb_zatoshis},
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     };
 
     #[test]
@@ -6716,6 +7937,7 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
     #[cfg(feature = "orchard")]
     #[test]
     fn enhance_pir_snapshot_waits_for_the_scan_frontier() {
@@ -6724,10 +7946,18 @@ mod tests {
         };
         use zcash_protocol::consensus::BlockHeight;
 
+=======
+    /// The name given to an account by the `set_account_name` tests.
+    const RENAMED_ACCOUNT_NAME: &str = "Renamed account";
+
+    #[test]
+    fn set_account_name_updates_account_name() {
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         let mut st = TestBuilder::new()
             .with_data_store_factory(TestDbFactory::default())
             .with_account_from_sapling_activation(BlockHash([0; 32]))
             .build();
+<<<<<<< HEAD
         let anchor_height = BlockHeight::from_u32(2_000_000);
 
         // Learning a network tip above the snapshot does not mean the wallet has scanned the
@@ -6828,6 +8058,215 @@ mod tests {
             EnhancePirSnapshotStatus::Mismatch,
             "missing metadata below the scan frontier at {later_height} is inconsistent"
         );
+=======
+        let account_id = st.test_account().unwrap().id();
+
+        st.wallet_mut()
+            .set_account_name(account_id, RENAMED_ACCOUNT_NAME)
+            .unwrap();
+
+        let account = st.wallet().get_account(account_id).unwrap().unwrap();
+        assert_eq!(account.name(), Some(RENAMED_ACCOUNT_NAME));
+    }
+
+    #[test]
+    fn set_account_name_replaces_null_name() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account_id = st.test_account().unwrap().id();
+        st.wallet_mut()
+            .conn_mut()
+            .execute("UPDATE accounts SET name = NULL", [])
+            .unwrap();
+        assert_eq!(
+            st.wallet().get_account(account_id).unwrap().unwrap().name(),
+            None
+        );
+
+        st.wallet_mut()
+            .set_account_name(account_id, RENAMED_ACCOUNT_NAME)
+            .unwrap();
+
+        let account = st.wallet().get_account(account_id).unwrap().unwrap();
+        assert_eq!(account.name(), Some(RENAMED_ACCOUNT_NAME));
+    }
+
+    #[test]
+    fn set_account_name_rejects_unknown_account() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let result = st
+            .wallet_mut()
+            .set_account_name(AccountUuid(Uuid::nil()), RENAMED_ACCOUNT_NAME);
+
+        assert_matches!(result, Err(SqliteClientError::AccountUnknown));
+    }
+
+    #[test]
+    fn set_account_name_preserves_keys_and_birthday() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let account_id = st.test_account().unwrap().id();
+        let network = *st.network();
+        let before = st.wallet().get_account(account_id).unwrap().unwrap();
+
+        st.wallet_mut()
+            .set_account_name(account_id, RENAMED_ACCOUNT_NAME)
+            .unwrap();
+
+        let after = st.wallet().get_account(account_id).unwrap().unwrap();
+        assert_eq!(
+            after.ufvk().map(|ufvk| ufvk.encode(&network)),
+            before.ufvk().map(|ufvk| ufvk.encode(&network))
+        );
+        assert_eq!(
+            after.uivk().encode(&network),
+            before.uivk().encode(&network)
+        );
+        assert_eq!(after.birthday_height(), before.birthday_height());
+        assert_eq!(after.source(), before.source());
+    }
+
+    /// The length in bytes of the seeds from which the `set_account_name` tests derive
+    /// their accounts.
+    const SET_ACCOUNT_NAME_SEED_LEN: usize = 32;
+
+    /// The fill byte of the seed for the first of two accounts in a `set_account_name` test.
+    const FIRST_ACCOUNT_SEED_BYTE: u8 = 0;
+
+    /// The fill byte of the seed for the second of two accounts in a `set_account_name`
+    /// test; differs from [`FIRST_ACCOUNT_SEED_BYTE`] so the accounts do not collide.
+    const SECOND_ACCOUNT_SEED_BYTE: u8 = 1;
+
+    /// The initial name of the first of two accounts in a `set_account_name` test.
+    const FIRST_ACCOUNT_NAME: &str = "first";
+
+    /// The initial name of the second of two accounts in a `set_account_name` test.
+    const SECOND_ACCOUNT_NAME: &str = "second";
+
+    /// An account name made of non-ASCII characters, including one outside the Basic
+    /// Multilingual Plane.
+    const UNICODE_ACCOUNT_NAME: &str = "Ünïcødé 🔐";
+
+    /// The empty account name.
+    const EMPTY_ACCOUNT_NAME: &str = "";
+
+    #[test]
+    fn set_account_name_only_renames_the_given_account() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+        let first_seed = Secret::new(vec![FIRST_ACCOUNT_SEED_BYTE; SET_ACCOUNT_NAME_SEED_LEN]);
+        let second_seed = Secret::new(vec![SECOND_ACCOUNT_SEED_BYTE; SET_ACCOUNT_NAME_SEED_LEN]);
+        let (first_id, _) = st
+            .wallet_mut()
+            .create_account(FIRST_ACCOUNT_NAME, &first_seed, &birthday, None)
+            .unwrap();
+        let (second_id, _) = st
+            .wallet_mut()
+            .create_account(SECOND_ACCOUNT_NAME, &second_seed, &birthday, None)
+            .unwrap();
+
+        st.wallet_mut()
+            .set_account_name(first_id, RENAMED_ACCOUNT_NAME)
+            .unwrap();
+
+        let first = st.wallet().get_account(first_id).unwrap().unwrap();
+        let second = st.wallet().get_account(second_id).unwrap().unwrap();
+        assert_eq!(first.name(), Some(RENAMED_ACCOUNT_NAME));
+        assert_eq!(second.name(), Some(SECOND_ACCOUNT_NAME));
+    }
+
+    #[test]
+    fn set_account_name_allows_duplicate_names() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+        let first_seed = Secret::new(vec![FIRST_ACCOUNT_SEED_BYTE; SET_ACCOUNT_NAME_SEED_LEN]);
+        let second_seed = Secret::new(vec![SECOND_ACCOUNT_SEED_BYTE; SET_ACCOUNT_NAME_SEED_LEN]);
+        let (first_id, _) = st
+            .wallet_mut()
+            .create_account(FIRST_ACCOUNT_NAME, &first_seed, &birthday, None)
+            .unwrap();
+        let (second_id, _) = st
+            .wallet_mut()
+            .create_account(SECOND_ACCOUNT_NAME, &second_seed, &birthday, None)
+            .unwrap();
+
+        st.wallet_mut()
+            .set_account_name(first_id, RENAMED_ACCOUNT_NAME)
+            .unwrap();
+        st.wallet_mut()
+            .set_account_name(second_id, RENAMED_ACCOUNT_NAME)
+            .unwrap();
+
+        let first = st.wallet().get_account(first_id).unwrap().unwrap();
+        let second = st.wallet().get_account(second_id).unwrap().unwrap();
+        assert_eq!(first.name(), Some(RENAMED_ACCOUNT_NAME));
+        assert_eq!(second.name(), Some(RENAMED_ACCOUNT_NAME));
+    }
+
+    #[test]
+    fn set_account_name_renames_an_imported_view_only_account_to_any_text() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+        let seed = Secret::new(vec![FIRST_ACCOUNT_SEED_BYTE; SET_ACCOUNT_NAME_SEED_LEN]);
+        let usk = UnifiedSpendingKey::from_seed(
+            st.network(),
+            seed.expose_secret(),
+            zip32::AccountId::ZERO,
+        )
+        .unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                FIRST_ACCOUNT_NAME,
+                &ufvk,
+                &birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .unwrap();
+        let account_id = account.id();
+        assert_matches!(
+            account.source(),
+            AccountSource::Imported {
+                purpose: AccountPurpose::ViewOnly,
+                ..
+            }
+        );
+
+        // The final step renames the account to the name it already has, which must
+        // still succeed rather than report the account as unknown.
+        for name in [UNICODE_ACCOUNT_NAME, EMPTY_ACCOUNT_NAME, EMPTY_ACCOUNT_NAME] {
+            st.wallet_mut().set_account_name(account_id, name).unwrap();
+
+            let renamed = st.wallet().get_account(account_id).unwrap().unwrap();
+            assert_eq!(renamed.name(), Some(name));
+            assert_eq!(renamed.source(), account.source());
+        }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     #[test]
@@ -7003,6 +8442,26 @@ mod tests {
     }
 
     #[test]
+    fn denied_extension_statement_does_not_restrict_later_wallet_writes() {
+        let mut st = ext_test_state();
+        let (seed, birthday) = account_creation_inputs(&st);
+
+        let (denied, exp_account) = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally_with_extension::<_, _, SqliteClientError>(|wdb, ext| {
+                let denied = ext.execute("DELETE FROM accounts", []);
+                let (account_id, _usk) = wdb.create_account("second", &seed, &birthday, None)?;
+                Ok((denied, account_id))
+            })
+            .unwrap();
+        let accounts = st.wallet().get_account_ids().unwrap();
+
+        assert!(denied.is_err());
+        assert!(accounts.contains(&exp_account));
+    }
+
+    #[test]
     fn transactionally_with_extension_denies_transaction_control() {
         let mut st = ext_test_state();
 
@@ -7051,6 +8510,7 @@ mod tests {
         });
     }
 
+<<<<<<< HEAD
     #[cfg(feature = "orchard")]
     #[test]
     fn nu8_address_issuance_preserves_explicit_requests_and_historical_defaults() {
@@ -7128,6 +8588,832 @@ mod tests {
             .unwrap();
         assert!(default.has_orchard());
         assert!(!default.has_sapling());
+=======
+    /// The Sapling activation height of every network that [`epoch_test_network`] returns, and the
+    /// birthday of the test account on such a network.
+    #[cfg(feature = "orchard")]
+    const EPOCH_TEST_BIRTHDAY: consensus::BlockHeight = consensus::BlockHeight::from_u32(100_000);
+
+    /// Returns a network on which Sapling activates at [`EPOCH_TEST_BIRTHDAY`], NU5 at `nu5`, and
+    /// NU8 at `nu8`.
+    #[cfg(feature = "orchard")]
+    fn epoch_test_network(
+        nu5: consensus::BlockHeight,
+        nu8: consensus::BlockHeight,
+    ) -> LocalNetwork {
+        LocalNetwork::new(&[
+            (
+                consensus::NetworkUpgrade::Overwinter,
+                consensus::BlockHeight::from_u32(1),
+            ),
+            (consensus::NetworkUpgrade::Sapling, EPOCH_TEST_BIRTHDAY),
+            (consensus::NetworkUpgrade::Nu5, nu5),
+            (consensus::NetworkUpgrade::Nu8, nu8),
+        ])
+        .expect("the network upgrades activate in order")
+    }
+
+    /// Returns a wallet on `network` that has one account, born at [`EPOCH_TEST_BIRTHDAY`].
+    #[cfg(feature = "orchard")]
+    fn epoch_test_state(network: LocalNetwork) -> TestState<(), TestDb, LocalNetwork> {
+        TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build()
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn the_default_address_of_an_account_has_the_receivers_of_its_birthday_epoch() {
+        let later = EPOCH_TEST_BIRTHDAY + 100;
+        for (network, exp_sapling) in [
+            // Unified Addresses did not exist at the birthday.
+            (epoch_test_network(later, later + 100), true),
+            (epoch_test_network(EPOCH_TEST_BIRTHDAY, later), true),
+            (
+                epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY),
+                false,
+            ),
+        ] {
+            let st = epoch_test_state(network);
+            let account = st.test_account().cloned().unwrap();
+
+            let addresses = st.wallet().list_addresses(account.id()).unwrap();
+            let default_address = addresses
+                .iter()
+                .find_map(|info| match info.address() {
+                    Address::Unified(ua) => Some(ua),
+                    _ => None,
+                })
+                .expect("the wallet stores a default address");
+
+            assert!(default_address.has_orchard());
+            assert_eq!(default_address.has_sapling(), exp_sapling);
+        }
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn an_address_of_an_earlier_epoch_is_current_until_the_wallet_generates_another() {
+        let nu8 = EPOCH_TEST_BIRTHDAY + 100;
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, nu8);
+        let mut st = epoch_test_state(network);
+        let account = st.test_account().cloned().unwrap();
+        st.wallet_mut().update_chain_tip(nu8).unwrap();
+        let epoch = network.epoch(nu8).expect("NU5 is active");
+        let request = UnifiedAddressRequest::AllAvailableKeys(epoch);
+
+        let earlier = st
+            .wallet()
+            .get_last_generated_address_matching(account.id(), request)
+            .unwrap()
+            .expect("the default address matches the request");
+        let pruned = earlier
+            .prune_to_request(request)
+            .expect("the address has an Orchard receiver");
+        let (generated, _) = st
+            .wallet_mut()
+            .get_next_available_address(account.id(), request)
+            .unwrap()
+            .expect("the account exists");
+        let current = st
+            .wallet()
+            .get_last_generated_address_matching(account.id(), request)
+            .unwrap();
+
+        assert_eq!(epoch, Epoch::Zip219);
+        assert!(earlier.has_sapling());
+        assert!(!pruned.has_sapling());
+        assert_eq!(pruned.orchard(), earlier.orchard());
+        assert_eq!(pruned.transparent(), earlier.transparent());
+        assert!(!generated.has_sapling());
+        assert_eq!(current, Some(generated));
+    }
+
+    /// Imports the viewing key of a fixed seed into a new wallet on `network`, with a birthday at
+    /// `birthday`, and returns the wallet and the account.
+    #[cfg(feature = "orchard")]
+    fn epoch_test_import(
+        network: LocalNetwork,
+        birthday: consensus::BlockHeight,
+    ) -> (TestState<(), TestDb, LocalNetwork>, AccountUuid) {
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let ufvk = UnifiedSpendingKey::from_seed(&network, &[0; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "",
+                &ufvk,
+                &empty_birthday_at(birthday),
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .unwrap();
+        (st, account.id())
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn two_accounts_with_one_key_and_different_birthdays_have_the_same_default_address() {
+        let nu5 = EPOCH_TEST_BIRTHDAY + 100;
+        let nu8 = nu5 + 100;
+        let network = epoch_test_network(nu5, nu8);
+        let wallets = [EPOCH_TEST_BIRTHDAY + 1, nu5, nu8]
+            .map(|birthday| epoch_test_import(network, birthday));
+
+        let default_at = |height| {
+            let defaults = wallets
+                .each_ref()
+                .map(|(st, account)| st.wallet().get_default_address(*account, height).unwrap());
+            assert!(defaults.iter().all(|address| address == &defaults[0]));
+            defaults[0].clone()
+        };
+
+        assert_eq!(default_at(EPOCH_TEST_BIRTHDAY - 1), None);
+        let Some(Address::Sapling(sapling)) = default_at(nu5 - 1) else {
+            panic!("the default address before NU5 is a bare Sapling address");
+        };
+        let Some(Address::Unified(before_nu8)) = default_at(nu8 - 1) else {
+            panic!("the default address from NU5 is a Unified Address");
+        };
+        let Some(Address::Unified(from_nu8)) = default_at(nu8) else {
+            panic!("the default address from NU8 is a Unified Address");
+        };
+        assert_eq!(before_nu8.sapling(), Some(&*sapling));
+        assert_eq!(from_nu8.sapling(), None);
+        assert!(from_nu8.has_orchard());
+        assert_eq!(from_nu8.orchard(), before_nu8.orchard());
+        assert_eq!(from_nu8.transparent(), before_nu8.transparent());
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn a_request_for_the_address_of_an_unknown_account_is_an_error() {
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY);
+        let st = epoch_test_state(network);
+        let unknown = AccountUuid(Uuid::nil());
+
+        assert_matches!(
+            st.wallet()
+                .get_default_address(unknown, EPOCH_TEST_BIRTHDAY),
+            Err(SqliteClientError::AccountUnknown)
+        );
+        assert_matches!(
+            st.wallet()
+                .get_last_generated_address(unknown, EPOCH_TEST_BIRTHDAY),
+            Err(SqliteClientError::AccountUnknown)
+        );
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn the_last_generated_address_has_the_receivers_of_the_requested_height() {
+        let nu8 = EPOCH_TEST_BIRTHDAY + 100;
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, nu8);
+        let mut st = epoch_test_state(network);
+        let account = st.test_account().unwrap().id();
+        let tip = nu8 - 50;
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+        let default_type = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252);
+        let (generated, _) = st
+            .wallet_mut()
+            .get_next_available_address(account, default_type)
+            .unwrap()
+            .unwrap();
+        // An address that a custom request gives is not a default-type address.
+        st.wallet_mut()
+            .get_next_available_address(account, UnifiedAddressRequest::ORCHARD)
+            .unwrap()
+            .unwrap();
+        let last_at = |height| {
+            st.wallet()
+                .get_last_generated_address(account, height)
+                .unwrap()
+        };
+        let default_at = |height| st.wallet().get_default_address(account, height).unwrap();
+
+        assert_eq!(last_at(EPOCH_TEST_BIRTHDAY - 1), None);
+        assert!(default_at(tip - 1).is_some());
+        assert_eq!(last_at(tip - 1), default_at(tip - 1));
+        assert_eq!(last_at(tip), Some(Address::from(generated.clone())));
+        assert_eq!(
+            last_at(nu8),
+            generated
+                .prune_to_request(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip219))
+                .map(Address::from)
+        );
+        // The wallet still returns the address as the wallet recorded it.
+        assert_eq!(
+            st.wallet()
+                .get_last_generated_address_matching(account, default_type)
+                .unwrap(),
+            Some(generated)
+        );
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn a_default_type_request_at_the_index_of_an_address_of_another_epoch_gives_the_current_form() {
+        let nu8 = EPOCH_TEST_BIRTHDAY + 100;
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, nu8);
+        let mut st = epoch_test_state(network);
+        let account = st.test_account().cloned().unwrap();
+        st.wallet_mut().update_chain_tip(nu8).unwrap();
+        let earlier = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252);
+        let current = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip219);
+        let (recorded, index) = account
+            .usk()
+            .to_unified_full_viewing_key()
+            .default_address(earlier)
+            .unwrap();
+        let addresses_before = st.wallet().list_addresses(account.id()).unwrap();
+
+        let given = st
+            .wallet_mut()
+            .get_address_for_index(account.id(), index, current)
+            .unwrap();
+        let custom = st.wallet_mut().get_address_for_index(
+            account.id(),
+            index,
+            UnifiedAddressRequest::ORCHARD,
+        );
+
+        assert_eq!(given, recorded.prune_to_request(current));
+        assert_matches!(
+            custom,
+            Err(SqliteClientError::DiversifierIndexReuse(i, address))
+                if i == index && *address == recorded
+        );
+        let addresses_after = st.wallet().list_addresses(account.id()).unwrap();
+        assert_eq!(
+            addresses_before
+                .iter()
+                .map(|a| a.address())
+                .collect::<Vec<_>>(),
+            addresses_after
+                .iter()
+                .map(|a| a.address())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn an_account_whose_key_gains_a_sapling_item_exposes_its_new_default_address() {
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY + 100);
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let request = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252);
+        let (ufvk, exp_address) = (0..=u8::MAX)
+            .find_map(|seed_byte| {
+                let ufvk = UnifiedSpendingKey::from_seed(
+                    &network,
+                    &[seed_byte; 32],
+                    zip32::AccountId::ZERO,
+                )
+                .ok()?
+                .to_unified_full_viewing_key();
+                let (address, index) = ufvk.default_address(request).ok()?;
+                (index != DiversifierIndex::new()).then_some((ufvk, address))
+            })
+            .expect("about half of all Sapling keys have an invalid diversifier at index 0");
+        let without_sapling = UnifiedFullViewingKey::new(
+            #[cfg(feature = "transparent-inputs")]
+            ufvk.p2pkh().cloned(),
+            None,
+            ufvk.orchard().cloned(),
+        )
+        .unwrap();
+        let birthday = empty_birthday_at(EPOCH_TEST_BIRTHDAY + 1);
+        let mut import = |key: &UnifiedFullViewingKey| {
+            let account = st
+                .wallet_mut()
+                .import_account_ufvk("", key, &birthday, AccountPurpose::ViewOnly, None)
+                .unwrap()
+                .id();
+            let is_exposed = st
+                .wallet()
+                .list_addresses(account)
+                .unwrap()
+                .iter()
+                .any(|info| info.address() == &Address::from(exp_address.clone()));
+            (account, is_exposed)
+        };
+
+        let (account, exposed_before) = import(&without_sapling);
+        let (upgraded, exposed_after) = import(&ufvk);
+
+        assert_eq!(account, upgraded);
+        assert!(!exposed_before);
+        assert!(exposed_after);
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn when_the_wallet_cannot_record_the_new_default_address_the_account_keeps_its_earlier_key() {
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY + 100);
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let request = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252);
+        let ufvk = (0..=u8::MAX)
+            .find_map(|seed_byte| {
+                let ufvk = UnifiedSpendingKey::from_seed(
+                    &network,
+                    &[seed_byte; 32],
+                    zip32::AccountId::ZERO,
+                )
+                .ok()?
+                .to_unified_full_viewing_key();
+                let (_, index) = ufvk.default_address(request).ok()?;
+                (index != DiversifierIndex::new()).then_some(ufvk)
+            })
+            .expect("about half of all Sapling keys have an invalid diversifier at index 0");
+        let without_sapling = UnifiedFullViewingKey::new(
+            #[cfg(feature = "transparent-inputs")]
+            ufvk.p2pkh().cloned(),
+            None,
+            ufvk.orchard().cloned(),
+        )
+        .unwrap();
+        let birthday = empty_birthday_at(EPOCH_TEST_BIRTHDAY + 1);
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "",
+                &without_sapling,
+                &birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .unwrap()
+            .id();
+        let addresses = |st: &TestState<(), TestDb, LocalNetwork>| {
+            st.wallet()
+                .list_addresses(account)
+                .unwrap()
+                .iter()
+                .map(|info| info.address().clone())
+                .collect::<Vec<_>>()
+        };
+        let exp_addresses = addresses(&st);
+        // The triggers reject each write to the table after the wallet has updated the account.
+        st.wallet()
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON addresses
+                 BEGIN SELECT RAISE(ABORT, 'rejected'); END;
+                 CREATE TEMP TRIGGER reject_update BEFORE UPDATE ON addresses
+                 BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+            )
+            .unwrap();
+
+        let result = st.wallet_mut().import_account_ufvk(
+            "",
+            &ufvk,
+            &birthday,
+            AccountPurpose::ViewOnly,
+            None,
+        );
+
+        assert_matches!(result, Err(SqliteClientError::DbError(_)));
+        let stored = st.wallet().get_account(account).unwrap().unwrap();
+        assert!(stored.ufvk().unwrap().is_equivalent_to(&without_sapling));
+        assert_eq!(addresses(&st), exp_addresses);
+    }
+
+    /// The value of the output that the tests of upgraded accounts pay to a default address.
+    #[cfg(all(feature = "orchard", feature = "transparent-key-import"))]
+    const UPGRADE_TEST_VALUE: u64 = 50_000;
+
+    /// If the wallet has stored a payment to the transparent receiver of the default address, an
+    /// account that gains a transparent item gets the payment, also from an account that imported
+    /// the receiver.
+    #[cfg(all(feature = "orchard", feature = "transparent-key-import"))]
+    #[test]
+    fn an_account_whose_key_gains_a_transparent_item_watches_its_new_default_receiver() {
+        use crate::wallet::transparent::observations::tests::{
+            paying_tx, received_outputs, store_tx,
+        };
+        use ::transparent::bundle::OutPoint;
+
+        for is_imported in [false, true] {
+            let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY + 100);
+            let mut st = epoch_test_state(network);
+            let other = st.test_account().unwrap().id();
+            let ufvk = UnifiedSpendingKey::from_seed(&network, &[10; 32], zip32::AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key();
+            let shielded =
+                UnifiedFullViewingKey::new(None, ufvk.sapling().cloned(), ufvk.orchard().cloned())
+                    .unwrap();
+            let birthday = empty_birthday_at(EPOCH_TEST_BIRTHDAY + 1);
+            let height = birthday.height();
+            let account = st
+                .wallet_mut()
+                .import_account_ufvk("", &shielded, &birthday, AccountPurpose::ViewOnly, None)
+                .unwrap()
+                .id();
+            let request = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252);
+            let recorded = st
+                .wallet()
+                .get_last_generated_address_matching(account, request)
+                .unwrap()
+                .unwrap();
+            let (exp_default, _) = ufvk.default_address(request).unwrap();
+            let receiver = *exp_default.transparent().and_then(|r| r.legacy()).unwrap();
+            if is_imported {
+                st.wallet_mut()
+                    .import_standalone_transparent_address(other, receiver)
+                    .unwrap();
+            }
+            {
+                let conn = st.wallet().conn().unchecked_transaction().unwrap();
+                let tx = paying_tx(receiver, UPGRADE_TEST_VALUE, OutPoint::new([1; 32], 0));
+                store_tx(&conn, &network, &tx, Some(u32::from(height)));
+                conn.commit().unwrap();
+            }
+
+            let upgraded = st
+                .wallet_mut()
+                .import_account_ufvk("", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+                .unwrap()
+                .id();
+
+            assert_eq!(upgraded, account);
+            assert_eq!(
+                st.wallet().get_default_address(account, height).unwrap(),
+                Some(Address::from(exp_default.clone()))
+            );
+            assert_eq!(
+                st.wallet()
+                    .get_last_generated_address(account, height)
+                    .unwrap(),
+                Some(Address::from(exp_default.clone()))
+            );
+            assert!(
+                st.wallet()
+                    .get_transparent_receivers(account, true, true)
+                    .unwrap()
+                    .contains_key(&TransparentReceiver::from(receiver))
+            );
+            for address in [Address::from(receiver), Address::from(exp_default)] {
+                assert_eq!(
+                    st.wallet()
+                        .find_account_for_address(&network, &address)
+                        .unwrap(),
+                    Some(account)
+                );
+            }
+            let outputs = received_outputs(st.wallet().conn());
+            assert_eq!(outputs.len(), 1);
+            let output_account: Uuid = st
+                .wallet()
+                .conn()
+                .query_row(
+                    "SELECT accounts.uuid FROM transparent_received_outputs tro
+                     JOIN addresses ON addresses.id = tro.address_id
+                     JOIN accounts ON accounts.id = tro.account_id
+                                  AND accounts.id = addresses.account_id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(AccountUuid(output_account), account);
+            // The address that the wallet exposed before the upgrade does not change.
+            let listed = st.wallet().list_addresses(account).unwrap();
+            assert!(
+                listed
+                    .iter()
+                    .any(|info| info.address() == &Address::from(recorded.clone()))
+            );
+        }
+    }
+
+    /// Returns a wallet in which one account has imported the default transparent receiver of a
+    /// second account, whose viewing key has only its shielded items. The wallet exposed the
+    /// receiver one block before the birthday of the second account.
+    ///
+    /// Also returns the second account, the complete viewing key of the second account, the
+    /// birthday of the second account, and the default transparent receiver.
+    #[cfg(all(feature = "orchard", feature = "transparent-key-import"))]
+    fn wallet_with_an_imported_default_receiver() -> (
+        TestState<(), TestDb, LocalNetwork>,
+        AccountUuid,
+        UnifiedFullViewingKey,
+        AccountBirthday,
+        TransparentAddress,
+    ) {
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY + 100);
+        let mut st = epoch_test_state(network);
+        let other = st.test_account().unwrap().id();
+        let ufvk = UnifiedSpendingKey::from_seed(&network, &[10; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let shielded =
+            UnifiedFullViewingKey::new(None, ufvk.sapling().cloned(), ufvk.orchard().cloned())
+                .unwrap();
+        let birthday = empty_birthday_at(EPOCH_TEST_BIRTHDAY + 1);
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk("", &shielded, &birthday, AccountPurpose::ViewOnly, None)
+            .unwrap()
+            .id();
+        let receiver = *ufvk
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
+            .unwrap()
+            .0
+            .transparent()
+            .and_then(|r| r.legacy())
+            .unwrap();
+        st.wallet_mut()
+            .import_standalone_transparent_address(other, receiver)
+            .unwrap();
+        st.wallet()
+            .conn()
+            .execute(
+                "UPDATE addresses SET exposed_at_height = :height WHERE key_scope = :key_scope",
+                named_params![
+                    ":height": u32::from(birthday.height() - 1),
+                    ":key_scope": crate::KeyScope::Foreign.encode(),
+                ],
+            )
+            .unwrap();
+        (st, account, ufvk, birthday, receiver)
+    }
+
+    #[cfg(all(feature = "orchard", feature = "transparent-key-import"))]
+    #[test]
+    fn when_an_account_takes_over_an_imported_receiver_its_unified_address_keeps_its_exposure_height()
+     {
+        let (mut st, account, ufvk, birthday, receiver) =
+            wallet_with_an_imported_default_receiver();
+        let height = birthday.height();
+        let last_at = |st: &TestState<(), TestDb, LocalNetwork>, height| {
+            st.wallet()
+                .get_last_generated_address(account, height)
+                .unwrap()
+        };
+        assert_eq!(last_at(&st, height - 1), None);
+
+        st.wallet_mut()
+            .import_account_ufvk("", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+            .unwrap();
+
+        assert_eq!(last_at(&st, height - 1), None);
+        assert!(last_at(&st, height).is_some());
+        assert_eq!(
+            st.wallet()
+                .find_account_for_address(st.network(), &Address::from(receiver))
+                .unwrap(),
+            Some(account)
+        );
+    }
+
+    #[cfg(all(feature = "orchard", feature = "transparent-key-import"))]
+    #[test]
+    fn when_the_wallet_cannot_move_an_imported_receiver_the_import_and_its_output_do_not_change() {
+        use crate::wallet::transparent::observations::tests::{paying_tx, store_tx};
+        use ::transparent::bundle::OutPoint;
+
+        /// The columns of a row that the takeover of an imported receiver changes.
+        type Row = (i64, i64, Option<i64>, Option<String>);
+
+        fn rows(conn: &rusqlite::Connection, query: &str) -> Vec<Row> {
+            conn.prepare(query)
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+        let stored = |st: &TestState<(), TestDb, LocalNetwork>| {
+            let conn = st.wallet().conn();
+            (
+                rows(
+                    conn,
+                    "SELECT id, account_id, exposed_at_height, cached_transparent_receiver_address
+                     FROM addresses ORDER BY id",
+                ),
+                rows(
+                    conn,
+                    "SELECT id, account_id, address_id, address
+                     FROM transparent_received_outputs ORDER BY id",
+                ),
+            )
+        };
+
+        let (mut st, account, ufvk, birthday, receiver) =
+            wallet_with_an_imported_default_receiver();
+        let network = *st.network();
+        {
+            let conn = st.wallet().conn().unchecked_transaction().unwrap();
+            let tx = paying_tx(receiver, UPGRADE_TEST_VALUE, OutPoint::new([1; 32], 0));
+            store_tx(&conn, &network, &tx, Some(u32::from(birthday.height())));
+            crate::wallet::transparent::reconcile_and_extend_gaps(
+                &conn,
+                &network,
+                &GapLimits::default(),
+                crate::wallet::transparent::observations::ReconcileScope::AllAddresses,
+            )
+            .unwrap();
+            conn.commit().unwrap();
+        }
+        let exp_stored = stored(&st);
+        let exp_ufvk = st.wallet().get_account(account).unwrap().unwrap();
+        assert_eq!(exp_stored.1.len(), 1);
+        // The trigger rejects the last write of the takeover, after the wallet has moved the
+        // output and deleted the row of the import.
+        st.wallet()
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER reject_takeover
+                 BEFORE UPDATE OF cached_transparent_receiver_address ON addresses
+                 WHEN NOT EXISTS (SELECT 1 FROM addresses WHERE key_scope = {})
+                 BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+                crate::KeyScope::Foreign.encode()
+            ))
+            .unwrap();
+
+        let result = st.wallet_mut().import_account_ufvk(
+            "",
+            &ufvk,
+            &birthday,
+            AccountPurpose::ViewOnly,
+            None,
+        );
+
+        assert_matches!(result, Err(SqliteClientError::DbError(_)));
+        assert_eq!(stored(&st), exp_stored);
+        let account = st.wallet().get_account(account).unwrap().unwrap();
+        assert!(
+            account
+                .ufvk()
+                .unwrap()
+                .is_equivalent_to(exp_ufvk.ufvk().unwrap())
+        );
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn an_upgrade_of_a_key_keeps_the_exposure_height_of_an_address_at_the_new_default_index() {
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY);
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let request = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip219);
+        let (ufvk, index) = (0..=u8::MAX)
+            .find_map(|seed_byte| {
+                let ufvk = UnifiedSpendingKey::from_seed(
+                    &network,
+                    &[seed_byte; 32],
+                    zip32::AccountId::ZERO,
+                )
+                .ok()?
+                .to_unified_full_viewing_key();
+                let (_, index) = ufvk.default_address(request).ok()?;
+                (index != DiversifierIndex::new()).then_some((ufvk, index))
+            })
+            .expect("about half of all Sapling keys have an invalid diversifier at index 0");
+        let without_sapling = UnifiedFullViewingKey::new(
+            #[cfg(feature = "transparent-inputs")]
+            ufvk.p2pkh().cloned(),
+            None,
+            ufvk.orchard().cloned(),
+        )
+        .unwrap();
+        let birthday = empty_birthday_at(EPOCH_TEST_BIRTHDAY + 1);
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "",
+                &without_sapling,
+                &birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .unwrap()
+            .id();
+        let exposed_at = birthday.height() + 10;
+        st.wallet_mut().update_chain_tip(exposed_at).unwrap();
+        let address = st
+            .wallet_mut()
+            .get_address_for_index(account, index, request)
+            .unwrap()
+            .map(Address::from);
+
+        st.wallet_mut()
+            .import_account_ufvk("", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+            .unwrap();
+
+        let last_at = |height| {
+            st.wallet()
+                .get_last_generated_address(account, height)
+                .unwrap()
+        };
+        assert!(address.is_some());
+        assert_ne!(last_at(exposed_at - 1), address);
+        assert_eq!(last_at(exposed_at), address);
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn when_a_key_gains_an_orchard_item_the_last_address_is_the_default_address_until_the_next_exposure()
+     {
+        let network = epoch_test_network(EPOCH_TEST_BIRTHDAY, EPOCH_TEST_BIRTHDAY + 100);
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let ufvk = UnifiedSpendingKey::from_seed(&network, &[10; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let without_orchard = UnifiedFullViewingKey::new(
+            #[cfg(feature = "transparent-inputs")]
+            ufvk.p2pkh().cloned(),
+            ufvk.sapling().cloned(),
+            None,
+        )
+        .unwrap();
+        let birthday = empty_birthday_at(EPOCH_TEST_BIRTHDAY + 1);
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "",
+                &without_orchard,
+                &birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .unwrap()
+            .id();
+        let height = birthday.height() + 10;
+        st.wallet_mut().update_chain_tip(height).unwrap();
+        let request = UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252);
+        let next_address = |st: &mut TestState<(), TestDb, LocalNetwork>| {
+            st.wallet_mut()
+                .get_next_available_address(account, request)
+                .unwrap()
+                .map(|(address, _)| Address::from(address))
+        };
+        let last_address = |st: &TestState<(), TestDb, LocalNetwork>| {
+            st.wallet()
+                .get_last_generated_address(account, height)
+                .unwrap()
+        };
+        let before_upgrade = next_address(&mut st);
+        assert!(before_upgrade.is_some());
+        assert_eq!(last_address(&st), before_upgrade);
+
+        st.wallet_mut()
+            .import_account_ufvk("", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+            .unwrap();
+
+        assert_eq!(
+            last_address(&st),
+            st.wallet().get_default_address(account, height).unwrap()
+        );
+        // The wallet still lists the address that it exposed before the upgrade.
+        let listed = st.wallet().list_addresses(account).unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|info| Some(info.address()) == before_upgrade.as_ref())
+        );
+        let after_upgrade = next_address(&mut st);
+        assert!(after_upgrade.is_some());
+        assert_eq!(last_address(&st), after_upgrade);
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn a_custom_request_that_omits_the_sapling_receiver_does_not_match_an_address_that_has_one() {
+        let nu8 = EPOCH_TEST_BIRTHDAY + 100;
+        let st = epoch_test_state(epoch_test_network(EPOCH_TEST_BIRTHDAY, nu8));
+        let account = st.test_account().cloned().unwrap();
+
+        let address = st
+            .wallet()
+            .get_last_generated_address_matching(
+                account.id(),
+                UnifiedAddressRequest::unsafe_custom(Require, Omit, Allow),
+            )
+            .unwrap();
+
+        assert_eq!(address, None);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     #[test]
@@ -7148,14 +9434,17 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account.id(),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap();
         assert!(current_addr.is_some());
 
         let addr2 = st
             .wallet_mut()
-            .get_next_available_address(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account.id(),
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .map(|(a, _)| a);
         assert!(addr2.is_some());
@@ -7165,7 +9454,7 @@ mod tests {
             .wallet()
             .get_last_generated_address_matching(
                 account.id(),
-                UnifiedAddressRequest::AllAvailableKeys,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
             )
             .unwrap();
         assert_eq!(addr2, addr2_cur);
@@ -7409,7 +9698,7 @@ mod tests {
             .build();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
 
@@ -7505,7 +9794,7 @@ mod tests {
             .build();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
 
@@ -7530,6 +9819,230 @@ mod tests {
         );
     }
 
+    /// A spending key that holds only a Sapling key spends from the account that its viewing
+    /// key was imported as.
+    #[test]
+    fn sapling_only_spending_key_spends_from_imported_account() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .build();
+
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+
+        let seed_derived_usk =
+            UnifiedSpendingKey::from_seed(st.network(), &[0u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        let usk = UnifiedSpendingKey::from_parts(
+            #[cfg(feature = "transparent-inputs")]
+            None,
+            seed_derived_usk.sapling().cloned(),
+            #[cfg(feature = "orchard")]
+            None,
+        )
+        .unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "",
+                &ufvk,
+                &birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .unwrap();
+
+        let value = Zatoshis::const_from_u64(60000);
+        let (height, _, _) =
+            st.generate_next_block(ufvk.sapling().unwrap(), AddressType::DefaultExternal, value);
+        st.scan_cached_blocks(height, 1);
+
+        let recipient_usk =
+            UnifiedSpendingKey::from_seed(st.network(), &[1u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        let recipient = Address::Sapling(Box::new(
+            recipient_usk
+                .sapling()
+                .unwrap()
+                .to_diversifiable_full_viewing_key()
+                .default_address()
+                .1,
+        ))
+        .to_zcash_address(st.network());
+
+        let proposal = st
+            .propose_send_max_transfer(
+                account.id(),
+                &StandardFeeRule::Zip317,
+                recipient,
+                None,
+                MaxSpendMode::Everything,
+                ConfirmationsPolicy::MIN,
+            )
+            .unwrap();
+
+        let txids = st
+            .create_proposed_transactions::<std::convert::Infallible, _, std::convert::Infallible, _>(
+                &usk,
+                OvkPolicy::Sender,
+                &proposal,
+            )
+            .unwrap();
+        assert_eq!(txids.len(), 1);
+    }
+
+    /// A spending key that holds only a Sapling key cannot spend an Orchard note, even though
+    /// its viewing key identifies an account that holds that note.
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn sapling_only_spending_key_cannot_spend_orchard_notes() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .build();
+
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+
+        let seed_derived_usk =
+            UnifiedSpendingKey::from_seed(st.network(), &[0u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        let seed_derived_ufvk = seed_derived_usk.to_unified_full_viewing_key();
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "",
+                &seed_derived_ufvk,
+                &birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .unwrap();
+
+        let value = Zatoshis::const_from_u64(60000);
+        let (height, _, _) = st.generate_next_block(
+            seed_derived_ufvk.orchard().unwrap(),
+            AddressType::DefaultExternal,
+            value,
+        );
+        st.scan_cached_blocks(height, 1);
+
+        let recipient_usk =
+            UnifiedSpendingKey::from_seed(st.network(), &[1u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        let recipient = Address::Sapling(Box::new(
+            recipient_usk
+                .sapling()
+                .unwrap()
+                .to_diversifiable_full_viewing_key()
+                .default_address()
+                .1,
+        ))
+        .to_zcash_address(st.network());
+
+        let proposal = st
+            .propose_send_max_transfer(
+                account.id(),
+                &StandardFeeRule::Zip317,
+                recipient,
+                None,
+                MaxSpendMode::Everything,
+                ConfirmationsPolicy::MIN,
+            )
+            .unwrap();
+
+        let sapling_only_usk = UnifiedSpendingKey::from_parts(
+            #[cfg(feature = "transparent-inputs")]
+            None,
+            seed_derived_usk.sapling().cloned(),
+            None,
+        )
+        .unwrap();
+
+        assert_matches!(
+            st.create_proposed_transactions::<std::convert::Infallible, _, std::convert::Infallible, _>(
+                &sapling_only_usk,
+                OvkPolicy::Sender,
+                &proposal,
+            ),
+            Err(Error::KeyNotAvailable(PoolType::ORCHARD))
+        );
+    }
+
+    /// A test birthday with empty commitment trees through the preceding block.
+    fn empty_birthday_at(height: consensus::BlockHeight) -> AccountBirthday {
+        AccountBirthday::from_parts(ChainState::empty(height - 1, BlockHash([0; 32])), None)
+    }
+
+    #[test]
+    fn import_account_ufvk_checks_birthday() {
+        // Start scanning at the key birthday or one block earlier.
+        for blocks_earlier in [0u32, 1] {
+            let mut st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .build();
+            let key_height = st.sapling_activation_height() + 1;
+            let birthday = empty_birthday_at(key_height - blocks_earlier);
+            let late = empty_birthday_at(key_height + 1);
+            let ufvk = UnifiedSpendingKey::from_seed(
+                st.network(),
+                &[FIRST_ACCOUNT_SEED_BYTE; SET_ACCOUNT_NAME_SEED_LEN],
+                zip32::AccountId::ZERO,
+            )
+            .unwrap()
+            .to_unified_full_viewing_key()
+            .with_birthday_height(Some(key_height))
+            .unwrap();
+
+            // A later birthday must abort the transaction, including a preceding valid import.
+            let db = st.wallet_mut().db_mut();
+            let result = db.transactionally(|wdb| {
+                wdb.import_account_ufvk(
+                    EMPTY_ACCOUNT_NAME,
+                    &ufvk,
+                    &birthday,
+                    AccountPurpose::ViewOnly,
+                    None,
+                )?;
+                wdb.import_account_ufvk(
+                    EMPTY_ACCOUNT_NAME,
+                    &ufvk,
+                    &late,
+                    AccountPurpose::ViewOnly,
+                    None,
+                )
+            });
+            assert_matches!(
+                result,
+                Err(SqliteClientError::AccountBirthdayAfterKeyBirthday { account_birthday, key_birthday })
+                    if account_birthday == late.height() && key_birthday == key_height
+            );
+            assert!(db.get_account_ids().unwrap().is_empty());
+            assert!(db.suggest_scan_ranges().unwrap().is_empty());
+
+            let account = db
+                .import_account_ufvk(
+                    EMPTY_ACCOUNT_NAME,
+                    &ufvk,
+                    &birthday,
+                    AccountPurpose::ViewOnly,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                db.get_account_birthday(account.id()).unwrap(),
+                birthday.height()
+            );
+        }
+    }
+
     #[test]
     pub(crate) fn import_account_ufvk_then_conflicts() {
         let mut st = TestBuilder::new()
@@ -7537,7 +10050,7 @@ mod tests {
             .build();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
 
@@ -7557,10 +10070,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(
-            ufvk.encode(st.network()),
-            account.ufvk().unwrap().encode(st.network())
-        );
+        assert!(ufvk.is_equivalent_to(account.ufvk().unwrap()));
 
         assert_matches!(
             account.source(),
@@ -7583,13 +10093,164 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "transparent-inputs")]
+    pub(crate) fn import_transparent_only_account_ufvk() {
+        use crate::wallet::encoding::KeyScope;
+        use zcash_keys::keys::transparent::AccountPrivKey;
+        use zcash_protocol::consensus::Parameters;
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+
+        let network = *st.network();
+        let account_pubkey =
+            AccountPrivKey::from_seed(&network, &[7u8; 32], zip32::AccountId::ZERO)
+                .unwrap()
+                .to_account_pubkey();
+        let ufvk = UnifiedFullViewingKey::new(
+            Some(account_pubkey),
+            None,
+            #[cfg(feature = "orchard")]
+            None,
+        )
+        .unwrap();
+
+        let account = st
+            .wallet_mut()
+            .import_account_ufvk(
+                "transparent-only",
+                &ufvk,
+                &birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            )
+            .expect("a transparent-only UFVK can be imported");
+
+        // The account was persisted with its UFVK.
+        let stored = st
+            .wallet()
+            .get_account(account.id())
+            .unwrap()
+            .expect("the account was persisted");
+        assert!(
+            stored
+                .ufvk()
+                .expect("the account has a UFVK")
+                .is_equivalent_to(&ufvk)
+        );
+
+        // The account's default address was stored, and is a transparent-only Revision 2
+        // Unified Address. Matching on `AllAvailableKeys` also pins the stored row's
+        // `receiver_flags` to exactly P2PKH: a row with any shielded flag would not match.
+        let ua = st
+            .wallet()
+            .get_last_generated_address_matching(
+                account.id(),
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
+            .unwrap()
+            .expect("the default address was stored");
+        // The default address is derived at the smallest valid diversifier index.
+        assert_eq!(
+            ua.transparent().and_then(TransparentReceiver::legacy),
+            ufvk.default_transparent_address()
+                .map(|(addr, _)| addr)
+                .as_ref(),
+        );
+        assert!(ua.has_transparent());
+        assert!(!ua.has_sapling());
+        assert!(!ua.has_orchard());
+
+        // It round-trips through the `tu` encoding.
+        let encoded = ua.encode(&network);
+        assert!(
+            encoded.starts_with(zcash_address::constants::hrp_unified_address_r2_ti(
+                network.network_type()
+            )),
+            "{encoded} is not a transparent-including Revision 2 Unified Address",
+        );
+        assert_eq!(
+            Address::decode(&network, &encoded).expect("the stored address is decodable"),
+            Address::from(ua.clone()),
+        );
+
+        // The transparent gap-limit machinery ran for the external key scope: a gap limit's
+        // worth of external addresses are present, including the default address.
+        let gap_limits = st.wallet().db().gap_limits;
+        let receivers = st
+            .wallet()
+            .get_transparent_receivers(account.id(), false, false)
+            .unwrap();
+        assert_eq!(
+            receivers.len(),
+            usize::try_from(gap_limits.external().get()).unwrap()
+        );
+        assert!(receivers.contains_key(ua.transparent().unwrap()));
+
+        // Every external-scope address row is stored in the transparent-including Revision 2
+        // encoding, not as a bare transparent address.
+        let expected_hrp =
+            zcash_address::constants::hrp_unified_address_r2_ti(network.network_type());
+        let stored_addresses = st
+            .wallet()
+            .conn()
+            .prepare(
+                "SELECT a.address
+                 FROM addresses a
+                 JOIN accounts acc ON acc.id = a.account_id
+                 WHERE acc.uuid = :uuid AND a.key_scope = :key_scope",
+            )
+            .unwrap()
+            .query_map(
+                named_params![
+                    ":uuid": account.id().expose_uuid(),
+                    ":key_scope": KeyScope::EXTERNAL.encode(),
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            stored_addresses.len(),
+            usize::try_from(gap_limits.external().get()).unwrap()
+        );
+        for address in &stored_addresses {
+            assert!(
+                address.starts_with(expected_hrp),
+                "stored address {address} is not a transparent-including Revision 2 Unified Address",
+            );
+        }
+
+        // Further addresses can be allocated for the account.
+        st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+        let next = st
+            .wallet_mut()
+            .get_next_available_address(
+                account.id(),
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
+            .unwrap()
+            .expect("a further address can be allocated")
+            .0;
+        assert!(next.has_transparent());
+        assert_ne!(next.transparent(), ua.transparent());
+    }
+
+    #[test]
     pub(crate) fn create_account_then_conflicts() {
         let mut st = TestBuilder::new()
             .with_data_store_factory(TestDbFactory::default())
             .build();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
 
@@ -7620,16 +10281,13 @@ mod tests {
             .with_data_store_factory(TestDbFactory::default())
             .build();
 
-        let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
-            None,
-        );
+        let birthday = empty_birthday_at(st.sapling_activation_height() + 1);
 
         let seed = vec![0u8; 32];
         let usk =
             UnifiedSpendingKey::from_seed(st.network(), &seed, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
-        let full_uivk = ufvk.to_unified_incoming_viewing_key();
+        let full_uivk = ufvk.to_unified_incoming_viewing_key().unwrap();
 
         // Create a UIVK with only the Sapling component (a subset of the full UIVK).
         let sapling_only_uivk = UnifiedIncomingViewingKey::new(
@@ -7645,7 +10303,6 @@ mod tests {
         );
 
         // Import the sapling-only IVK as an IVK-only account.
-        let network = *st.network();
         let ivk_account = st
             .wallet_mut()
             .db_mut()
@@ -7658,7 +10315,7 @@ mod tests {
                         purpose: AccountPurpose::ViewOnly,
                         key_source: None,
                     },
-                    crate::wallet::ViewingKey::Incoming(Box::new(sapling_only_uivk.clone())),
+                    crate::wallet::ViewingKey::incoming(sapling_only_uivk.clone())?,
                     &birthday,
                     #[cfg(feature = "transparent-inputs")]
                     &crate::GapLimits::default(),
@@ -7685,13 +10342,39 @@ mod tests {
                         purpose: AccountPurpose::ViewOnly,
                         key_source: None,
                     },
-                    crate::wallet::ViewingKey::Incoming(Box::new(sapling_only_uivk.clone())),
+                    crate::wallet::ViewingKey::incoming(sapling_only_uivk.clone())?,
                     &birthday,
                     #[cfg(feature = "transparent-inputs")]
                     &crate::GapLimits::default(),
                 )
             }),
             Err(SqliteClientError::AccountCollision(id)) if id == ivk_account.id()
+        );
+
+        // Even with a matching argument, the upgrade would retain the later stored birthday.
+        let earlier = empty_birthday_at(birthday.height() - 1);
+        let earlier_key = ufvk
+            .clone()
+            .with_birthday_height(Some(earlier.height()))
+            .unwrap();
+        assert_matches!(
+            st.wallet_mut().import_account_ufvk(
+                EMPTY_ACCOUNT_NAME,
+                &earlier_key,
+                &earlier,
+                AccountPurpose::ViewOnly,
+                None,
+            ),
+            Err(SqliteClientError::AccountBirthdayAfterKeyBirthday { account_birthday, key_birthday })
+                if account_birthday == birthday.height() && key_birthday == earlier.height()
+        );
+        assert!(
+            st.wallet()
+                .get_account(ivk_account.id())
+                .unwrap()
+                .unwrap()
+                .ufvk()
+                .is_none()
         );
 
         // (b) UFVK that subsumes the existing IVK should succeed as an upgrade.
@@ -7708,10 +10391,7 @@ mod tests {
         // Should return the same account, now with the UFVK.
         assert_eq!(ufvk_upgraded.id(), ivk_account.id());
         assert!(ufvk_upgraded.ufvk().is_some());
-        assert_eq!(
-            ufvk_upgraded.ufvk().unwrap().encode(&network),
-            ufvk.encode(&network),
-        );
+        assert!(ufvk_upgraded.ufvk().unwrap().is_equivalent_to(&ufvk));
 
         // (c) IVK import over an account that now has a UFVK should fail.
         assert_matches!(
@@ -7724,7 +10404,7 @@ mod tests {
                         purpose: AccountPurpose::ViewOnly,
                         key_source: None,
                     },
-                    crate::wallet::ViewingKey::Incoming(Box::new(full_uivk)),
+                    crate::wallet::ViewingKey::incoming(full_uivk)?,
                     &birthday,
                     #[cfg(feature = "transparent-inputs")]
                     &crate::GapLimits::default(),
@@ -7732,6 +10412,265 @@ mod tests {
             }),
             Err(SqliteClientError::AccountCollision(id)) if id == ivk_account.id()
         );
+    }
+
+    #[test]
+    fn a_wallet_refuses_to_import_a_viewing_key_with_pq_keys_or_an_index_mapping() {
+        use ::transparent::bundle::pq::bonsai::PUBLIC_KEY_BYTES;
+        use zcash_address::unified::{
+            Encoding as _, Fvk, Ivk, MetadataItem, MetadataTypecode, Revision, Typecode, Ufvk,
+            Uitem, Uivk, Zip273Fvk, Zip273IndexMapping, Zip273Receiver, Zip273Receivers,
+            Zip273Scheme, Zip273ScriptPattern,
+        };
+        use zcash_keys::keys::UnifiedIncomingViewingKey;
+        use zcash_protocol::consensus::Parameters as _;
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let network_type = st.network().network_type();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+
+        let pq_item = Zip273Fvk::from_parts(
+            Zip273Scheme::BONSAI,
+            Zip273ScriptPattern::SINGLE_KEY,
+            1,
+            &[7; PUBLIC_KEY_BYTES],
+        )
+        .unwrap();
+        let container =
+            Ufvk::try_from_items(Revision::R2, vec![Uitem::Data(Fvk::Zip273(pq_item))]).unwrap();
+        let ufvk = UnifiedFullViewingKey::parse(&container).unwrap();
+        assert!(ufvk.to_unified_incoming_viewing_key().is_ok());
+        assert_matches!(
+            st.wallet_mut().import_account_ufvk(
+                "",
+                &ufvk,
+                &birthday,
+                AccountPurpose::ViewOnly,
+                None,
+            ),
+            Err(SqliteClientError::UnsupportedViewingKeyItem(
+                Typecode::ZIP273
+            ))
+        );
+
+        let receiver = Zip273Receiver::from_parts(Zip273Scheme::BONSAI, [7; 32]);
+        let container = Uivk::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Ivk::Zip273(
+                    Zip273Receivers::from_receivers(&[receiver]).unwrap(),
+                )),
+                Uitem::Metadata(MetadataItem::Zip273IndexMapping(Zip273IndexMapping::empty())),
+            ],
+        )
+        .unwrap();
+        let uivk =
+            UnifiedIncomingViewingKey::decode(st.network(), &container.encode(&network_type))
+                .unwrap();
+        assert_matches!(
+            crate::wallet::ViewingKey::incoming(uivk),
+            Err(SqliteClientError::UnsupportedViewingKeyItem(
+                Typecode::Metadata(MetadataTypecode::Zip273IndexMapping)
+            ))
+        );
+        assert!(st.wallet().get_account_ids().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn a_wallet_refuses_to_import_a_ufvk_with_an_unsupported_zip273_item() {
+        use zcash_address::unified::{
+            Encoding as _, Fvk, Revision, Typecode, Ufvk, Uitem, Zip273Fvk, Zip273Scheme,
+            Zip273ScriptPattern,
+        };
+        use zcash_keys::keys::IncomingViewingKeyError;
+
+        /// A script pattern that no ZIP assigns.
+        const UNASSIGNED_PATTERN: Zip273ScriptPattern = Zip273ScriptPattern::from_u8(0xFF);
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+        let usk =
+            UnifiedSpendingKey::from_seed(st.network(), &[0; 32], zip32::AccountId::ZERO).unwrap();
+        let orchard_fvk = usk
+            .to_unified_full_viewing_key()
+            .orchard()
+            .unwrap()
+            .to_bytes();
+        let pq_item =
+            Zip273Fvk::from_parts(Zip273Scheme::BONSAI, UNASSIGNED_PATTERN, 1, &[7; 32]).unwrap();
+        let container = Ufvk::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Fvk::Orchard(orchard_fvk)),
+                Uitem::Data(Fvk::Zip273(pq_item)),
+            ],
+        )
+        .unwrap();
+        let ufvk = UnifiedFullViewingKey::parse(&container).unwrap();
+
+        let result = st.wallet_mut().import_account_ufvk(
+            "",
+            &ufvk,
+            &birthday,
+            AccountPurpose::ViewOnly,
+            None,
+        );
+
+        assert!(matches!(
+            result,
+            Err(SqliteClientError::UnsupportedViewingKey(
+                IncomingViewingKeyError::UnsupportedItem(Typecode::ZIP273)
+            ))
+        ));
+        assert_eq!(st.wallet().get_account_ids().unwrap(), vec![]);
+    }
+
+    /// A UIVK-only account (imported via `ViewingKey::Incoming`, so it has no
+    /// UFVK) whose UIVK includes a transparent component must be able to generate
+    /// new unified addresses that require a transparent receiver.
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    pub(crate) fn uivk_only_account_generates_transparent_addresses() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+
+        let seed = vec![0u8; 32];
+        let usk =
+            UnifiedSpendingKey::from_seed(st.network(), &seed, zip32::AccountId::ZERO).unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+        let full_uivk = ufvk.to_unified_incoming_viewing_key().unwrap();
+        assert!(
+            full_uivk.p2pkh().is_some(),
+            "the test requires the UIVK to have a transparent component"
+        );
+
+        // Import the full UIVK (transparent included) as a view-only account. The
+        // account holds no UFVK, only the UIVK.
+        let account = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally(|wdb| {
+                crate::wallet::add_account(
+                    wdb.conn.0,
+                    &wdb.params,
+                    "uivk-only",
+                    &AccountSource::Imported {
+                        purpose: AccountPurpose::ViewOnly,
+                        key_source: None,
+                    },
+                    crate::wallet::ViewingKey::incoming(full_uivk)?,
+                    &birthday,
+                    #[cfg(feature = "transparent-inputs")]
+                    &crate::GapLimits::default(),
+                )
+            })
+            .unwrap();
+        assert!(account.ufvk().is_none());
+
+        // New-address allocation requires a chain tip.
+        st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+
+        // A request that requires a transparent receiver: the UIVK has one, so
+        // the account must be able to produce a new address.
+        let request = UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require);
+        let addr = st
+            .wallet_mut()
+            .get_next_available_address(account.id(), request);
+        assert!(
+            addr.is_ok(),
+            "get_next_available_address failed: {:?}",
+            addr.as_ref().err()
+        );
+        assert!(
+            addr.unwrap().is_some(),
+            "no address was generated for the UIVK-only account"
+        );
+    }
+
+    /// An account whose viewing key has a P2SH component must be able to receive a
+    /// transparent output at its default address, even though no gap-limit addresses are
+    /// generated for that component.
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn p2sh_account_receives_utxo_at_default_address() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .build();
+
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+
+        let cosigners = [1u8, 2, 3]
+            .iter()
+            .map(|i| {
+                let sk = SecretKey::from_secret_bytes([*i; 32]).expect("valid secret key");
+                P2shKey::new([*i; 32], PublicKey::from_secret_key(&sk))
+            })
+            .collect::<Vec<_>>();
+        let p2sh_fvk = P2shFullViewingKey::new(NonZeroU8::new(2).unwrap(), cosigners)
+            .expect("valid cosigner set");
+        let ufvk = UnifiedFullViewingKey::from_p2sh(p2sh_fvk).expect("constructible");
+
+        let account = st
+            .wallet_mut()
+            .db_mut()
+            .transactionally(|wdb| {
+                crate::wallet::add_account(
+                    wdb.conn.0,
+                    &wdb.params,
+                    "p2sh",
+                    &AccountSource::Imported {
+                        purpose: AccountPurpose::ViewOnly,
+                        key_source: None,
+                    },
+                    crate::wallet::ViewingKey::full(ufvk)?,
+                    &birthday,
+                    &GapLimits::default(),
+                )
+            })
+            .unwrap();
+
+        let (default_address, _) = account
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
+            .unwrap();
+        let taddr = *default_address
+            .transparent()
+            .and_then(TransparentReceiver::legacy)
+            .expect("the default address has a P2SH receiver");
+
+        st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+
+        let utxo = WalletTransparentOutput::from_parts(
+            OutPoint::fake(),
+            TxOut::new(Zatoshis::const_from_u64(100_000), taddr.script().into()),
+            Some(birthday.height()),
+            Some(account.id()),
+            Some(TransparentKeyScope::EXTERNAL),
+            None,
+        )
+        .unwrap();
+        st.wallet_mut()
+            .put_received_transparent_utxo(&utxo)
+            .expect("a P2SH account accepts a UTXO at its default address");
     }
 
     /// Tests that importing a UIVK with additional items over an existing IVK-only
@@ -7745,7 +10684,7 @@ mod tests {
             .build();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
 
@@ -7753,8 +10692,7 @@ mod tests {
         let usk =
             UnifiedSpendingKey::from_seed(st.network(), &seed, zip32::AccountId::ZERO).unwrap();
         let ufvk = usk.to_unified_full_viewing_key();
-        let full_uivk = ufvk.to_unified_incoming_viewing_key();
-        let network = *st.network();
+        let full_uivk = ufvk.to_unified_incoming_viewing_key().unwrap();
 
         // Create a UIVK with only Sapling (a strict subset of the full UIVK).
         let sapling_only_uivk = UnifiedIncomingViewingKey::new(
@@ -7781,7 +10719,7 @@ mod tests {
                         purpose: AccountPurpose::ViewOnly,
                         key_source: None,
                     },
-                    crate::wallet::ViewingKey::Incoming(Box::new(sapling_only_uivk)),
+                    crate::wallet::ViewingKey::incoming(sapling_only_uivk)?,
                     &birthday,
                     #[cfg(feature = "transparent-inputs")]
                     &crate::GapLimits::default(),
@@ -7802,7 +10740,7 @@ mod tests {
                         purpose: AccountPurpose::ViewOnly,
                         key_source: None,
                     },
-                    crate::wallet::ViewingKey::Incoming(Box::new(full_uivk)),
+                    crate::wallet::ViewingKey::incoming(full_uivk)?,
                     &birthday,
                     #[cfg(feature = "transparent-inputs")]
                     &crate::GapLimits::default(),
@@ -7812,7 +10750,88 @@ mod tests {
 
         assert_eq!(upgraded.id(), ivk_account.id());
         assert!(upgraded.ufvk().is_none());
-        assert!(upgraded.uivk().encode(&network) != ivk_account.uivk().encode(&network));
+        // The upgraded UIVK strictly extends the original.
+        assert!(upgraded.uivk().subsumes(&ivk_account.uivk()));
+        assert!(!ivk_account.uivk().subsumes(&upgraded.uivk()));
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn unsupported_pq_receiver_has_no_metadata_or_schedule_and_rolls_back_exposure(
+            prev_hash in arb_block_hash(),
+            pq in arb_zip273_receiver(),
+            offset_seconds in 1..=3600u32,
+        ) {
+            let mut st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_account_from_sapling_activation(prev_hash)
+                .build();
+            let account = st.test_account().unwrap();
+            let account_id = account.id();
+            let (legacy, _) = account.usk().default_transparent_address();
+            let legacy = TransparentReceiver::from(legacy);
+            let pq = TransparentReceiver::from(pq);
+            let untracked = TransparentReceiver::from(TransparentAddress::ScriptHash([0; 20]));
+            let exp_legacy = st.wallet().get_transparent_address_metadata(account_id, &legacy)
+                .unwrap().unwrap();
+
+            let metadata = st.wallet().get_transparent_address_metadata(account_id, &pq).unwrap();
+            prop_assert_eq!(metadata, None);
+            let receivers = [pq, legacy, untracked, pq, legacy];
+            let metadata = st.wallet().get_transparent_addresses_metadata(account_id, &receivers).unwrap();
+            let exp_metadata = [None, Some(exp_legacy.clone()), None, None, Some(exp_legacy.clone())];
+            prop_assert_eq!(metadata, exp_metadata);
+            let next_check = st.wallet_mut().schedule_next_check(&pq, offset_seconds).unwrap();
+            prop_assert_eq!(next_check, None);
+
+            let height = BlockHeight::from(1);
+            let exposures = [(legacy, height), (pq, height)];
+            let result = st.wallet_mut().mark_transparent_addresses_exposed(&exposures);
+            prop_assert!(matches!(
+                result, Err(SqliteClientError::AddressNotRecognized(receiver)) if receiver == pq
+            ));
+            let metadata = st.wallet().get_transparent_address_metadata(account_id, &legacy).unwrap();
+            prop_assert_eq!(metadata, Some(exp_legacy));
+
+            let exposures = [(untracked, height), (pq, height)];
+            let result = st.wallet_mut().mark_transparent_addresses_exposed(&exposures);
+            prop_assert!(matches!(
+                result, Err(SqliteClientError::AddressNotRecognized(receiver)) if receiver == untracked
+            ));
+        }
+
+        #[test]
+        fn untracked_pq_coin_does_not_advance_the_chain_tip(
+            prev_hash in arb_block_hash(),
+            pq in arb_zip273_receiver(),
+            value in arb_zatoshis(),
+        ) {
+            let mut st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .with_block_cache(BlockCache::new())
+                .with_account_from_sapling_activation(prev_hash)
+                .build();
+            let (scanned_height, _) = st.generate_empty_block();
+            st.scan_cached_blocks(scanned_height, 1);
+            let exp_tip = st.wallet().chain_height().unwrap();
+            let mined_height = scanned_height + 1;
+            let coin = receiver_output(&pq, value);
+            let outpoint = OutPoint::fake();
+            let output = WalletTransparentOutput::from_pq_coin(
+                outpoint, coin, Some(mined_height), None, None, None,
+            );
+            let result = st.wallet_mut().put_received_transparent_utxo(&output);
+            let exp_receiver = TransparentReceiver::from(pq);
+            prop_assert!(matches!(
+                result, Err(SqliteClientError::AddressNotRecognized(receiver)) if receiver == exp_receiver
+            ));
+            let tip = st.wallet().chain_height().unwrap();
+            prop_assert_eq!(tip, exp_tip);
+        }
     }
 
     #[cfg(feature = "transparent-inputs")]
@@ -7837,7 +10856,7 @@ mod tests {
         // The receiver for the default UA should be in the set.
         assert!(
             receivers.contains_key(
-                ufvk.default_address(UnifiedAddressRequest::AllAvailableKeys)
+                ufvk.default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
                     .expect("A valid default address exists for the UFVK")
                     .0
                     .transparent()
@@ -7846,7 +10865,7 @@ mod tests {
         );
 
         // The default t-addr should be in the set.
-        assert!(receivers.contains_key(&taddr));
+        assert!(receivers.contains_key(&taddr.into()));
 
         // The chain tip height must be known in order to query for data requests.
         st.wallet_mut().update_chain_tip(birthday).unwrap();
@@ -7859,7 +10878,7 @@ mod tests {
 
         assert_eq!(
             ephemeral_addrs.len(),
-            GapLimits::default().ephemeral() as usize
+            GapLimits::default().ephemeral().get() as usize
         );
 
         st.wallet_mut()
@@ -7877,7 +10896,7 @@ mod tests {
             let has_valid_request = data_requests.iter().any(|req| match req {
                 TransactionDataRequest::TransactionsInvolvingAddress(req) => {
                     if let Some(t) = req.request_at() {
-                        req.address() == addr && t > base_time && {
+                        req.address() == addr.into() && t > base_time && {
                             let t_delta = t.duration_since(base_time).unwrap();
                             // This is an imprecise check; the objective of the randomized time
                             // selection is that all ephemeral address checks be performed within a
@@ -7917,7 +10936,8 @@ mod tests {
         // Generate some fake CompactBlocks.
         let seed = [0u8; 32];
         let hd_account_index = zip32::AccountId::ZERO;
-        let extsk = sapling::spending_key(&seed, st.network().coin_type(), hd_account_index);
+        let extsk = sapling::spending_key(&seed, st.network().coin_type(), hd_account_index)
+            .expect("the derivation path yields a valid key");
         let dfvk = extsk.to_diversifiable_full_viewing_key();
         let (h1, meta1, _) = st.generate_next_block(
             &dfvk,
@@ -7968,9 +10988,56 @@ mod tests {
         // Asserts that looking up the exact same UA returns the owning account
         let result = state
             .wallet()
+<<<<<<< HEAD
             .find_account_for_address(state.network(), &Address::from(ua));
+=======
+            .find_account_for_address(state.network(), &Address::Unified(Box::new(ua)));
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         assert_eq!(result.unwrap(), Some(account.id()));
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn find_account_for_address_matches_address_stored_at_any_revision() {
+        // The wallet stores each address in its most compatible encoding, but earlier
+        // releases stored addresses at a fixed revision, and no migration re-encodes them.
+        // Address lookup must resolve a row whatever revision its address was stored at.
+        let mut state = create_test_wallet_with_one_account();
+        let account = state.test_account().cloned().unwrap();
+        state
+            .wallet_mut()
+            .update_chain_tip(account.birthday().height())
+            .unwrap();
+
+        let (ua, _) = generate_unified_address_with_all_available_keys(&mut state, account.id());
+        let address = Address::Unified(Box::new(ua));
+        let mut stored = address.encode(state.network());
+
+        for revision in [
+            zcash_address::unified::Revision::R2,
+            zcash_address::unified::Revision::R0,
+        ] {
+            let encoded = address.encode_revision(state.network(), revision).unwrap();
+            state
+                .wallet_mut()
+                .conn_mut()
+                .execute(
+                    "UPDATE addresses SET address = :encoded WHERE address = :stored",
+                    named_params![":encoded": encoded, ":stored": stored],
+                )
+                .unwrap();
+            stored = encoded;
+
+            assert_eq!(
+                state
+                    .wallet()
+                    .find_account_for_address(state.network(), &address)
+                    .unwrap(),
+                Some(account.id()),
+                "lookup failed for an address stored at {revision:?}",
+            );
+        }
     }
 
     #[test]
@@ -8004,7 +11071,7 @@ mod tests {
         let (ua, _) = generate_unified_address_with_all_available_keys(&mut state, account.id());
         // Asserts that looking up a receiver address extracted from the stored UA
         // returns the owning account via the non-UA query path.
-        if let Some(taddr) = ua.transparent() {
+        if let Some(taddr) = ua.transparent().and_then(TransparentReceiver::legacy) {
             let result = state
                 .wallet()
                 .find_account_for_address(state.network(), &Address::Transparent(*taddr));
@@ -8013,9 +11080,97 @@ mod tests {
         if let Some(pa) = ua.sapling() {
             let result = state
                 .wallet()
+<<<<<<< HEAD
                 .find_account_for_address(state.network(), &Address::from(*pa));
+=======
+                .find_account_for_address(state.network(), &Address::Sapling(Box::new(*pa)));
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             assert_eq!(result.unwrap(), Some(account.id()));
         }
+    }
+
+    #[test]
+    fn find_account_for_address_finds_sapling_address_that_wallet_never_generated() {
+        // Create a wallet with two accounts that have different viewing keys.
+        let mut state = create_test_wallet_with_one_account();
+        let first_account_id = state.test_account().unwrap().id();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(state.sapling_activation_height() - 1, BlockHash([0; 32])),
+            None,
+        );
+        let (second_account_id, _) = state
+            .wallet_mut()
+            .create_account("", &Secret::new(vec![1u8; 32]), &birthday, None)
+            .unwrap();
+
+        for account_id in [first_account_id, second_account_id] {
+            let address = sapling_address_that_wallet_never_generated(&state, account_id);
+
+            // The lookup finds the account whose viewing key derives the address.
+            assert_eq!(
+                state
+                    .wallet()
+                    .find_account_for_address(state.network(), &Address::Sapling(Box::new(address)))
+                    .unwrap(),
+                Some(account_id),
+            );
+        }
+    }
+
+    #[test]
+    fn find_account_for_address_returns_none_for_sapling_address_of_unknown_key() {
+        let state = create_test_wallet_with_one_account();
+
+        // Derive a Sapling address from a key that no account in the wallet holds.
+        let address =
+            UnifiedSpendingKey::from_seed(&state.network(), &[99u8; 32], zip32::AccountId::ZERO)
+                .expect("valid seed")
+                .to_unified_full_viewing_key()
+                .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
+                .expect("default address must be derivable")
+                .0
+                .sapling()
+                .cloned()
+                .expect("UA must have sapling receiver");
+
+        assert_eq!(
+            state
+                .wallet()
+                .find_account_for_address(state.network(), &Address::Sapling(Box::new(address)))
+                .unwrap(),
+            None,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
+    fn find_account_for_address_finds_tex_address_of_tracked_transparent_address() {
+        // Create a test wallet with one account and expose one of its own UAs
+        let mut state = create_test_wallet_with_one_account();
+        let account = state.test_account().cloned().unwrap();
+        state
+            .wallet_mut()
+            .update_chain_tip(account.birthday().height())
+            .unwrap();
+        let (ua, _) = generate_unified_address_with_all_available_keys(&mut state, account.id());
+
+        // A TEX address holds the public key hash of a transparent P2PKH address.
+        let ::transparent::address::TransparentAddress::PublicKeyHash(pubkey_hash) = ua
+            .transparent()
+            .and_then(TransparentReceiver::legacy)
+            .expect("UA must have transparent receiver")
+        else {
+            panic!("the transparent receiver of the UA must be a P2PKH address");
+        };
+
+        // The lookup finds the account that controls the P2PKH address.
+        assert_eq!(
+            state
+                .wallet()
+                .find_account_for_address(state.network(), &Address::Tex(*pubkey_hash))
+                .unwrap(),
+            Some(account.id()),
+        );
     }
 
     #[cfg(all(feature = "orchard", feature = "transparent-inputs"))]
@@ -8037,6 +11192,7 @@ mod tests {
                 .unwrap()
                 .0
                 .transparent()
+                .and_then(TransparentReceiver::legacy)
                 .cloned()
                 .expect("UA must have transparent receiver");
 
@@ -8063,10 +11219,11 @@ mod tests {
                 transparent::reserve_next_n_addresses(
                     wdb.conn.0,
                     wdb.params(),
+                    &GapLimits::default(),
                     AccountRef(account_rowid),
                     TransparentKeyScope::EXTERNAL,
-                    20,
                     1,
+                    TransactionExpiry::NEVER,
                 )?;
                 Ok::<_, SqliteClientError>(())
             })
@@ -8080,13 +11237,17 @@ mod tests {
 
         let o_external = usk_external
             .to_unified_full_viewing_key()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))
             .expect("default address must be derivable")
             .0
             .orchard()
             .cloned()
             .expect("orchard receiver must be present");
+<<<<<<< HEAD
         let address = Address::from(
+=======
+        let address = Address::Unified(Box::new(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             UnifiedAddress::from_receivers(
                 Some(o_external),
                 None,
@@ -8095,7 +11256,11 @@ mod tests {
                 None,
             )
             .expect("orchard+transparent UA must be valid"),
+<<<<<<< HEAD
         );
+=======
+        ));
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         // Asserts that the unique possible account is found anyways, based on the transparent address,
         // since there are no UA conflicts.
@@ -8111,10 +11276,10 @@ mod tests {
         let mut state = create_test_wallet_with_one_account();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(state.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(state.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
-        let sapling_activation = state.network().sapling.unwrap();
+        let sapling_activation = state.sapling_activation_height();
 
         let (acc1_id, _) = state
             .wallet_mut()
@@ -8134,7 +11299,11 @@ mod tests {
             .cloned()
             .expect("UA must have sapling receiver");
 
+<<<<<<< HEAD
         let address = Address::from(
+=======
+        let address = Address::Unified(Box::new(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             {
                 #[cfg(feature = "orchard")]
                 {
@@ -8147,7 +11316,7 @@ mod tests {
                 }
             }
             .expect("sapling-only UA must be valid"),
-        );
+        ));
 
         // Asserts that the account is still found via the shielded receiver flags path
         let result = state
@@ -8164,10 +11333,10 @@ mod tests {
         let mut state = create_test_wallet_with_one_account();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(state.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(state.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
-        let sapling_activation = state.network().sapling.unwrap();
+        let sapling_activation = state.sapling_activation_height();
 
         let (acc1_id, _) = state
             .wallet_mut()
@@ -8187,10 +11356,14 @@ mod tests {
             .cloned()
             .expect("UA must have orchard receiver");
 
+<<<<<<< HEAD
         let address = Address::from(
+=======
+        let address = Address::Unified(Box::new(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             UnifiedAddress::from_receivers(Some(orchard_receiver), None, None, None, None)
                 .expect("orchard-only UA must be valid"),
-        );
+        ));
 
         // Asserts that the account is still found via the shielded receiver flags path
         let result = state
@@ -8209,10 +11382,10 @@ mod tests {
         let mut state = create_test_wallet_with_one_account();
 
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(state.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(state.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
-        let sapling_activation = state.network().sapling.unwrap();
+        let sapling_activation = state.sapling_activation_height();
 
         let seed1 = Secret::new(vec![0u8; 32]);
         let seed2 = Secret::new(vec![1u8; 32]);
@@ -8238,7 +11411,11 @@ mod tests {
         let sapling_receiver_1 = ua1.sapling().cloned().unwrap();
         let orchard_receiver_2 = ua2.orchard().cloned().unwrap();
 
+<<<<<<< HEAD
         let invalid_address = Address::from(
+=======
+        let invalid_address = Address::Unified(Box::new(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             UnifiedAddress::from_receivers(
                 Some(orchard_receiver_2),
                 Some(sapling_receiver_1),
@@ -8247,7 +11424,7 @@ mod tests {
                 None,
             )
             .expect("sapling+orchard UA must be valid"),
-        );
+        ));
 
         // Asserts that the lookup reports a conflict instead of arbitrarily choosing one account
         let result = state
@@ -8272,9 +11449,53 @@ mod tests {
     ) -> (UnifiedAddress, DiversifierIndex) {
         state
             .wallet_mut()
-            .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
+            .get_next_available_address(
+                account_id,
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252),
+            )
             .unwrap()
             .expect("address generation for account 1 must succeed")
+    }
+
+    /// Derives a Sapling address that belongs to an account, but that the wallet does not
+    /// track.
+    ///
+    /// - Preconditions: the wallet contains the account, and the viewing key of the account
+    ///   has a Sapling component.
+    /// - Inputs: the wallet state, and the identifier of the account.
+    /// - Outputs: an address that the Sapling incoming viewing key of the account derives.
+    ///   The wallet has no record of this address.
+    /// - Side effects: none.
+    fn sapling_address_that_wallet_never_generated(
+        state: &TestState<(), TestDb, LocalNetwork>,
+        account_id: AccountUuid,
+    ) -> ::sapling::PaymentAddress {
+        let account = state
+            .wallet()
+            .get_account(account_id)
+            .unwrap()
+            .expect("the wallet contains the account");
+        let (_, address) = account
+            .uivk()
+            .sapling()
+            .as_ref()
+            .expect("the account has a Sapling viewing key")
+            .find_address(DiversifierIndex::from(1_000_000u32))
+            .expect("a valid diversifier exists at or above the start index");
+
+        let tracked_addresses = state.wallet().list_addresses(account_id).unwrap();
+        assert!(
+            tracked_addresses
+                .iter()
+                .all(|tracked| match tracked.address() {
+                    Address::Sapling(tracked) => **tracked != address,
+                    Address::Unified(tracked) => tracked.sapling() != Some(&address),
+                    Address::Transparent(_) | Address::Tex(_) => true,
+                }),
+            "the wallet must not track the address",
+        );
+
+        address
     }
 
     #[cfg(all(feature = "orchard", feature = "transparent-inputs"))]

@@ -17,14 +17,14 @@ use self::proposal::proposed_input::Value::*;
 use self::proposal::{PriorStepChange, PriorStepOutput, ReceivedOutput};
 
 use sapling::{self, Node, note::ExtractedNoteCommitment};
-use zcash_note_encryption::{COMPACT_NOTE_SIZE, EphemeralKeyBytes};
+use zcash_note_encryption::EphemeralKeyBytes;
 use zcash_primitives::{
     block::{BlockHash, BlockHeader},
     merkle_tree::read_commitment_tree,
     transaction::{TxId, TxVersion},
 };
 use zcash_protocol::{
-    PoolType, ShieldedPool,
+    PoolType, ShieldedPool, TransparentPool,
     consensus::{self, BlockHeight, NetworkType},
     memo::{self, MemoBytes},
     value::Zatoshis,
@@ -194,7 +194,8 @@ impl<Proof> From<&sapling::bundle::OutputDescription<Proof>>
         compact_formats::CompactSaplingOutput {
             cmu: out.cmu().to_bytes().to_vec(),
             ephemeral_key: out.ephemeral_key().as_ref().to_vec(),
-            ciphertext: out.enc_ciphertext()[..COMPACT_NOTE_SIZE].to_vec(),
+            ciphertext: out.enc_ciphertext()[..sapling::note_encryption::COMPACT_NOTE_SIZE]
+                .to_vec(),
         }
     }
 }
@@ -231,6 +232,39 @@ impl compact_formats::CompactSaplingSpend {
     /// A convenience method that parses [`field@Self::nf`].
     pub fn nf(&self) -> Result<sapling::Nullifier, CompactFormatError> {
         sapling::Nullifier::from_slice(&self.nf).map_err(CompactFormatError::InvalidLength)
+    }
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl compact_formats::CompactTxIn {
+    /// Returns the outpoint of the transparent output that this input spends.
+    ///
+    /// A convenience method that parses [`field@Self::prevout_txid`] and
+    /// [`field@Self::prevout_index`].
+    pub fn prevout(&self) -> Result<transparent::bundle::OutPoint, CompactFormatError> {
+        Ok(transparent::bundle::OutPoint::new(
+            self.prevout_txid[..]
+                .try_into()
+                .map_err(CompactFormatError::InvalidLength)?,
+            self.prevout_index,
+        ))
+    }
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl compact_formats::TxOut {
+    /// Returns the transparent output that this message describes.
+    ///
+    /// A convenience method that parses [`field@Self::value`] and [`field@Self::script_pub_key`].
+    ///
+    /// # Errors
+    /// Returns [`CompactFormatError::InvalidValue`] if the value is not a valid amount of
+    /// zatoshis.
+    pub fn to_txout(&self) -> Result<transparent::bundle::TxOut<Zatoshis>, CompactFormatError> {
+        Ok(transparent::bundle::TxOut::new(
+            Zatoshis::from_u64(self.value).map_err(|_| CompactFormatError::InvalidValue)?,
+            transparent::address::Script(zcash_script::script::Code(self.script_pub_key.clone())),
+        ))
     }
 }
 
@@ -309,7 +343,9 @@ impl<SpendAuth> From<&orchard::Action<SpendAuth>> for compact_formats::CompactOr
             nullifier: action.nullifier().to_bytes().to_vec(),
             cmx: action.cmx().to_bytes().to_vec(),
             ephemeral_key: action.encrypted_note().epk_bytes.to_vec(),
-            ciphertext: action.encrypted_note().enc_ciphertext[..COMPACT_NOTE_SIZE].to_vec(),
+            ciphertext: action.encrypted_note().enc_ciphertext.0
+                [..orchard::note_encryption::COMPACT_NOTE_SIZE]
+                .to_vec(),
         }
     }
 }
@@ -387,7 +423,11 @@ impl service::LightdInfo {
         if self.donation_address.is_empty() {
             None
         } else {
+<<<<<<< HEAD
             let (network_type, _, address) =
+=======
+            let (network_type, _revision, address) =
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 unified::Address::decode(&self.donation_address).ok()?;
             (Some(network_type) == self.chain_name()).then_some(address)
         }
@@ -468,22 +508,18 @@ impl service::TreeState {
     ///
     /// [`scan_cached_blocks`]: crate::data_api::chain::scan_cached_blocks
     pub fn to_chain_state(&self) -> io::Result<ChainState> {
-        let mut hash_bytes = hex::decode(&self.hash).map_err(|e| {
+        let hash = BlockHash::from_hex(&self.hash).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Block hash is not valid hex: {e:?}"),
+                format!("Invalid block hash: {e}"),
             )
         })?;
-        // Zcashd hex strings for block hashes are byte-reversed.
-        hash_bytes.reverse();
 
         Ok(ChainState::new(
             self.height
                 .try_into()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid block height"))?,
-            BlockHash::try_from_slice(&hash_bytes).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid block hash length.")
-            })?,
+            hash,
             self.sapling_tree()?.to_frontier(),
             #[cfg(feature = "orchard")]
             self.orchard_tree()?.to_frontier(),
@@ -641,7 +677,8 @@ impl<E: std::error::Error + 'static> std::error::Error for ProposalDecodingError
 
 fn pool_type<T>(pool_id: i32) -> Result<PoolType, ProposalDecodingError<T>> {
     match proposal::ValuePool::try_from(pool_id) {
-        Ok(proposal::ValuePool::Transparent) => Ok(PoolType::TRANSPARENT),
+        Ok(proposal::ValuePool::Transparent) => Ok(PoolType::LEGACY_TRANSPARENT),
+        Ok(proposal::ValuePool::Zip273PqTransparent) => Ok(PoolType::ZIP273_TRANSPARENT),
         Ok(proposal::ValuePool::Sapling) => Ok(PoolType::SAPLING),
         Ok(proposal::ValuePool::Orchard) => Ok(PoolType::ORCHARD),
         Ok(proposal::ValuePool::Ironwood) => Ok(PoolType::IRONWOOD),
@@ -668,7 +705,10 @@ impl proposal::ChangeValue {
 impl From<PoolType> for proposal::ValuePool {
     fn from(value: PoolType) -> Self {
         match value {
-            PoolType::Transparent => proposal::ValuePool::Transparent,
+            PoolType::Transparent(TransparentPool::Legacy) => proposal::ValuePool::Transparent,
+            PoolType::Transparent(TransparentPool::Zip273) => {
+                proposal::ValuePool::Zip273PqTransparent
+            }
             PoolType::Shielded(p) => p.into(),
         }
     }
@@ -700,13 +740,17 @@ impl proposal::Proposal {
                 let inputs = step
                     .transparent_inputs()
                     .iter()
-                    .map(|utxo| proposal::ProposedInput {
-                        value: Some(proposed_input::Value::ReceivedOutput(ReceivedOutput {
-                            txid: utxo.outpoint().hash().to_vec(),
-                            value_pool: proposal::ValuePool::Transparent.into(),
-                            index: utxo.outpoint().n(),
-                            value: utxo.txout().value().into(),
-                        })),
+                    .map(|utxo| {
+                        let pool = PoolType::Transparent(utxo.coin().pool());
+                        let value_pool = i32::from(proposal::ValuePool::from(pool));
+                        proposal::ProposedInput {
+                            value: Some(proposed_input::Value::ReceivedOutput(ReceivedOutput {
+                                txid: utxo.outpoint().hash().to_vec(),
+                                value_pool,
+                                index: utxo.outpoint().n(),
+                                value: utxo.value().into(),
+                            })),
+                        }
                     })
                     .chain(step.shielded_inputs().iter().flat_map(|s_in| {
                         s_in.notes().iter().map(|rec_note| proposal::ProposedInput {
@@ -916,12 +960,14 @@ impl proposal::Proposal {
                                     .map_err(ProposalDecodingError::TxIdInvalid)?;
 
                                 match out.pool_type()? {
-                                    PoolType::Transparent => {
+                                    PoolType::Transparent(_pool) => {
                                         #[cfg(not(feature = "transparent-inputs"))]
                                         return Err(ProposalDecodingError::ValuePoolNotSupported(
                                             out.value_pool,
                                         ));
 
+                                        // The wallet's coin at the outpoint must hold value of
+                                        // the pool that the proposal names.
                                         #[cfg(feature = "transparent-inputs")]
                                         {
                                             let outpoint = OutPoint::new(txid.into(), out.index);
@@ -932,10 +978,11 @@ impl proposal::Proposal {
                                                         target_height,
                                                     )
                                                     .map_err(ProposalDecodingError::InputRetrieval)?
+                                                    .filter(|output| output.coin().pool() == _pool)
                                                     .ok_or({
                                                         ProposalDecodingError::InputNotFound(
                                                             txid,
-                                                            PoolType::TRANSPARENT,
+                                                            PoolType::Transparent(_pool),
                                                             out.index,
                                                         )
                                                     })?
@@ -1030,16 +1077,25 @@ impl proposal::Proposal {
                                     (PoolType::Shielded(ShieldedPool::Ironwood), false) => Ok(
                                         ChangeValue::shielded(ShieldedPool::Ironwood, value, memo),
                                     ),
-                                    (PoolType::Transparent, _) if memo.is_some() => {
+                                    (
+                                        PoolType::Transparent(
+                                            TransparentPool::Legacy | TransparentPool::Zip273,
+                                        ),
+                                        _,
+                                    ) if memo.is_some() => {
                                         Err(ProposalDecodingError::TransparentMemo)
                                     }
                                     #[cfg(feature = "transparent-inputs")]
-                                    (PoolType::Transparent, true) => {
+                                    (PoolType::Transparent(TransparentPool::Legacy), true) => {
                                         Ok(ChangeValue::ephemeral_transparent(value))
                                     }
                                     #[cfg(feature = "transparent-inputs")]
-                                    (PoolType::Transparent, false) => {
-                                        Ok(ChangeValue::transparent(value))
+                                    (PoolType::Transparent(TransparentPool::Legacy), false) => {
+                                        Ok(ChangeValue::legacy_transparent(value))
+                                    }
+                                    #[cfg(feature = "transparent-inputs")]
+                                    (PoolType::Transparent(TransparentPool::Zip273), false) => {
+                                        Ok(ChangeValue::zip273_pq_transparent(value))
                                     }
                                     // When all pool features are enabled, the explicit arms above
                                     // are exhaustive over the non-ephemeral cases; this fallback
@@ -1133,7 +1189,13 @@ impl proposal::Proposal {
                 let proposed_version = self
                     .proposed_version
                     .map(|header| {
+<<<<<<< HEAD
                         proposed_version_from_header(header)
+=======
+                        [TxVersion::V5, TxVersion::V6, TxVersion::V7]
+                            .into_iter()
+                            .find(|version| version.header() == header)
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                             .ok_or(ProposalDecodingError::ProposedVersionInvalid(header))
                     })
                     .transpose()?;
@@ -1178,6 +1240,7 @@ impl service::compact_tx_streamer_client::CompactTxStreamerClient<tonic::transpo
 
 #[cfg(test)]
 mod tests {
+<<<<<<< HEAD
     use zcash_primitives::transaction::TxVersion;
 
     use super::proposed_version_from_header;
@@ -1198,4 +1261,48 @@ mod tests {
         assert_eq!(proposed_version_from_header(0x8000_0008), None);
         assert_eq!(proposed_version_from_header(0), None);
     }
+=======
+    use zcash_primitives::block::BlockHash;
+
+    use super::service;
+
+    /// An arbitrary block height for the tree states under test.
+    const TREE_STATE_HEIGHT: u64 = 415_000;
+
+    #[test]
+    fn to_chain_state_parses_block_hash() {
+        /// A block hash whose bytes in internal (little-endian) order are `0x00, 0x01, ..., 0x1f`.
+        const ASCENDING_BLOCK_HASH: BlockHash = BlockHash([
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ]);
+
+        /// [`ASCENDING_BLOCK_HASH`] in the byte-reversed hex form served by lightwalletd.
+        const ASCENDING_BLOCK_HASH_HEX: &str =
+            "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+
+        let tree_state = service::TreeState {
+            height: TREE_STATE_HEIGHT,
+            hash: ASCENDING_BLOCK_HASH_HEX.into(),
+            ..Default::default()
+        };
+        let chain_state = tree_state.to_chain_state().unwrap();
+        assert_eq!(chain_state.block_hash(), ASCENDING_BLOCK_HASH);
+    }
+
+    #[test]
+    fn to_chain_state_rejects_malformed_block_hash() {
+        let one_byte_short = "00".repeat(31);
+        let not_hex = "zz".repeat(32);
+        for hash in ["", "00", one_byte_short.as_str(), not_hex.as_str()] {
+            let tree_state = service::TreeState {
+                height: TREE_STATE_HEIGHT,
+                hash: hash.into(),
+                ..Default::default()
+            };
+            assert!(tree_state.to_chain_state().is_err(), "accepted {hash:?}");
+        }
+    }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }

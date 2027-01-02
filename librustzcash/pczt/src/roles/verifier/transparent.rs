@@ -4,8 +4,11 @@ impl super::Verifier {
     /// Parses the Transparent bundle and then verifies it in the given closure.
     pub fn with_transparent<E, F>(self, f: F) -> Result<Self, TransparentError<E>>
     where
-        F: FnOnce(&transparent::pczt::Bundle) -> Result<(), TransparentError<E>>,
+        F: FnOnce(
+            &transparent::pczt::Bundle<zcash_protocol::value::Zatoshis>,
+        ) -> Result<(), TransparentError<E>>,
     {
+        let branch_policy = self.branch_policy;
         let Pczt {
             global,
             transparent,
@@ -28,6 +31,7 @@ impl super::Verifier {
                 orchard,
                 ironwood,
             },
+            branch_policy,
         })
     }
 }

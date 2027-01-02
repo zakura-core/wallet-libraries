@@ -1,12 +1,15 @@
 [package]
 name = "zakura-client-sqlite"
 description = "An SQLite-based Zcash light client"
+<<<<<<< HEAD
 version = "0.3.0-alpha.2"
+=======
+version = "0.25.0-pre.0"
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 authors = [
     "Jack Grigg <jack@z.cash>",
     "Kris Nuttycombe <kris@electriccoin.co>"
 ]
-homepage = "https://github.com/zcash/librustzcash"
 repository.workspace = true
 readme = "README.md"
 license.workspace = true
@@ -89,11 +92,21 @@ uuid = { workspace = true, features = ["v4"] }
 
 # Dependencies used internally:
 # (Breaking upgrades to these are usually backwards-compatible, but check MSRVs.)
+<<<<<<< HEAD
 document-features = { workspace = true, optional = true }
+=======
+document-features.workspace = true
+maybe-rayon.workspace = true
+pastey = { workspace = true, optional = true }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 pczt.workspace = true
 zcash_proofs = { workspace = true, optional = true }
 rand_core.workspace = true
+<<<<<<< HEAD
 num-traits = { version = "0.2.9", default-features = false, features = ["libm"], optional = true }
+=======
+rand_distr = { workspace = true, optional = true }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 rand.workspace = true
 zcash_note_encryption = { workspace = true, optional = true }
 
@@ -112,9 +125,17 @@ pczt = { workspace = true, features = ["orchard", "tx-extractor"] }
 shardtree = { workspace = true, features = ["legacy-api", "test-dependencies"] }
 orchard = { workspace = true, features = ["test-dependencies"] }
 proptest.workspace = true
+<<<<<<< HEAD
 rand_core.workspace = true
 # Independent oracle for the extracted transparent scheduling sampler.
 rand_distr.workspace = true
+=======
+rand = { workspace = true, features = ["sys_rng"] }
+rand_chacha.workspace = true
+rand_core.workspace = true
+# The test data store copies a migrated database image instead of migrating each wallet.
+rusqlite = { workspace = true, features = ["serialize"] }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 secp256k1.workspace = true
 tempfile = "3.5.0"
 tonic-prost.workspace = true
@@ -122,13 +143,29 @@ zcash_keys = { workspace = true, features = ["test-dependencies"] }
 zcash_note_encryption.workspace = true
 zcash_proofs.workspace = true
 zcash_primitives = { workspace = true, features = ["test-dependencies", "non-standard-fees"] }
-zcash_protocol = { workspace = true, features = ["local-consensus"] }
-zcash_client_backend = { workspace = true, features = ["test-dependencies", "unstable-serialization", "unstable-spanning-tree"] }
+zcash_protocol = { workspace = true, features = ["local-consensus", "test-dependencies"] }
+zcash_client_backend = { workspace = true, features = ["non-standard-fees", "test-dependencies", "unstable-serialization", "unstable-spanning-tree"] }
 zcash_address = { workspace = true, features = ["test-dependencies"] }
+<<<<<<< HEAD
 zip321 = { workspace = true }
 
 [features]
 default = ["multicore"]
+=======
+zcash_script = { workspace = true, features = ["signature-validation"] }
+# The backend's shared conformance suite and proptest strategies, so the pool-migration store is
+# exercised by the ONE per-store framework instead of hand-rolled fixtures. The `WalletMigration`
+# adapter that the end-to-end proving simulation drives comes from `wallet`, which the `orchard`
+# feature below enables; see the note there for why it may not be enabled from here.
+zcash_pool_migration = { workspace = true, features = ["test-dependencies"] }
+# The in-memory migration store. Its default `orchard` feature must stay off: it would switch on
+# `zcash_pool_migration/orchard` in builds where this crate's `orchard` feature is off.
+zcash_pool_migration_memory = { path = "../zcash_pool_migration_memory", default-features = false }
+zip321 = { workspace = true }
+
+[features]
+default = ["multicore", "orchard"]
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
 ## Enables multithreading support for creating proofs and building subtrees.
 multicore = ["zcash_primitives/multicore"]
@@ -168,6 +205,7 @@ pq-shielded-transactions = [
 test-dependencies = [
     "dep:tempfile",
     "incrementalmerkletree/test-dependencies",
+    "rusqlite/serialize",
     "zcash_primitives/test-dependencies",
     "zcash_client_backend/test-dependencies",
 ]
@@ -176,10 +214,22 @@ test-dependencies = [
 transparent-inputs = [
   "dep:num-traits",
   "dep:bip32",
+  "dep:rand_distr",
   "dep:secp256k1",
   "transparent/transparent-inputs",
   "zcash_keys/transparent-inputs",
   "zcash_client_backend/transparent-inputs"
+]
+
+## When `init_wallet_db` or `WalletMigrator` receives the wallet seed, answers the
+## post-quantum receiver request of each account that the seed derives: stores each requested
+## post-quantum P2SH receiver, and records its public key. Under the initial restrictions of
+## ZIP 333, the request of an account without receivers is key index 0.
+## `WalletWrite::create_account` and `WalletWrite::import_account_hd` do the same for the
+## account that they add.
+pq-transparent = [
+  "transparent-inputs",
+  "zcash_keys/pq-transparent",
 ]
 
 ## Emits per-outpoint `TransactionDataRequest::SpendsOfTransparentOutput` requests
@@ -196,7 +246,15 @@ spend-index = [
 # from which it permits spending.
 transparent-key-import = [
   "transparent-inputs",
+  "bip32/secp256k1-ffi",
+  "zcash_script/descriptor",
   "zcash_client_backend/transparent-key-import"
+]
+
+## Enables tracking of ZIP 48 transparent multisig wallets.
+zip-48 = [
+  "transparent-inputs",
+  "zcash_client_backend/zip-48"
 ]
 
 ## Enables import from legacy zcashd wallet.dat wallets.
@@ -217,6 +275,7 @@ zewif = [
   "transparent-inputs",
   "transparent-key-import",
   "zcashd-compat",
+  "zcash_keys/transparent-key-encoding",
   "zcash_keys/unstable",
 ]
 
@@ -226,7 +285,7 @@ serde = ["dep:serde", "uuid/serde"]
 #! ### Experimental features
 
 ## Exposes unstable APIs. Their behaviour may change at any time.
-unstable = ["zcash_client_backend/unstable"]
+unstable = ["dep:pastey", "zcash_client_backend/unstable"]
 
 ## Enables the real proving fixtures used by migration and PCZT tests.
 proving-tests = ["test-dependencies", "zcash_proofs/bundled-prover", "zcash_client_backend/proving-tests"]
@@ -236,6 +295,9 @@ expensive-tests = []
 
 ## Marks expensive tests as ignored without removing them from compilation. Test-only.
 ignore-expensive-tests = []
+
+## Enables tests that derive post-quantum transparent keys from a seed. Test-only.
+pq-transparent-tests = ["pq-transparent"]
 
 ## A feature used to enable PCZT-specific tests. Test-only.
 ##

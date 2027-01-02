@@ -66,9 +66,13 @@ pub struct BlockId {
 /// and Ironwood) pools; otherwise, the server should prune `CompactBlock`s
 /// returned to include only data relevant to the requested pool types. Clients MUST
 /// verify server support before setting `poolTypes`, and MUST check
+<<<<<<< HEAD
 /// `LightdInfo.pqCompactSupport` before naming `PQ_TRANSPARENT` and
 /// `LightdInfo.pqShieldedSupport` before naming
 /// `IRONWOOD_OPAQUE_PAYLOADS`.
+=======
+/// `LightdInfo.pqCompactSupport` before naming `PQ_TRANSPARENT`.
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BlockRange {
     #[prost(message, optional, tag = "1")]
@@ -197,9 +201,12 @@ pub struct LightdInfo {
     /// true if compact RPCs populate `CompactTx.pqVin` and `CompactTx.pqVout`
     #[prost(bool, tag = "20")]
     pub pq_compact_support: bool,
+<<<<<<< HEAD
     /// true if compact RPCs support v7 shielded formats (`orchardSpendNullifiers`, `ironwoodJoinSplits`, `IRONWOOD_OPAQUE_PAYLOADS`)
     #[prost(bool, tag = "21")]
     pub pq_shielded_support: bool,
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -413,10 +420,13 @@ pub enum PoolType {
     /// MUST return `UNIMPLEMENTED` when the request includes `PQ_TRANSPARENT`.
     /// Clients MUST check `pqCompactSupport`.
     PqTransparent = 5,
+<<<<<<< HEAD
     /// Selects `CompactIronwoodOutput.opaquePayload` only.
     /// If `LightdInfo.pqShieldedSupport` is false, `GetBlockRange` and
     /// `GetMempoolTx` MUST return `UNIMPLEMENTED`.
     IronwoodOpaquePayloads = 6,
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 impl PoolType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -431,7 +441,10 @@ impl PoolType {
             Self::Orchard => "ORCHARD",
             Self::Ironwood => "IRONWOOD",
             Self::PqTransparent => "PQ_TRANSPARENT",
+<<<<<<< HEAD
             Self::IronwoodOpaquePayloads => "IRONWOOD_OPAQUE_PAYLOADS",
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -443,7 +456,10 @@ impl PoolType {
             "ORCHARD" => Some(Self::Orchard),
             "IRONWOOD" => Some(Self::Ironwood),
             "PQ_TRANSPARENT" => Some(Self::PqTransparent),
+<<<<<<< HEAD
             "IRONWOOD_OPAQUE_PAYLOADS" => Some(Self::IronwoodOpaquePayloads),
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             _ => None,
         }
     }
@@ -591,10 +607,15 @@ pub mod compact_tx_streamer_client {
         /// pools, including transparent inputs (`vin`) and outputs (`vout`).
         /// It includes post-quantum transparent inputs (`pqVin`) and outputs
         /// (`pqVout`) when `LightdInfo.pqCompactSupport` is true. Clients MUST
+<<<<<<< HEAD
         /// check that flag before treating empty PQ fields as complete.
         /// Includes `orchardSpendNullifiers` and `ironwoodJoinSplits` (without
         /// `opaquePayload`) when `LightdInfo.pqShieldedSupport` is true.
         /// This differs from `GetBlockRange`, which supports filtering by pool type and
+=======
+        /// check that flag before treating empty PQ fields as complete. This
+        /// differs from `GetBlockRange`, which supports filtering by pool type and
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         /// defaults to returning only shielded (Sapling, Orchard, and Ironwood)
         /// data. Clients that require only data for specific pools should use
         /// `GetBlockRange` with the appropriate `poolTypes` set.
@@ -703,11 +724,21 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
+<<<<<<< HEAD
         /// Return the same nullifier-only projection as GetBlockNullifiers for
         /// each block in the range, restricted to the selected shielded pools.
         /// Implementations MUST ignore `PoolType::TRANSPARENT`,
         /// `PoolType::PQ_TRANSPARENT`, and `PoolType::IRONWOOD_OPAQUE_PAYLOADS`, even
         /// when `pqCompactSupport` or `pqShieldedSupport` is false.
+=======
+        /// Return a stream of compact blocks for the specified range, where each
+        /// block contains only nullifier information for the shielded pools
+        /// (Sapling spend nullifiers, Orchard action nullifiers, and Ironwood action
+        /// nullifiers). Transparent transaction data, Sapling outputs, full
+        /// Orchard/Ironwood action data, and commitment tree sizes are not included.
+        /// Implementations MUST ignore `PoolType::TRANSPARENT` and
+        /// `PoolType::PQ_TRANSPARENT`, even when `pqCompactSupport` is false.
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         ///
         /// Note: this method is deprecated; use `GetBlockRange` with the
         /// appropriate `poolTypes` instead.

@@ -13,10 +13,9 @@ use super::utxos_to_txos;
 use {
     crate::{AccountRef, GapLimits, error::SqliteClientError},
     rusqlite::named_params,
-    transparent::keys::NonHardenedChildIndex,
     zcash_keys::{
         encoding::AddressCodec,
-        keys::{AddressGenerationError, UnifiedFullViewingKey},
+        keys::{AddressGenerationError, UnifiedFullViewingKey, transparent::NonHardenedChildIndex},
     },
     zip32::DiversifierIndex,
 };
@@ -24,7 +23,7 @@ use {
 /// The migration that records ephemeral addresses for each account.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x0e1d4274_1f8e_44e2_909d_689a4bc2967b);
 
-const DEPENDENCIES: &[Uuid] = &[utxos_to_txos::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[utxos_to_txos::MIGRATION_ID];
 
 #[allow(dead_code)]
 pub(super) struct Migration<P> {
@@ -77,7 +76,7 @@ fn init_accounts<P: consensus::Parameters>(
             // from 20 addresses to 5, as ephemeral addresses should always be used in
             // a transaction immediately after being reserved, and as a consequence
             // there is no significant benefit in having a larger gap limit.
-            for i in 0..ephemeral_gap_limit {
+            for i in 0..ephemeral_gap_limit.get() {
                 let address = ephemeral_ivk
                     .derive_ephemeral_address(
                         NonHardenedChildIndex::from_index(i).expect("index is valid"),

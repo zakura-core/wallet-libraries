@@ -10,14 +10,11 @@ use zcash_keys::{
     address::Address,
     keys::{ReceiverRequirement::*, UnifiedAddressRequest, UnifiedSpendingKey},
 };
-use zcash_protocol::{PoolType, consensus};
+use zcash_protocol::{{PoolType, consensus}};
 use zip32::AccountId;
 
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::keys::IncomingViewingKey;
-
-#[cfg(feature = "transparent-inputs")]
-use zcash_keys::encoding::AddressCodec;
+use zcash_keys::{encoding::AddressCodec, keys::transparent::IncomingViewingKey};
 
 use crate::{
     UA_TRANSPARENT,
@@ -30,7 +27,7 @@ use crate::{
 /// Migration that adds support for unified full viewing keys.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0xbe57ef3b_388e_42ea_97e2_678dafcf9754);
 
-const DEPENDENCIES: &[Uuid] = &[initial_setup::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[initial_setup::MIGRATION_ID];
 
 pub(super) struct Migration<P> {
     pub(super) params: P,
@@ -158,10 +155,18 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 // We made it past one derived account, so the seed must be relevant.
                 seed_is_relevant = true;
 
+<<<<<<< HEAD
                 let ufvk_str: String = ufvk
                     .encode_revision(&self.params, zcash_address::unified::Revision::R0)
                     .map_err(|e| WalletMigrationError::CorruptedData(e.to_string()))?;
                 let address_str: String = ufvk.default_address(ua_request)?.0.encode(&self.params);
+=======
+                let ufvk_str: String = ufvk.encode(&self.params)?;
+                let address_str: String = ufvk
+                    .default_address(ua_request)?
+                    .0
+                    .encode(&self.params);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
                 // This migration, and the wallet behaviour before it, stored the default
                 // transparent address in the `accounts` table. This does not necessarily
@@ -269,7 +274,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                 let output_pool = match decoded_address {
                     Address::Sapling(_) => Ok(pool_code(PoolType::SAPLING)),
                     Address::Transparent(_) | Address::Tex(_) => {
-                        Ok(pool_code(PoolType::TRANSPARENT))
+                        Ok(pool_code(PoolType::LEGACY_TRANSPARENT))
                     }
                     Address::Unified(_) => Err(WalletMigrationError::CorruptedData(
                         "Unified addresses should not yet appear in the sent_notes table."

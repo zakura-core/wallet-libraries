@@ -15,7 +15,7 @@ use crate::wallet::{init::WalletMigrationError, pool_code};
 /// notes.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x51d7a273_aa19_4109_9325_80e4a5545048);
 
-const DEPENDENCIES: &[Uuid] = &[full_account_ids::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[full_account_ids::MIGRATION_ID];
 
 pub(super) struct Migration;
 
@@ -135,7 +135,7 @@ impl RusqliteMigration for Migration {
         transaction.execute_batch(&stmt_create_v_received_note_spends)?;
 
         let stmt_update_v_transactions = {
-            let transparent_pool_code = pool_code(PoolType::TRANSPARENT);
+            let transparent_pool_code = pool_code(PoolType::LEGACY_TRANSPARENT);
             format!(
                 "DROP VIEW v_transactions;
                 CREATE VIEW v_transactions AS
@@ -265,7 +265,7 @@ impl RusqliteMigration for Migration {
         transaction.execute_batch(&stmt_update_v_transactions)?;
 
         let stmt_update_v_tx_outputs = {
-            let transparent_pool_code = pool_code(PoolType::TRANSPARENT);
+            let transparent_pool_code = pool_code(PoolType::LEGACY_TRANSPARENT);
             format!(
                 "DROP VIEW v_tx_outputs;
                 CREATE VIEW v_tx_outputs AS

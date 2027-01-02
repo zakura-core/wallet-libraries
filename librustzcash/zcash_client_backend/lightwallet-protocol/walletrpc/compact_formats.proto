@@ -53,7 +53,10 @@ message CompactBlock {
 // it can optionally include the minimum necessary data to detect payments to transparent addresses
 // related to your wallet.
 // It can also include post-quantum (PQ) transparent inputs and outputs.
+<<<<<<< HEAD
 // For v7 it also carries Orchard key-switch spends and Ironwood JoinSplits.
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 message CompactTx {
     // The index of the transaction within the block.
     uint64 index = 1;
@@ -114,6 +117,7 @@ message CompactTx {
     // is true. Clients MUST check the flag before treating an empty list as
     // evidence that the transaction has no PQ outputs.
     repeated CompactPqTxOut pqVout = 11;
+<<<<<<< HEAD
 
     // [32] Unpaired v7 Orchard spend nullifiers (key switches), in transaction
     // order. Populated when `LightdInfo.pqShieldedSupport` is true; does not
@@ -142,6 +146,8 @@ message CompactIronwoodOutput {
     bytes ephemeralKey = 2;  // [32] Ephemeral public key.
     bytes ciphertext = 3;    // [52] First 52 bytes of encCiphertext.
     bytes opaquePayload = 4; // [1690] Opaque payload when requested; empty otherwise.
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 
 // A compact representation of a transparent transaction input.

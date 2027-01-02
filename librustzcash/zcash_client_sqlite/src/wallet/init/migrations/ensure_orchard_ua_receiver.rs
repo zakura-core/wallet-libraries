@@ -8,15 +8,17 @@ use uuid::Uuid;
 use zcash_keys::keys::{
     ReceiverRequirement::*, UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey,
 };
-use zcash_protocol::consensus;
+use zcash_protocol::{consensus};
 
 use super::orchard_received_notes;
-use crate::{UA_ORCHARD, UA_TRANSPARENT, wallet::init::WalletMigrationError};
+use crate::{
+    UA_ORCHARD, UA_TRANSPARENT, error::SqliteClientError, wallet::init::WalletMigrationError,
+};
 
 /// This migration ensures that an Orchard receiver exists in the wallet's default Unified address.
 pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x604349c7_5ce5_4768_bea6_12d106ccda93);
 
-const DEPENDENCIES: &[Uuid] = &[orchard_received_notes::MIGRATION_ID];
+pub(super) const DEPENDENCIES: &[Uuid] = &[orchard_received_notes::MIGRATION_ID];
 
 pub(super) struct Migration<P> {
     pub(super) params: P,
@@ -59,6 +61,7 @@ impl<P: consensus::Parameters> RusqliteMigration for Migration<P> {
                         WalletMigrationError::CorruptedData("Unable to decode UFVK".to_string())
                     })?
                     .to_unified_incoming_viewing_key()
+                    .map_err(SqliteClientError::UnsupportedViewingKey)?
             } else {
                 let uivk_str: String = row.get("uivk")?;
                 UnifiedIncomingViewingKey::decode(&self.params, &uivk_str[..]).map_err(|_| {
@@ -97,7 +100,7 @@ mod tests {
         address::Address,
         keys::{ReceiverRequirement::*, UnifiedAddressRequest, UnifiedSpendingKey},
     };
-    use zcash_protocol::consensus::Network;
+    use zcash_protocol::{consensus::Network};
 
     use crate::{
         UA_ORCHARD, UA_TRANSPARENT, WalletDb,
@@ -142,7 +145,11 @@ mod tests {
                 "INSERT INTO accounts (account, ufvk) VALUES (:account_id, :ufvk)",
                 named_params![
                     ":account_id": account_id,
+<<<<<<< HEAD
                     ":ufvk": ufvk.encode_revision(&db_data.params, zcash_address::unified::Revision::R0).unwrap()
+=======
+                    ":ufvk": ufvk.encode(&db_data.params).unwrap()
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 ],
             )
             .unwrap();

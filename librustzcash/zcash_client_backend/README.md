@@ -3,6 +3,11 @@
 This library contains Rust structs and traits for creating shielded Zcash light
 clients.
 
+## Scope
+
+The "Scope" section of the crate documentation, in [`src/lib.rs`](src/lib.rs), lists
+what this crate provides and what belongs in other crates.
+
 ## Building
 
 Ordinary builds use checked-in GRPC bindings, without requiring `protoc` or

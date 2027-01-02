@@ -7,6 +7,7 @@
 //! Request and response correlation is the responsibility of the application transport.
 //! Requests encode one shared PCZT version followed by headerless, version-specific PCZT
 //! payloads, so every PCZT in a batch uses the same encoding version.
+//! Requests accept PCZT v1/v2 payloads and emit v2 payloads. V7 PCZTs are not supported.
 //!
 //! The request encoding is `"PCZB" || batch_version_le || pczt_version_le || body`, and
 //! the response encoding is `"PCZS" || batch_version_le || body`. Both version fields
@@ -57,7 +58,7 @@ impl BatchSignRequest {
         let (pczt_version, body) = parse_pczt_version(body)?;
         match pczt_version {
             crate::PCZT_VERSION_1 => {
-                Ok(parse_body::<v1::BatchSignRequest<crate::v1::Pczt>>(body)?.into())
+                Self::try_from(parse_body::<v1::BatchSignRequest<crate::v1::Pczt>>(body)?)
             }
             crate::PCZT_VERSION_2 => {
                 Self::try_from(parse_body::<v1::BatchSignRequest<crate::v2::Pczt>>(body)?)
@@ -235,11 +236,17 @@ mod v1 {
         }
     }
 
-    impl From<BatchSignRequest<crate::v1::Pczt>> for super::BatchSignRequest {
-        fn from(request: BatchSignRequest<crate::v1::Pczt>) -> Self {
-            Self {
-                pczts: request.pczts.into_iter().map(Into::into).collect(),
-            }
+    impl TryFrom<BatchSignRequest<crate::v1::Pczt>> for super::BatchSignRequest {
+        type Error = ParseError;
+
+        fn try_from(request: BatchSignRequest<crate::v1::Pczt>) -> Result<Self, Self::Error> {
+            Ok(Self {
+                pczts: request
+                    .pczts
+                    .into_iter()
+                    .map(|pczt| pczt.into_logical().map_err(ParseError::PcztParse))
+                    .collect::<Result<_, _>>()?,
+            })
         }
     }
 
@@ -333,23 +340,28 @@ mod v1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+<<<<<<< HEAD
 
     use zcash_protocol::consensus::BranchId;
+=======
+    use serde_with::serde_as;
+    use zcash_protocol::{
+        consensus::{BlockHeight, BranchId},
+        constants::mainnet,
+    };
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
-    use crate::roles::creator::Creator;
-
-    fn empty_pczt(expiry_height: u32) -> Pczt {
-        Creator::new(BranchId::Nu6_3.into(), expiry_height, 133, None, None)
-            .unwrap()
-            .build()
-            .unwrap()
-    }
+    use crate::{
+        common::EXPIRY_DISABLED,
+        roles::creator::Creator,
+        testing::{empty_pczt, empty_v7_pczt},
+    };
 
     fn v5_pczt(expiry_height: u32) -> Pczt {
         Creator::new(
             BranchId::Nu6.into(),
             expiry_height,
-            133,
+            mainnet::COIN_TYPE,
             Some([0; 32]),
             Some([0; 32]),
         )
@@ -360,7 +372,9 @@ mod tests {
 
     #[test]
     fn request_round_trip() {
-        let request = BatchSignRequest::new(vec![empty_pczt(10_000_000), empty_pczt(10_000_001)]);
+        let first = empty_pczt(BlockHeight::from_u32(10_000_000));
+        let second = empty_pczt(BlockHeight::from_u32(10_000_001));
+        let request = BatchSignRequest::new(vec![first, second]);
 
         let expected_pczts = request
             .pczts()
@@ -420,6 +434,41 @@ mod tests {
         assert!(matches!(
             BatchSignRequest::parse(&encoded),
             Err(ParseError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_batch_payloads_reject_v7_transaction_versions() {
+        let pczt = v5_pczt(0);
+        let v1 = serialize_request(
+            crate::PCZT_VERSION_1,
+            &v1::BatchSignRequest {
+                pczts: vec![crate::v1::Pczt::try_from(pczt.clone()).unwrap()],
+            },
+        );
+        let v2 = BatchSignRequest::new(vec![pczt]).serialize().unwrap();
+        /// The length prefix of a one-element list.
+        const ONE_ELEMENT_LIST_PREFIX_LEN: usize = 1;
+        /// The batch header, PCZT version, and list length precede the first transaction.
+        const FIRST_TX_VERSION: usize =
+            crate::VERSIONED_HEADER_LEN + core::mem::size_of::<u32>() + ONE_ELEMENT_LIST_PREFIX_LEN;
+        for mut encoded in [v1, v2] {
+            assert_eq!(encoded[FIRST_TX_VERSION], 5);
+            encoded[FIRST_TX_VERSION] = 7;
+            assert!(matches!(
+                BatchSignRequest::parse(&encoded),
+                Err(ParseError::PcztParse(
+                    crate::ParseError::UnsupportedTxVersion(7)
+                ))
+            ));
+        }
+        let expiry_height = BlockHeight::from_u32(EXPIRY_DISABLED);
+        let v7 = empty_v7_pczt(expiry_height);
+        assert!(matches!(
+            BatchSignRequest::new(vec![v7]).serialize(),
+            Err(EncodingError::PcztEncoding(
+                crate::EncodingError::UnsupportedTxVersion
+            ))
         ));
     }
 

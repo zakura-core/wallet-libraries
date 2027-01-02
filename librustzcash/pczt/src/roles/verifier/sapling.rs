@@ -6,6 +6,7 @@ impl super::Verifier {
     where
         F: FnOnce(&sapling::pczt::Bundle) -> Result<(), SaplingError<E>>,
     {
+        let branch_policy = self.branch_policy;
         let Pczt {
             global,
             transparent,
@@ -19,16 +20,17 @@ impl super::Verifier {
             .into_parsed(anchor_requirement)
             .map_err(SaplingError::Parser)?;
 
-        f(&parsed.bundle)?;
+        f(&parsed)?;
 
         Ok(Self {
             pczt: Pczt {
                 global,
                 transparent,
-                sapling: parsed.reserialize(),
+                sapling: crate::sapling::Bundle::serialize_from(parsed),
                 orchard,
                 ironwood,
             },
+            branch_policy,
         })
     }
 }

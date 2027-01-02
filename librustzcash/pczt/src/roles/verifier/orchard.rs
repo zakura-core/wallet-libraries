@@ -6,6 +6,7 @@ impl super::Verifier {
     where
         F: FnOnce(&orchard::pczt::Bundle) -> Result<(), OrchardError<E>>,
     {
+        let branch_policy = self.branch_policy;
         let Pczt {
             global,
             transparent,
@@ -17,22 +18,23 @@ impl super::Verifier {
 
         let parsed = orchard
             .into_parsed_with_version(
-                crate::orchard::orchard_bundle_version(&global)
+                crate::orchard::orchard_bundle_version(&global, branch_policy)
                     .ok_or(OrchardError::UnsupportedConsensusBranchId)?,
                 anchor_requirement,
             )
             .map_err(OrchardError::Parse)?;
 
-        f(&parsed.bundle)?;
+        f(&parsed)?;
 
         Ok(Self {
             pczt: Pczt {
                 global,
                 transparent,
                 sapling,
-                orchard: parsed.reserialize(),
+                orchard: crate::orchard::Bundle::serialize_from(parsed),
                 ironwood,
             },
+            branch_policy,
         })
     }
 
@@ -41,6 +43,7 @@ impl super::Verifier {
     where
         F: FnOnce(&orchard::pczt::Bundle) -> Result<(), OrchardError<E>>,
     {
+        let branch_policy = self.branch_policy;
         let Pczt {
             global,
             transparent,
@@ -54,7 +57,7 @@ impl super::Verifier {
             .into_ironwood_parsed(anchor_requirement)
             .map_err(OrchardError::Parse)?;
 
-        f(&parsed.bundle)?;
+        f(&parsed)?;
 
         Ok(Self {
             pczt: Pczt {
@@ -62,8 +65,9 @@ impl super::Verifier {
                 transparent,
                 sapling,
                 orchard,
-                ironwood: parsed.reserialize(),
+                ironwood: crate::orchard::Bundle::serialize_from(parsed),
             },
+            branch_policy,
         })
     }
 }

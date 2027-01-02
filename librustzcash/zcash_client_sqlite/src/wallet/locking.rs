@@ -22,9 +22,13 @@ use zcash_client_backend::{
     wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::{PoolType, ShieldedPool, consensus::BlockHeight};
+use zcash_protocol::{PoolType, ShieldedPool, TransparentPool, consensus::BlockHeight};
 
-use crate::{AccountUuid, TxRef, error::SqliteClientError, wallet::chain_tip_height};
+use crate::{
+    AccountUuid, TxRef,
+    error::SqliteClientError,
+    wallet::{chain_tip_height, encoding::coin_kind_code},
+};
 
 /// Returns the outputs of `account` that carry an active lock, and the transparent outputs
 /// a saved payment holds. A transparent output the wallet already records as spent (because
@@ -59,9 +63,11 @@ pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
         PoolType::SAPLING,
         PoolType::ORCHARD,
         PoolType::IRONWOOD,
-        PoolType::TRANSPARENT,
+        PoolType::LEGACY_TRANSPARENT,
+        PoolType::ZIP273_TRANSPARENT,
     ] {
         let (table, index_col) = received_outputs_table(pool);
+<<<<<<< HEAD
         let (held, unspent) = if pool == PoolType::TRANSPARENT {
             (held.as_str(), unspent.as_str())
         } else {
@@ -75,6 +81,17 @@ pub(crate) fn get_locked_outputs<P: zcash_protocol::consensus::Parameters>(
              WHERE (u.lock_expiry_height >= :target_height OR ({held}))
              AND ({unspent})
              AND a.uuid = :account_uuid"
+=======
+        let pool_condition = coin_kind_condition(pool);
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT t.txid, rn.{index_col}
+             FROM {table} rn
+             JOIN transactions t ON t.id_tx = rn.transaction_id
+             JOIN accounts a ON a.id = rn.account_id
+             WHERE rn.lock_expiry_height > :chain_tip
+             AND a.uuid = :account_uuid
+             {pool_condition}"
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         ))?;
         let rows = stmt.query_map(
             named_params![
@@ -120,16 +137,17 @@ pub(crate) fn lock_outputs(
             }
         }
         let (table, index_col) = received_outputs_table(output.pool());
+        let lockable_condition = output_lockable_condition();
+        let pool_condition = coin_kind_condition(output.pool());
         let updated = conn
             .execute(
                 &format!(
-                    "UPDATE {table} SET
+                    "UPDATE {table} AS rn SET
                         lock_expiry_height = :expiry_height,
                         lock_owner = :owner
                     WHERE {index_col} = :idx
                     AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = :txid)
-                    AND ({})",
-                    output_lockable_condition(),
+                    AND ({lockable_condition}) {pool_condition}"
                 ),
                 named_params![
                     ":expiry_height": u32::from(lock_expiry_height),
@@ -151,13 +169,24 @@ pub(crate) fn lock_outputs(
     Ok(rows_updated)
 }
 
+/// Returns an SQL condition that selects the coins of the given pool from
+/// `transparent_received_outputs`, aliased as `rn`, or an empty string for a shielded pool.
+fn coin_kind_condition(pool: PoolType) -> String {
+    match pool {
+        PoolType::Shielded(_) => String::new(),
+        PoolType::Transparent(pool) => format!("AND rn.coin_kind = {}", coin_kind_code(pool)),
+    }
+}
+
 /// Returns the received notes/outputs table and its output-index column for the given pool.
 fn received_outputs_table(pool: PoolType) -> (&'static str, &'static str) {
     match pool {
         PoolType::Shielded(ShieldedPool::Sapling) => ("sapling_received_notes", "output_index"),
         PoolType::Shielded(ShieldedPool::Orchard) => ("orchard_received_notes", "action_index"),
         PoolType::Shielded(ShieldedPool::Ironwood) => ("ironwood_received_notes", "action_index"),
-        PoolType::Transparent => ("transparent_received_outputs", "output_index"),
+        PoolType::Transparent(TransparentPool::Legacy | TransparentPool::Zip273) => {
+            ("transparent_received_outputs", "output_index")
+        }
     }
 }
 
@@ -167,15 +196,16 @@ pub(crate) fn unlock_output(
     owner: LockOwner,
 ) -> Result<bool, SqliteClientError> {
     let (table, index_col) = received_outputs_table(output.pool());
+    let pool_condition = coin_kind_condition(output.pool());
     // Unlocking is scoped to the owner: a lock held by a different owner is left in place, so
     // one flow cannot accidentally release another's locks. An expired lock held by the owner
     // is still cleared (and reported as such), tidying the stale row.
     let rows_updated = conn.execute(
         &format!(
-            "UPDATE {table} SET lock_expiry_height = NULL, lock_owner = NULL
+            "UPDATE {table} AS rn SET lock_expiry_height = NULL, lock_owner = NULL
              WHERE {index_col} = :idx
                AND transaction_id = (SELECT id_tx FROM transactions WHERE txid = :txid)
-               AND lock_owner = :owner"
+               AND lock_owner = :owner {pool_condition}"
         ),
         named_params![
             ":idx": output.output_index(),
@@ -1266,6 +1296,14 @@ mod tests {
             )
         }
 
+        #[test]
+        fn send_max_beyond_the_action_limits_locks_nothing() {
+            pool::send_max_beyond_the_action_limits_locks_nothing::<SaplingPoolTester>(
+                TestDbFactory::default(),
+                BlockCache::new(),
+            )
+        }
+
         proptest::proptest! {
             // Each case builds a fresh wallet and replays an operation sequence, so keep the
             // case count moderate; the sequences themselves explore the expiry boundaries.
@@ -1363,6 +1401,14 @@ mod tests {
         #[test]
         fn consolidation_selection_honors_lock_tier_preference() {
             pool::consolidation_selection_honors_lock_tier_preference::<OrchardPoolTester>(
+                TestDbFactory::default(),
+                BlockCache::new(),
+            )
+        }
+
+        #[test]
+        fn send_max_beyond_the_action_limits_locks_nothing() {
+            pool::send_max_beyond_the_action_limits_locks_nothing::<OrchardPoolTester>(
                 TestDbFactory::default(),
                 BlockCache::new(),
             )

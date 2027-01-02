@@ -20,6 +20,10 @@
 //! - `account_balance_delta`: the net effect of the transaction on the associated account's
 //!   balance. This value is positive when funds are received by the account, and negative when the
 //!   balance of the account decreases due to a spend.
+//! - `pq_spent` and `pq_received`: the gross values, in zatoshis, of the account's recorded
+//!   post-quantum transparent coins spent and received by the transaction, respectively. Each
+//!   value is nonnegative and is zero when no corresponding coins are known. These amounts are
+//!   included in `total_spent` and `total_received`.
 //! - `fee_paid`: the total fee paid to send the transaction, as a positive value. This fee is
 //!   associated with the transaction (similar to e.g. `txid` or `mined_height`), and not with any
 //!   specific account involved with that transaction. ` If multiple rows exist for a single
@@ -41,6 +45,12 @@
 //!   to one of the wallet's own addresses is classified once the wallet has observed the returned
 //!   output (which the scanner marks as change); while such a transaction is unmined it is
 //!   treated as an ordinary payment.
+//!
+//! `v_transactions_with_pending_migrations` also exposes these columns, with zeros for scheduled
+//! migration transactions that have not been broadcast. It lists only the scheduled transactions
+//! that are built. In a Sapling to Ironwood migration, a transaction that spends a note of the
+//! migration itself is built once that note is mined, and a truncation of the wallet (a reorg, or a
+//! rewind on an unchanged chain) can require it to be built again; until then it has no row.
 //!
 //! ### Seed Phrase with Single Account
 //!
@@ -104,67 +114,99 @@ use shardtree::error::ShardTreeError;
 use tracing::warn;
 use uuid::Uuid;
 
-use zcash_address::ZcashAddress;
+use zcash_address::{
+    ZcashAddress,
+    unified::{MetadataTypecode, Typecode},
+};
 use zcash_client_backend::{
     DecryptedOutput,
     data_api::{
         Account as _, AccountBalance, AccountBirthday, AccountPurpose, AccountSource, AddressInfo,
+<<<<<<< HEAD
         AddressSource, BlockMetadata, Progress, Ratio, ReceivedTransactionOutput,
         SAPLING_SHARD_HEIGHT, SentTransaction, SentTransactionOutput, TransactionStatus,
         WalletSummary, Zip32Derivation,
+=======
+        AddressSource, BlockMetadata, ChangeReceivers, Progress, Ratio, ReceivedTransactionOutput,
+        SAPLING_SHARD_HEIGHT, SentTransaction, SentTransactionOutput, TransactionDataRequest,
+        TransactionStatus, WalletSummary, Zip32Derivation,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         anchor_retention::AnchorRetentionInterval,
         chain::ChainState,
-        defaults::address_receiver_matches_ua,
         error::{FindAccountForAddressError, RewindError},
         scanning::{ScanPriority, ScanRange},
-        wallet::{ConfirmationsPolicy, TargetHeight},
+        wallet::{ConfirmationsPolicy, SpendPurpose, TargetHeight},
     },
     wallet::{Note, NoteId, Recipient, WalletTx},
 };
 use zcash_keys::{
-    address::{Address, Receiver, UnifiedAddress},
+    address::{Address, Receiver, TransparentReceiver, UnifiedAddress},
     encoding::AddressCodec,
     keys::{
-        AddressGenerationError, ReceiverRequirement, UnifiedAddressRequest, UnifiedFullViewingKey,
+        AddressGenerationError, UnifiedAddressRequest, UnifiedFullViewingKey,
         UnifiedIncomingViewingKey, UnifiedSpendingKey,
     },
 };
 use zcash_primitives::{
     block::BlockHash,
+<<<<<<< HEAD
     merkle_tree::read_commitment_tree,
     transaction::{Transaction, TransactionData},
+=======
+    merkle_tree::{HashSer, read_commitment_tree},
+    transaction::{Transaction, coinbase::is_coinbase, fees::zip317},
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 };
 use zcash_protocol::{
     PoolType, ShieldedPool, TxId,
     consensus::{self, BlockHeight, BranchId, NetworkUpgrade, Parameters, TxIndex},
     memo::{Memo, MemoBytes},
     value::{ZatBalance, Zatoshis},
+    zip315::{self, Epoch},
 };
 use zip32::{DiversifierIndex, fingerprint::SeedFingerprint};
 
 use self::{
-    common::{TableConstants, table_constants},
-    scanning::{parse_priority_code, priority_code, replace_queue_entries},
+    common::{
+        TableConstants, default_tx_expiry_delta_sql, table_constants,
+        tx_spends_account_output_condition,
+    },
+    scanning::{priority_code, replace_queue_entries},
 };
 use crate::{
     AccountRef, AccountUuid, AddressRef, PRUNING_DEPTH, SqlTransaction, TransferType, TxRef,
     WalletCommitmentTrees, WalletDb,
     error::{BackendError, SqliteClientError},
     util::Clock,
+<<<<<<< HEAD
     wallet::{commitment_tree::get_max_checkpointed_height, encoding::LEGACY_ADDRESS_INDEX_NULL},
+=======
+    wallet::{
+        commitment_tree::{SqliteShardStore, max_checkpoint_at_or_below},
+        encoding::LEGACY_ADDRESS_INDEX_NULL,
+    },
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 };
 
 #[cfg(feature = "transparent-inputs")]
 use {
     crate::GapLimits,
     ::transparent::{
+        address::TransparentAddress,
         bundle::{OutPoint, TxOut},
-        keys::{IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope},
     },
-    ReceiverRequirement::*,
     rusqlite::types::Value,
     std::rc::Rc,
-    zcash_client_backend::{data_api::DecryptedTransaction, wallet::WalletTransparentOutput},
+    zcash_client_backend::{
+        data_api::DecryptedTransaction,
+        wallet::{WalletTransparentOutput, transparent_address_observations},
+    },
+    zcash_keys::keys::{
+        ReceiverRequirement::*,
+        ReceiverRequirements,
+        transparent::{IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope},
+        zip273::PqKeyIndex,
+    },
 };
 
 #[cfg(feature = "orchard")]
@@ -175,17 +217,15 @@ use zcash_client_backend::data_api::{
 };
 
 use FindAccountForAddressError as E;
+#[cfg(feature = "transparent-key-import")]
+use zcash_script::{descriptor::sh, script::Evaluable};
 #[cfg(feature = "zcashd-compat")]
 use {
     crate::wallet::encoding::{decode_legacy_account_index, encode_legacy_account_index},
     zcash_keys::keys::zcashd,
 };
-#[cfg(feature = "transparent-key-import")]
-use {
-    ::transparent::address::TransparentAddress,
-    zcash_script::{descriptor::sh, script::Evaluable},
-};
 
+pub(crate) mod attribution;
 pub mod commitment_tree;
 pub(crate) mod common;
 pub(crate) mod confirmations;
@@ -214,8 +254,13 @@ pub(crate) mod switched_key;
 pub(crate) mod transaction_reconfirmation;
 #[cfg(feature = "transparent-inputs")]
 pub(crate) mod transparent;
+<<<<<<< HEAD
 pub(crate) mod transparent_ledger;
 pub(crate) mod transparent_reservations;
+=======
+#[cfg(feature = "zip-48")]
+pub(crate) mod zip48;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
 pub(crate) const BLOCK_SAPLING_FRONTIER_ABSENT: &[u8] = &[0x0];
 
@@ -285,8 +330,12 @@ pub(crate) enum ViewingKey {
     /// A full viewing key.
     ///
     /// This is available to derived accounts, as well as accounts directly imported as
-    /// full viewing keys.
-    Full(Box<UnifiedFullViewingKey>),
+    /// full viewing keys. Use [`ViewingKey::full`] to construct this variant.
+    Full {
+        ufvk: Box<UnifiedFullViewingKey>,
+        /// The incoming viewing key derived from `ufvk`.
+        uivk: Box<UnifiedIncomingViewingKey>,
+    },
 
     /// An incoming viewing key.
     ///
@@ -357,17 +406,73 @@ impl zcash_client_backend::data_api::Account for Account {
 }
 
 impl ViewingKey {
+    /// Constructs the viewing key of an account from the full viewing key of the account.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `ufvk`: the full viewing key of the account.
+    ///
+    /// Outputs: the viewing key, or one of these errors:
+    /// - [`SqliteClientError::UnsupportedViewingKey`], if `zcash_keys` cannot derive the incoming
+    ///   viewing key of `ufvk`.
+    /// - [`SqliteClientError::UnsupportedViewingKeyItem`], if `ufvk` holds a post-quantum P2SH
+    ///   item. `zcash_keys` can derive the receivers of such an item, but this crate cannot store
+    ///   them correctly in every case. The wallet stores each receiver under its position in the
+    ///   list. That position is not the child number if the item does not start at child 0, and
+    ///   an index mapping can authorize the receiver at another index. The wallet also does not
+    ///   watch the receivers of an account with a full viewing key that lie above its watch
+    ///   window.
+    ///
+    /// Side effects: None.
+    pub(crate) fn full(ufvk: UnifiedFullViewingKey) -> Result<Self, SqliteClientError> {
+        let uivk = ufvk
+            .to_unified_incoming_viewing_key()
+            .map_err(SqliteClientError::UnsupportedViewingKey)?;
+        if ufvk.has_zip273() {
+            return Err(SqliteClientError::UnsupportedViewingKeyItem(
+                Typecode::ZIP273,
+            ));
+        }
+        Ok(ViewingKey::Full {
+            ufvk: Box::new(ufvk),
+            uivk: Box::new(uivk),
+        })
+    }
+
+    /// Constructs the viewing key of an account from the incoming viewing key of the account.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `uivk`: the incoming viewing key of the account.
+    ///
+    /// Outputs: the viewing key, or [`SqliteClientError::UnsupportedViewingKeyItem`] if `uivk`
+    /// holds an index mapping of post-quantum P2SH receivers. The wallet database stores each
+    /// receiver under its position in the list, and permits an address for every stored receiver.
+    /// Both can contradict the mapping.
+    ///
+    /// Side effects: None.
+    pub(crate) fn incoming(uivk: UnifiedIncomingViewingKey) -> Result<Self, SqliteClientError> {
+        if uivk.zip273_index_mapping().is_some() {
+            Err(SqliteClientError::UnsupportedViewingKeyItem(
+                Typecode::Metadata(MetadataTypecode::Zip273IndexMapping),
+            ))
+        } else {
+            Ok(ViewingKey::Incoming(Box::new(uivk)))
+        }
+    }
+
     fn ufvk(&self) -> Option<&UnifiedFullViewingKey> {
         match self {
-            ViewingKey::Full(ufvk) => Some(ufvk),
+            ViewingKey::Full { ufvk, .. } => Some(ufvk),
             ViewingKey::Incoming(_) => None,
         }
     }
 
     fn uivk(&self) -> UnifiedIncomingViewingKey {
         match self {
-            ViewingKey::Full(ufvk) => ufvk.as_ref().to_unified_incoming_viewing_key(),
-            ViewingKey::Incoming(uivk) => uivk.as_ref().clone(),
+            ViewingKey::Full { uivk, .. } | ViewingKey::Incoming(uivk) => uivk.as_ref().clone(),
         }
     }
 }
@@ -378,6 +483,7 @@ struct IvkItemCache {
     orchard: Option<Vec<u8>>,
     sapling: Option<Vec<u8>>,
     p2pkh: Option<Vec<u8>>,
+    p2sh: Option<Vec<u8>>,
 }
 
 impl IvkItemCache {
@@ -390,14 +496,22 @@ impl IvkItemCache {
         let sapling = uivk.sapling().as_ref().map(|k| k.to_bytes().to_vec());
 
         #[cfg(feature = "transparent-inputs")]
+<<<<<<< HEAD
         let p2pkh = uivk.p2pkh().as_ref().map(|k| k.serialize());
+=======
+        let (p2pkh, p2sh) = (
+            uivk.p2pkh().map(|k| k.serialize()),
+            uivk.p2sh().map(|k| k.to_bytes()),
+        );
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         #[cfg(not(feature = "transparent-inputs"))]
-        let p2pkh = None;
+        let (p2pkh, p2sh) = (None, None);
 
         IvkItemCache {
             orchard,
             sapling,
             p2pkh,
+            p2sh,
         }
     }
 }
@@ -418,15 +532,17 @@ pub(crate) fn seed_matches_derived_account<P: consensus::Parameters>(
 
     // `UnifiedIncomingViewingKey`s are not comparable with `Eq`, but Unified Address
     // components are, so we derive corresponding addresses for each key and use
-    // those to check whether any components match.
+    // those to check whether any components match. The addresses are not given out, so we use
+    // the epoch in which an address has a receiver for each component.
     let uivk_match = {
         let usk = UnifiedSpendingKey::from_seed(params, &seed.expose_secret()[..], account_index)
             .map_err(|_| SqliteClientError::KeyDerivationError(account_index))?;
 
         let (seed_addr, _) = usk
             .to_unified_full_viewing_key()
-            .default_address(UnifiedAddressRequest::AllAvailableKeys)?;
-        let (uivk_addr, _) = uivk.default_address(UnifiedAddressRequest::AllAvailableKeys)?;
+            .default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))?;
+        let (uivk_addr, _) =
+            uivk.default_address(UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252))?;
 
         #[cfg(not(feature = "orchard"))]
         let orchard_match = false;
@@ -479,7 +595,7 @@ pub(crate) fn max_zip32_account_index(
     )
 }
 
-pub(crate) fn add_account<P: consensus::Parameters>(
+pub(crate) fn add_account<P: consensus::Parameters + zip315::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
     account_name: &str,
@@ -488,20 +604,56 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     birthday: &AccountBirthday,
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
 ) -> Result<Account, SqliteClientError> {
-    // Check whether any IVK component collides with an existing account.
     let uivk = viewing_key.uivk();
+<<<<<<< HEAD
     #[cfg(feature = "orchard")]
     if let Some(ivk) = uivk.orchard()
         && let Some(owner) = switched_key::owner(conn, ivk)?
     {
         return Err(SqliteClientError::AccountCollision(owner));
     }
+=======
+    let check_birthday = |account_birthday| {
+        if let Some(key_birthday) = uivk.birthday_height()
+            && account_birthday > key_birthday
+        {
+            return Err(SqliteClientError::AccountBirthdayAfterKeyBirthday {
+                account_birthday,
+                key_birthday,
+            });
+        }
+        Ok(())
+    };
+    check_birthday(birthday.height())?;
+
+    // Check whether any IVK component collides with an existing account.
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     if let Some(existing_account) = get_account_for_uivk(conn, params, &uivk)? {
+        // Upgrading the key leaves the account's scan start unchanged.
+        check_birthday(existing_account.birthday())?;
         match (&viewing_key, existing_account.ufvk()) {
-            (ViewingKey::Full(new_ufvk), _) => {
+            (ViewingKey::Full { ufvk: new_ufvk, .. }, _) => {
                 // FVK import over an existing account. The upgrade function
                 // validates that the new FVK strictly adds capability.
-                return upgrade_account_ufvk(conn, params, &existing_account, new_ufvk);
+                let account =
+                    upgrade_account_ufvk(conn, params, &existing_account, new_ufvk, &uivk)?;
+                // A new item can change the default diversifier index and the receivers of the
+                // default address.
+                record_default_address(
+                    conn,
+                    params,
+                    #[cfg(feature = "transparent-inputs")]
+                    gap_limits,
+                    &account,
+                )?;
+                #[cfg(feature = "transparent-inputs")]
+                transparent::reconcile_and_extend_gaps(
+                    conn,
+                    params,
+                    gap_limits,
+                    transparent::observations::ReconcileScope::AllAddresses,
+                )?;
+                return Ok(account);
             }
             (ViewingKey::Incoming(_), Some(_)) => {
                 // IVK-over-FVK: the existing account already has full viewing
@@ -510,8 +662,30 @@ pub(crate) fn add_account<P: consensus::Parameters>(
             }
             (ViewingKey::Incoming(_), None) => {
                 // IVK-over-IVK: the upgrade function validates that the new
-                // UIVK strictly adds capability.
-                return upgrade_account_uivk(conn, params, &existing_account, &uivk);
+                // UIVK strictly adds capability, or holds only items that the
+                // account knows and a known export of its post-quantum list.
+                let account = upgrade_account_uivk(conn, params, &existing_account, &uivk)?;
+                // The new UIVK may extend the post-quantum P2SH list; the stored receivers
+                // must agree with it at every index that both hold.
+                #[cfg(feature = "transparent-inputs")]
+                transparent::pq::store_uivk_receivers(conn, params, account.internal_id(), &uivk)?;
+                // A new item can change the default diversifier index and the receivers of the
+                // default address.
+                record_default_address(
+                    conn,
+                    params,
+                    #[cfg(feature = "transparent-inputs")]
+                    gap_limits,
+                    &account,
+                )?;
+                #[cfg(feature = "transparent-inputs")]
+                transparent::reconcile_and_extend_gaps(
+                    conn,
+                    params,
+                    gap_limits,
+                    transparent::observations::ReconcileScope::AllAddresses,
+                )?;
+                return Ok(account);
             }
         }
     }
@@ -540,6 +714,15 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     let birthday_orchard_tree_size = Some(birthday.orchard_frontier().tree_size());
     #[cfg(not(feature = "orchard"))]
     let birthday_orchard_tree_size: Option<u64> = None;
+    #[cfg(feature = "orchard")]
+    let birthday_ironwood_tree_size = Some(
+        birthday
+            .prior_chain_state()
+            .final_ironwood_tree()
+            .tree_size(),
+    );
+    #[cfg(not(feature = "orchard"))]
+    let birthday_ironwood_tree_size: Option<u64> = None;
 
     #[cfg(feature = "zcashd-compat")]
     let zcashd_legacy_address_index =
@@ -550,8 +733,12 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     let ufvk_encoded = viewing_key
         .ufvk()
         .map(|ufvk| ufvk.encode(params))
+<<<<<<< HEAD
         .transpose()
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+=======
+        .transpose()?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     let account_id = conn
         .query_row(
             r#"
@@ -563,7 +750,9 @@ pub(crate) fn add_account<P: consensus::Parameters>(
                 key_source,
                 ufvk, uivk,
                 orchard_ivk_item_cache, sapling_ivk_item_cache, p2pkh_ivk_item_cache,
+                p2sh_ivk_item_cache,
                 birthday_height, birthday_sapling_tree_size, birthday_orchard_tree_size,
+                birthday_ironwood_tree_size,
                 recover_until_height,
                 has_spend_key
             )
@@ -575,7 +764,9 @@ pub(crate) fn add_account<P: consensus::Parameters>(
                 :key_source,
                 :ufvk, :uivk,
                 :orchard_ivk_item_cache, :sapling_ivk_item_cache, :p2pkh_ivk_item_cache,
+                :p2sh_ivk_item_cache,
                 :birthday_height, :birthday_sapling_tree_size, :birthday_orchard_tree_size,
+                :birthday_ironwood_tree_size,
                 :recover_until_height,
                 :has_spend_key
             )
@@ -590,13 +781,19 @@ pub(crate) fn add_account<P: consensus::Parameters>(
                 ":zcashd_legacy_address_index": zcashd_legacy_address_index,
                 ":key_source": key_source,
                 ":ufvk": ufvk_encoded,
+<<<<<<< HEAD
                 ":uivk": uivk.encode(params).map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?,
+=======
+                ":uivk": uivk.encode(params)?,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 ":orchard_ivk_item_cache": ivk_cache.orchard,
                 ":sapling_ivk_item_cache": ivk_cache.sapling,
                 ":p2pkh_ivk_item_cache": ivk_cache.p2pkh,
+                ":p2sh_ivk_item_cache": ivk_cache.p2sh,
                 ":birthday_height": u32::from(birthday.height()),
                 ":birthday_sapling_tree_size": birthday_sapling_tree_size,
                 ":birthday_orchard_tree_size": birthday_orchard_tree_size,
+                ":birthday_ironwood_tree_size": birthday_ironwood_tree_size,
                 ":recover_until_height": birthday.recover_until().map(u32::from),
                 ":has_spend_key": i64::from(spending_key_available),
             ],
@@ -698,6 +895,7 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     // Always derive the default Unified Address for the account. If the account's viewing
     // key has fewer components than the wallet supports (most likely due to this being an
     // imported viewing key), derive an address containing the common subset of receivers.
+<<<<<<< HEAD
     // Use the birthday to reproduce the original default when restoring an account.
     let default_request = if cfg!(feature = "orchard")
         && params.is_nu_active(NetworkUpgrade::Nu8, birthday.height())
@@ -714,49 +912,54 @@ pub(crate) fn add_account<P: consensus::Parameters>(
     };
     let (address, d_idx) = account.default_address(default_request)?;
     upsert_address(
+=======
+    record_default_address(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         conn,
         params,
-        account_id,
-        d_idx,
-        &address,
-        Some(birthday.height()),
-        false,
+        #[cfg(feature = "transparent-inputs")]
+        gap_limits,
+        &account,
     )?;
 
-    // Pre-generate external transparent addresses prior to the index of the default address.
+    // Store the post-quantum P2SH receivers that the viewing key carries.
     #[cfg(feature = "transparent-inputs")]
-    if let Ok(default_addr_idx) = NonHardenedChildIndex::try_from(d_idx) {
-        transparent::generate_address_range(
-            conn,
-            params,
-            account_id,
-            TransparentKeyScope::EXTERNAL,
-            UnifiedAddressRequest::ALLOW_ALL,
-            NonHardenedChildIndex::const_from_index(0)..default_addr_idx,
-            false,
-        )?
-    }
+    transparent::pq::store_uivk_receivers(conn, params, account_id, &uivk)?;
 
-    // Pre-generate transparent addresses up to the gap limits for the external, internal,
-    // and ephemeral key scopes.
+    // Check every address the wallet now holds against transparent involvement it observed
+    // before this account existed. The gap generation above reconciles the windows it derives,
+    // but the addresses pre-generated below the default address index are outside any such
+    // window, and an account added to a wallet with existing history is exactly the case in
+    // which those addresses may already have been paid.
     #[cfg(feature = "transparent-inputs")]
-    for key_scope in [
-        TransparentKeyScope::EXTERNAL,
-        TransparentKeyScope::INTERNAL,
-        TransparentKeyScope::EPHEMERAL,
-    ] {
-        transparent::generate_gap_addresses(
-            conn,
-            params,
-            gap_limits,
-            account_id,
-            key_scope,
-            UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
-            false,
-        )?;
-    }
+    transparent::reconcile_and_extend_gaps(
+        conn,
+        params,
+        gap_limits,
+        transparent::observations::ReconcileScope::AllAddresses,
+    )?;
 
     Ok(account)
+}
+
+pub(crate) fn set_account_name(
+    conn: &rusqlite::Transaction,
+    account_uuid: AccountUuid,
+    name: &str,
+) -> Result<(), SqliteClientError> {
+    let rows_updated = conn.execute(
+        "UPDATE accounts SET name = :name WHERE uuid = :account_uuid",
+        named_params![
+            ":name": name,
+            ":account_uuid": account_uuid.0,
+        ],
+    )?;
+
+    if rows_updated == 0 {
+        Err(SqliteClientError::AccountUnknown)
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) fn delete_account(
@@ -887,8 +1090,9 @@ pub(crate) fn delete_account(
 
     // At this point, the only information remaining about the account is its entry in the
     // accounts table and its addresses; delete them. Any in-progress pool migration for this
-    // account is removed by the `ON DELETE CASCADE` on `orchard_ironwood_migrations.account_id`
-    // (its own child rows cascade from it in turn).
+    // account is removed by the `ON DELETE CASCADE` on the `account_id` of
+    // `orchard_ironwood_migrations` and `sapling_ironwood_migrations` (their own child rows cascade
+    // from them in turn).
     conn.execute(
         "DELETE FROM accounts WHERE uuid = :account_uuid",
         named_params![
@@ -927,6 +1131,134 @@ pub(crate) fn transparent_receiver_address_exists(
         .is_some())
 }
 
+/// Returns the row id of an address-only standalone import of the given receiver address in
+/// the given account — a [`KeyScope::Foreign`] row with neither imported-material column set —
+/// if one exists.
+#[cfg(feature = "transparent-key-import")]
+fn standalone_address_only_row(
+    conn: &rusqlite::Transaction,
+    account_id: AccountRef,
+    addr_str: &str,
+) -> Result<Option<i64>, SqliteClientError> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM addresses
+             WHERE account_id = :account_id
+             AND cached_transparent_receiver_address = :address
+             AND key_scope = :key_scope
+             AND imported_transparent_receiver_pubkey IS NULL
+             AND imported_transparent_receiver_script IS NULL",
+            named_params![
+                ":account_id": account_id.0,
+                ":address": addr_str,
+                ":key_scope": KeyScope::Foreign.encode(),
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Imports a standalone transparent receiver into the given account by its address alone,
+/// without any associated key material.
+///
+/// Returns the number of address rows inserted: `1` when a new receiver row was added, or `0`
+/// when nothing was inserted because the receiver address was already present in the wallet.
+#[cfg(feature = "transparent-key-import")]
+pub(crate) fn import_standalone_transparent_address<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    gap_limits: &GapLimits,
+    account_uuid: AccountUuid,
+    address: ::transparent::address::TransparentAddress,
+) -> Result<usize, SqliteClientError> {
+    use ::transparent::address::TransparentAddress;
+
+    // Resolve the account up front so an unknown account is reported explicitly, rather than
+    // inferred from a zero-row INSERT below.
+    let account_id = get_account_ref(conn, account_uuid)?;
+
+    let addr_str = address.encode(params);
+
+    // The only identity an address-only import carries is the address itself, so the
+    // cross-account conflict check is on the receiver address of existing standalone imports
+    // (of any kind — a standalone import with key material subsumes an address-only one).
+    let existing_import_account = conn
+        .query_row(
+            "SELECT accounts.uuid AS account_uuid
+             FROM addresses
+             JOIN accounts ON accounts.id = addresses.account_id
+             WHERE cached_transparent_receiver_address = :address
+             AND key_scope = :key_scope",
+            named_params![
+                ":address": addr_str,
+                ":key_scope": KeyScope::Foreign.encode(),
+            ],
+            |row| row.get::<_, Uuid>("account_uuid"),
+        )
+        .optional()?;
+
+    if let Some(current) = existing_import_account {
+        if current == account_uuid.expose_uuid() {
+            // The address has already been imported; nothing to do.
+            return Ok(0);
+        } else {
+            return Err(SqliteClientError::StandaloneImportConflict(current));
+        }
+    }
+
+    // If this transparent receiver is already recorded as a derived address, the existing
+    // representation already covers it. See `import_standalone_transparent_pubkey_inner` for
+    // details of this resolution.
+    if transparent_receiver_address_exists(conn, &addr_str)? {
+        return Ok(0);
+    }
+
+    let receiver_flags = match address {
+        TransparentAddress::PublicKeyHash(_) => ReceiverFlags::P2PKH,
+        TransparentAddress::ScriptHash(_) => ReceiverFlags::P2SH,
+    };
+
+    let rows_affected = conn.execute(
+        r#"
+        INSERT INTO addresses (
+          account_id, key_scope, address, cached_transparent_receiver_address, receiver_flags
+        )
+        VALUES (
+          :account_id, :key_scope, :address, :address, :receiver_flags
+        )
+        "#,
+        named_params![
+            ":account_id": account_id.0,
+            ":key_scope": KeyScope::Foreign.encode(),
+            ":address": addr_str,
+            ":receiver_flags": receiver_flags.bits(),
+        ],
+    )?;
+
+    reconcile_imported_receivers(conn, params, gap_limits, &[address])?;
+
+    // The account is known (resolved above) and the receiver is not already recorded (checked
+    // above), so exactly one row is inserted.
+    Ok(rows_affected)
+}
+
+/// Checks receivers that have just been imported against transparent involvement the wallet
+/// already observed, so that a transaction naming one of them is recognized on import.
+#[cfg(feature = "transparent-key-import")]
+fn reconcile_imported_receivers<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    gap_limits: &GapLimits,
+    addresses: &[::transparent::address::TransparentAddress],
+) -> Result<(), SqliteClientError> {
+    transparent::reconcile_and_extend_gaps(
+        conn,
+        params,
+        gap_limits,
+        transparent::observations::ReconcileScope::Addresses(addresses),
+    )
+}
+
 /// Imports a standalone transparent P2PKH receiver by its pubkey into the given account.
 ///
 /// Returns the number of address rows inserted: `1` when a new receiver row was added, or `0`
@@ -935,13 +1267,22 @@ pub(crate) fn transparent_receiver_address_exists(
 pub(crate) fn import_standalone_transparent_pubkey<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
+    gap_limits: &GapLimits,
     account_uuid: AccountUuid,
     pubkey: secp256k1::PublicKey,
 ) -> Result<usize, SqliteClientError> {
     // Resolve the account up front so an unknown account is reported explicitly, rather than
     // inferred from a zero-row INSERT.
     let account_id = get_account_ref(conn, account_uuid)?;
-    import_standalone_transparent_pubkey_inner(conn, params, account_uuid, account_id, pubkey)
+    let inserted =
+        import_standalone_transparent_pubkey_inner(conn, params, account_uuid, account_id, pubkey)?;
+    reconcile_imported_receivers(
+        conn,
+        params,
+        gap_limits,
+        &[TransparentAddress::from_pubkey(&pubkey)],
+    )?;
+    Ok(inserted)
 }
 
 /// Imports a batch of standalone transparent P2PKH receivers by their pubkeys into the given
@@ -951,6 +1292,7 @@ pub(crate) fn import_standalone_transparent_pubkey<P: consensus::Parameters>(
 pub(crate) fn import_standalone_transparent_pubkeys<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
+    gap_limits: &GapLimits,
     account_uuid: AccountUuid,
     pubkeys: &[secp256k1::PublicKey],
 ) -> Result<usize, SqliteClientError> {
@@ -965,6 +1307,15 @@ pub(crate) fn import_standalone_transparent_pubkeys<P: consensus::Parameters>(
             *pubkey,
         )?;
     }
+
+    // Reconciled once for the whole batch: the check is keyed by address, so a batch costs one
+    // pass over the receivers rather than one pass per receiver.
+    let addresses = pubkeys
+        .iter()
+        .map(TransparentAddress::from_pubkey)
+        .collect::<Vec<_>>();
+    reconcile_imported_receivers(conn, params, gap_limits, &addresses)?;
+
     Ok(inserted)
 }
 
@@ -1003,7 +1354,23 @@ fn import_standalone_transparent_pubkey_inner<P: consensus::Parameters>(
         }
     }
 
-    let addr_str = Address::Transparent(TransparentAddress::from_pubkey(&pubkey)).encode(params);
+    let addr_str = TransparentAddress::from_pubkey(&pubkey).encode(params);
+
+    // If the receiver was previously imported into this account by its address alone (a
+    // Foreign-scope row with no key material), upgrade the existing row in place with the
+    // pubkey, preserving the row id and hence any attached outputs and exposure state.
+    if let Some(row_id) = standalone_address_only_row(conn, account_id, &addr_str)? {
+        conn.execute(
+            "UPDATE addresses
+             SET imported_transparent_receiver_pubkey = :imported_transparent_receiver_pubkey
+             WHERE id = :id",
+            named_params![
+                ":imported_transparent_receiver_pubkey": pubkey.serialize(),
+                ":id": row_id,
+            ],
+        )?;
+        return Ok(0);
+    }
 
     // If this transparent receiver is already recorded (for example it was derived as an
     // account receiver, so its row carries a NULL `imported_transparent_receiver_pubkey` and is
@@ -1052,6 +1419,7 @@ fn import_standalone_transparent_pubkey_inner<P: consensus::Parameters>(
 pub(crate) fn import_standalone_transparent_script<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
+    gap_limits: &GapLimits,
     account_uuid: AccountUuid,
     redeem_script: zcash_script::script::Redeem,
 ) -> Result<(), SqliteClientError> {
@@ -1059,16 +1427,11 @@ pub(crate) fn import_standalone_transparent_script<P: consensus::Parameters>(
     // inferred from a zero-row INSERT below.
     let account_id = get_account_ref(conn, account_uuid)?;
 
-    // This mirrors `zcash_script::opcode::push_value::LargeValue::MAX_SIZE`, which is
-    // currently `pub(crate)`. Replace with a direct reference if it becomes public.
-    const MAX_P2SH_REDEEM_SCRIPT_SIZE: usize = 520;
+    // `sh` refuses a redeem script too large for a P2SH spend to push.
+    let script_pubkey = sh(&redeem_script).map_err(|e| {
+        SqliteClientError::BadAccountData(format!("Redeem script is not usable for P2SH: {e}"))
+    })?;
     let rs_bytes = redeem_script.to_bytes();
-    if rs_bytes.len() > MAX_P2SH_REDEEM_SCRIPT_SIZE {
-        return Err(SqliteClientError::BadAccountData(format!(
-            "Redeem script exceeds maximum P2SH size of {MAX_P2SH_REDEEM_SCRIPT_SIZE} bytes (got {} bytes)",
-            rs_bytes.len()
-        )));
-    }
 
     // Do not import script types which do not have a supported spend flow.
     match zcash_script::solver::standard(&redeem_script) {
@@ -1080,10 +1443,14 @@ pub(crate) fn import_standalone_transparent_script<P: consensus::Parameters>(
         }
     }
 
+<<<<<<< HEAD
     let script_pubkey = sh(&redeem_script).map_err(|error| {
         SqliteClientError::BadAccountData(format!("Invalid P2SH redeem script: {error}"))
     })?;
     // A successful `sh()` produces a valid P2SH scriptPubKey, so `from_script_pubkey`
+=======
+    // `sh()` always produces a valid P2SH scriptPubKey, so `from_script_pubkey`
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     // should always succeed here. This is a defensive check.
     let addr = TransparentAddress::from_script_pubkey(&script_pubkey).ok_or_else(|| {
         SqliteClientError::CorruptedData(
@@ -1113,7 +1480,25 @@ pub(crate) fn import_standalone_transparent_script<P: consensus::Parameters>(
         }
     }
 
-    let addr_str = Address::Transparent(addr).encode(params);
+    let addr_str = addr.encode(params);
+
+    // If the receiver was previously imported into this account by its address alone (a
+    // Foreign-scope row with no key material), upgrade the existing row in place with the
+    // redeem script, preserving the row id and hence any attached outputs and exposure state.
+    if let Some(row_id) = standalone_address_only_row(conn, account_id, &addr_str)? {
+        conn.execute(
+            "UPDATE addresses
+             SET imported_transparent_receiver_script = :imported_transparent_receiver_script
+             WHERE id = :id",
+            named_params![
+                ":imported_transparent_receiver_script": &rs_bytes[..],
+                ":id": row_id,
+            ],
+        )?;
+        reconcile_imported_receivers(conn, params, gap_limits, &[addr])?;
+        return Ok(());
+    }
+
     conn.execute(
         r#"
         INSERT INTO addresses (
@@ -1134,7 +1519,73 @@ pub(crate) fn import_standalone_transparent_script<P: consensus::Parameters>(
         ],
     )?;
 
+    reconcile_imported_receivers(conn, params, gap_limits, &[addr])?;
+
     Ok(())
+}
+
+/// Returns the receiver requirements of `request` for `account`, if they require a
+/// post-quantum P2SH receiver.
+///
+/// The post-quantum receivers of an account are the rows that the wallet stores, which a signer
+/// may have provisioned after the wallet imported the account's UIVK, so the wallet does not
+/// check a [`UnifiedAddressRequest::Custom`] request against the UIVK.
+#[cfg(feature = "transparent-inputs")]
+pub(crate) fn pq_requirements(
+    account: &Account,
+    request: UnifiedAddressRequest,
+) -> Option<ReceiverRequirements> {
+    let requirements = match request {
+        UnifiedAddressRequest::Custom(requirements) => Some(requirements),
+        UnifiedAddressRequest::AllAvailableKeys(_) => {
+            account.uivk().receiver_requirements(request).ok()
+        }
+    };
+    requirements.filter(|requirements| requirements.zip273() == Require)
+}
+
+/// Gives out the post-quantum-only Unified Address at `diversifier_index`, from the receivers
+/// that the wallet stores for `account`.
+///
+/// Preconditions: `requirements` require a post-quantum P2SH receiver.
+///
+/// Inputs: `params`: the network parameters used to encode the address. `account`,
+/// `diversifier_index`: the account and the diversifier index. `requirements`: the receiver
+/// requirements of the request.
+///
+/// Outputs: `Ok(None)` if `diversifier_index` is not a post-quantum key index. Otherwise the
+/// result of [`transparent::pq::expose_stored_address`] at the key index equal to
+/// `diversifier_index`, or an [`AddressGenerationError::ReceiverTypeNotSupported`] error for
+/// [`Typecode::ORCHARD`] if `requirements` require an Orchard receiver, because the wallet
+/// gives out post-quantum-only addresses.
+///
+/// Side effects: those of [`transparent::pq::expose_stored_address`].
+///
+/// [`Typecode::ORCHARD`]: zcash_address::unified::Typecode::ORCHARD
+#[cfg(feature = "transparent-inputs")]
+pub(crate) fn expose_stored_pq_address<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    account: &Account,
+    diversifier_index: DiversifierIndex,
+    requirements: ReceiverRequirements,
+) -> Result<Option<UnifiedAddress>, SqliteClientError> {
+    if requirements.orchard() == Require {
+        return Err(SqliteClientError::AddressGeneration(
+            AddressGenerationError::ReceiverTypeNotSupported(
+                zcash_address::unified::Typecode::ORCHARD,
+            ),
+        ));
+    }
+    match u32::try_from(diversifier_index)
+        .ok()
+        .and_then(PqKeyIndex::from_u32)
+    {
+        Some(key_index) => {
+            transparent::pq::expose_stored_address(conn, params, account, key_index).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
@@ -1152,6 +1603,7 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         }
     };
 
+<<<<<<< HEAD
     let chain_tip_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
     let uivk = account.uivk();
     // ZIP 219 recommends leaving Sapling out of new addresses. Honor explicit receiver
@@ -1173,8 +1625,28 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         explicit => explicit,
     };
     let requirements = uivk.receiver_requirements(request)?;
+=======
+    #[cfg(feature = "transparent-inputs")]
+    if let Some(req) = pq_requirements(&account, request) {
+        // `ReceiverRequirements::with_zip273` admits only an Orchard receiver beside a
+        // post-quantum receiver. The wallet issues post-quantum-only addresses, so it rejects a
+        // request that requires an Orchard receiver and satisfies one that allows it.
+        if req.orchard() == Require {
+            return Err(SqliteClientError::AddressGeneration(
+                AddressGenerationError::ReceiverTypeNotSupported(
+                    zcash_address::unified::Typecode::ORCHARD,
+                ),
+            ));
+        }
+        let (ua, key_index) = transparent::pq::issue_address(conn, params, gap_limits, &account)?;
+        return Ok(Some((ua, DiversifierIndex::from(key_index.to_u32()))));
+    }
 
-    let (addr, diversifier_index) = if requirements.p2pkh() == ReceiverRequirement::Require {
+    // This will also ensure that the provided request can be satisfied by the account's UIVK
+    let requirements = account.uivk().receiver_requirements(request)?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
+
+    let (addr, diversifier_index) = if account.uivk().derives_at_transparent_index(&requirements) {
         #[cfg(not(feature = "transparent-inputs"))]
         {
             return Err(SqliteClientError::AddressGeneration(
@@ -1184,46 +1656,35 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
             ));
         }
 
-        // If a p2pkh receiver is required, return the first un-exposed address from within the
-        // transparent gap limit.
+        // The address is derived at a transparent child index, so return the first un-exposed
+        // address from within the transparent gap limit.
         #[cfg(feature = "transparent-inputs")]
         {
-            // First, ensure that we have pre-generated as many addresses as we can.
-            transparent::generate_gap_addresses(
+            // The count only bounds the selection, so a gap limit that exceeds `usize` may
+            // saturate without changing the result.
+            let max_selected = usize::try_from(gap_limits.external().get()).unwrap_or(usize::MAX);
+
+            // Select the indices of the issue window that are available for use as diversifier
+            // indices; this also derives and stores the addresses of the window.
+            let (window, addrs) = transparent::select_addrs_to_reserve(
                 conn,
                 params,
                 gap_limits,
                 account.internal_id(),
                 TransparentKeyScope::EXTERNAL,
-                UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
-                true,
-            )?;
-
-            // Select indices from the transparent gap limit that are available for use as
-            // diversifier indices.
-            let (gap_start, addrs) = transparent::select_addrs_to_reserve(
-                conn,
-                params,
-                account.internal_id(),
-                TransparentKeyScope::EXTERNAL,
-                gap_limits.external(),
-                gap_limits
-                    .external()
-                    .try_into()
-                    .expect("gap limit fits in usize"),
+                max_selected,
             )?;
 
             // Find the first index that generates an address conforming to the request.
             addrs
                 .iter()
-                .find_map(|(_, _, meta)| {
-                    meta.address_index()
-                        .map(DiversifierIndex::from)
-                        .and_then(|j| account.uivk().address(j, request).ok().map(|ua| (ua, j)))
+                .find_map(|(_, _, address_index, _, _)| {
+                    let j = DiversifierIndex::from(*address_index);
+                    account.uivk().address(j, request).ok().map(|ua| (ua, j))
                 })
                 .ok_or(SqliteClientError::ReachedGapLimit(
                     TransparentKeyScope::EXTERNAL,
-                    gap_start.index() + gap_limits.external(),
+                    window.last().index().saturating_add(1),
                 ))?
         }
     } else {
@@ -1273,7 +1734,12 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         }
     };
 
+<<<<<<< HEAD
     upsert_address(
+=======
+    let chain_tip_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    upsert_address_and_reconcile(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         conn,
         params,
         account.internal_id(),
@@ -1281,11 +1747,28 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         &addr,
         Some(chain_tip_height),
         true,
+        #[cfg(feature = "transparent-inputs")]
+        gap_limits,
     )?;
 
     Ok(Some((addr, diversifier_index)))
 }
 
+/// Returns the exposed addresses of an account, in order of exposure height and then of
+/// diversifier index.
+///
+/// Preconditions: None.
+///
+/// Inputs: `account_uuid`: the account.
+///
+/// Outputs: the exposed addresses, including post-quantum-only addresses, and, with the
+/// `transparent-inputs` feature, the transparent receiver that the wallet tracks at the index
+/// of an exposed Unified Address that omits it. The wallet lists once an address that both an
+/// exposed external row and an exposed post-quantum row hold. Returns
+/// [`SqliteClientError::CorruptedData`] if a row holds invalid data, and
+/// [`SqliteClientError::DbError`] if the query fails.
+///
+/// Side effects: None.
 pub(crate) fn list_addresses<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -1293,17 +1776,34 @@ pub(crate) fn list_addresses<P: consensus::Parameters>(
 ) -> Result<Vec<AddressInfo>, SqliteClientError> {
     let mut addrs = vec![];
 
+    // A post-quantum row and the external row at the same index hold the same address when the
+    // account's UIVK carries only a post-quantum list. The wallet exposes both rows when it
+    // issues the address from the post-quantum row and also shows the address at that
+    // diversifier index. Such an address is listed once, from the external row.
     let mut stmt_addrs = conn.prepare(
-        "SELECT address, diversifier_index_be, key_scope
+        "SELECT address, diversifier_index_be, key_scope, cached_transparent_receiver_address
          FROM addresses
          JOIN accounts ON accounts.id = addresses.account_id
          WHERE accounts.uuid = :account_uuid
          AND exposed_at_height IS NOT NULL
+         AND NOT (
+             addresses.key_scope = :pq_key_scope
+             AND EXISTS (
+                 SELECT 1
+                 FROM addresses ext
+                 WHERE ext.account_id = addresses.account_id
+                 AND ext.key_scope = :external_key_scope
+                 AND ext.address = addresses.address
+                 AND ext.exposed_at_height IS NOT NULL
+             )
+         )
          ORDER BY exposed_at_height ASC, diversifier_index_be ASC",
     )?;
 
     let mut rows = stmt_addrs.query(named_params![
         ":account_uuid": account_uuid.0,
+        ":pq_key_scope": KeyScope::PqExternal.encode(),
+        ":external_key_scope": KeyScope::EXTERNAL.encode(),
     ])?;
 
     while let Some(row) = rows.next()? {
@@ -1321,7 +1821,8 @@ pub(crate) fn list_addresses<P: consensus::Parameters>(
             .then(|| _scope.into())
             .flatten();
 
-        let addr_source = match decode_diversifier_index_be(di_vec)? {
+        let diversifier_index = decode_diversifier_index_be(di_vec)?;
+        let addr_source = match diversifier_index {
             Some(di) => Ok::<_, SqliteClientError>(AddressSource::Derived {
                 diversifier_index: di,
                 #[cfg(feature = "transparent-inputs")]
@@ -1335,11 +1836,32 @@ pub(crate) fn list_addresses<P: consensus::Parameters>(
             )),
         }?;
 
+        // A unified address can omit the transparent receiver that the wallet tracks at its
+        // index. List that receiver as its own transparent address.
+        #[cfg(feature = "transparent-inputs")]
+        let omitted_taddr = match (&addr, diversifier_index, row.get::<_, Option<String>>(3)?) {
+            (Address::Unified(ua), Some(di), Some(cached_taddr)) if !ua.has_transparent() => {
+                let taddr = TransparentAddress::decode(params, &cached_taddr)?;
+                // `from_parts` accepts a transparent key scope on a transparent address, so this
+                // is always `Some`.
+                AddressInfo::from_parts(
+                    Address::Transparent(taddr),
+                    AddressSource::Derived {
+                        diversifier_index: di,
+                        transparent_key_scope: _scope.into(),
+                    },
+                )
+            }
+            _ => None,
+        };
+
         addrs.push(AddressInfo::from_parts(addr, addr_source).ok_or(
             SqliteClientError::CorruptedData(
                 "transparent key scope information present for shielded address".to_string(),
             ),
         )?);
+        #[cfg(feature = "transparent-inputs")]
+        addrs.extend(omitted_taddr);
     }
 
     Ok(addrs)
@@ -1358,19 +1880,13 @@ pub(crate) fn list_addresses<P: consensus::Parameters>(
 ///   derived one of the UA's receivers, via
 ///   [`UnifiedIncomingViewingKey::decrypt_diversifiers`]. This finds every UA that any wallet
 ///   account could have produced, whether or not it was previously exposed.
-/// - For Sapling addresses, stored UAs whose `receiver_flags` indicate a matching receiver
-///   are scanned and [`address_receiver_matches_ua`] confirms the actual overlap. Unlike the
-///   reference implementation at [`defaults::find_account_for_address`], this path does
-///   **not** run UIVK algebra against the bare receiver; a bare Sapling address that is
-///   derivable from an account's UIVK but has never been exposed as the Sapling component
-///   of a tracked address will therefore resolve to `Ok(None)`. Callers that need
-///   derivability-complete resolution for a bare Sapling address can wrap it in a
-///   single-receiver [`UnifiedAddress`] and pass that instead.
+/// - For Sapling addresses, each account's Sapling incoming viewing key derives the address
+///   that has the same diversifier as the given address. The account controls the given
+///   address if the two addresses are equal. This finds every Sapling address that any
+///   wallet account could have produced, whether or not it was previously exposed.
 /// - For transparent addresses, no fallback is needed: the exact-match query already covers
 ///   both standalone transparent rows and transparent receivers cached on stored UAs.
-///
-/// [`defaults::find_account_for_address`]: zcash_client_backend::data_api::defaults::find_account_for_address
-/// [`UnifiedAddress`]: zcash_keys::address::UnifiedAddress
+/// - A TEX address is looked up as the P2PKH address that has the same public key hash.
 ///
 /// [`UnifiedIncomingViewingKey`]: zcash_keys::keys::UnifiedIncomingViewingKey
 /// [`UnifiedIncomingViewingKey::decrypt_diversifiers`]: zcash_keys::keys::UnifiedIncomingViewingKey::decrypt_diversifiers
@@ -1380,14 +1896,19 @@ pub(crate) fn find_account_for_address<P: consensus::Parameters>(
     address: &Address,
 ) -> Result<Option<AccountUuid>, FindAccountForAddressError<SqliteClientError>> {
     let addr_str = address.encode(params);
-    // For a UA the transparent receiver (if any) may match the cached column; for non-UA
-    // addresses the same string serves both roles (the `cached_transparent_receiver_address`
-    // column only ever holds transparent addresses, so a Sapling query against it simply
-    // never matches).
+    // For a UA the transparent receiver (if any) may match the cached column. The wallet
+    // stores the P2PKH address that a TEX address holds, never the TEX address. For other
+    // non-UA addresses the same string serves both roles (the
+    // `cached_transparent_receiver_address` column only ever holds transparent addresses,
+    // so a Sapling query against it simply never matches).
     let taddr_str = match address {
         Address::Unified(ua) => ua
             .transparent()
-            .map(|t| Address::Transparent(*t).encode(params)),
+            .and_then(TransparentReceiver::legacy)
+            .map(|t| t.encode(params)),
+        Address::Tex(pubkey_hash) => Some(
+            ::transparent::address::TransparentAddress::PublicKeyHash(*pubkey_hash).encode(params),
+        ),
         _ => Some(addr_str.clone()),
     };
 
@@ -1398,10 +1919,14 @@ pub(crate) fn find_account_for_address<P: consensus::Parameters>(
     }
 
     match address {
-        Address::Unified(ua) => find_account_for_unified_address_algebraic(conn, params, ua),
-        Address::Sapling(_) => {
-            find_account_for_shielded_address(conn, params, address, ReceiverFlags::SAPLING)
-        }
+        Address::Unified(ua) => find_account_by_viewing_key(conn, params, |uivk| {
+            !uivk.decrypt_diversifiers(ua).is_empty()
+        }),
+        Address::Sapling(sapling_address) => find_account_by_viewing_key(conn, params, |uivk| {
+            uivk.sapling().as_ref().is_some_and(|sapling_ivk| {
+                sapling_ivk.address(*sapling_address.diversifier()) == Some(**sapling_address)
+            })
+        }),
         // For transparent addresses the exact-match query above is complete: the
         // `transparent_index_consistency` CHECK constraint and every INSERT path into the
         // `addresses` table guarantee that any stored UA with a transparent receiver also
@@ -1440,66 +1965,29 @@ fn find_account_by_exact_address(
     .map_err(SqliteClientError::from)
 }
 
-fn find_account_for_shielded_address<P: consensus::Parameters>(
+/// Finds the account whose viewing key derives an address.
+///
+/// - Preconditions: none.
+/// - Inputs: the wallet database connection, the network parameters, and `derives_address`.
+///   `derives_address` takes the unified incoming viewing key of an account. It returns
+///   `true` if that key derives the address.
+/// - Outputs: `Ok(Some(account))` if `derives_address` returns `true` for exactly one
+///   account. `Ok(None)` if it returns `true` for no account.
+///   `Err(FindAccountForAddressError::UnifiedAddressConflict)` if it returns `true` for
+///   more than one account. `Err(FindAccountForAddressError::Backend(_))` if a database
+///   read fails.
+/// - Side effects: reads every account from the database.
+fn find_account_by_viewing_key<P: consensus::Parameters>(
     conn: &Connection,
     params: &P,
-    address: &Address,
-    shielded_flag: ReceiverFlags,
+    derives_address: impl Fn(&UnifiedIncomingViewingKey) -> bool,
 ) -> Result<Option<AccountUuid>, FindAccountForAddressError<SqliteClientError>> {
-    // The address may be a receiver embedded in a stored UA. Query candidate UAs via
-    // `receiver_flags` and verify at the Rust level.
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT accounts.uuid, addresses.address
-             FROM addresses
-             JOIN accounts ON accounts.id = addresses.account_id
-             WHERE (receiver_flags & :shielded_flag) != 0",
-        )
-        .map_err(|e| E::Backend(e.into()))?;
-
-    let mut rows = stmt
-        .query(named_params![":shielded_flag": shielded_flag.bits()])
-        .map_err(|e| E::Backend(e.into()))?;
-
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| E::Backend(SqliteClientError::from(e)))?
-    {
-        let row_uuid: Uuid = row.get(0).map_err(|e| E::Backend(e.into()))?;
-        let stored_addr_str: String = row.get(1).map_err(|e| E::Backend(e.into()))?;
-        let stored = Address::decode(params, &stored_addr_str).ok_or_else(|| {
-            E::Backend(SqliteClientError::CorruptedData(
-                "Not a valid Zcash recipient address".to_owned(),
-            ))
-        })?;
-        if let Address::Unified(stored_ua) = stored
-            && address_receiver_matches_ua(address, &stored_ua, params)
-        {
-            return Ok(Some(AccountUuid::from_uuid(row_uuid)));
-        }
-    }
-
-    Ok(None)
-}
-
-fn find_account_for_unified_address_algebraic<P: consensus::Parameters>(
-    conn: &Connection,
-    params: &P,
-    unified_address: &UnifiedAddress,
-) -> Result<Option<AccountUuid>, FindAccountForAddressError<SqliteClientError>> {
-    // Ask each account's UIVK whether it derived any receiver of the UA. This finds every
-    // UA that any account in the wallet could have produced, whether or not it was
-    // previously exposed.
     let mut found_acc_id: Option<AccountUuid> = None;
     for acc_id in get_account_ids(conn).map_err(|e| E::Backend(e.into()))? {
         let Some(account) = get_account(conn, params, acc_id).map_err(E::Backend)? else {
             continue;
         };
-        if !account
-            .uivk()
-            .decrypt_diversifiers(unified_address)
-            .is_empty()
-        {
+        if derives_address(&account.uivk()) {
             match found_acc_id {
                 None => found_acc_id = Some(acc_id),
                 Some(prev) if prev == acc_id => {}
@@ -1511,6 +1999,27 @@ fn find_account_for_unified_address_algebraic<P: consensus::Parameters>(
     Ok(found_acc_id)
 }
 
+/// Returns the most recently exposed Unified Address of an account that conforms to a request.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `account_uuid`: the account.
+/// - `address_filter`: the request that the address conforms to.
+///
+/// Outputs: `Some((address, diversifier_index))`, or `None` if no exposed address of the
+/// account conforms to the request. The wallet selects among the exposed addresses of the
+/// external key scope and the post-quantum-only addresses that it issued. The selected address
+/// is the one exposed at the greatest height, with the greatest diversifier index among those
+/// exposed at that height. The diversifier index of a post-quantum-only address is its key
+/// index. Returns [`SqliteClientError::AccountUnknown`] if the account is unknown,
+/// [`SqliteClientError::BadAccountData`] if the account's UIVK cannot satisfy the request,
+/// [`SqliteClientError::CorruptedData`] if the selected row holds invalid data, and
+/// [`SqliteClientError::DbError`] if a query fails. With the `transparent-inputs` feature, the
+/// wallet does not check a request that requires a post-quantum P2SH receiver against the
+/// UIVK.
+///
+/// Side effects: None.
 pub(crate) fn get_last_generated_address_matching<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -1520,44 +2029,113 @@ pub(crate) fn get_last_generated_address_matching<P: consensus::Parameters>(
     let account: Account =
         get_account(conn, params, account_uuid)?.ok_or(SqliteClientError::AccountUnknown)?;
 
-    let requirements = account
-        .uivk()
-        .receiver_requirements(address_filter)
-        .map_err(|_| {
-            SqliteClientError::BadAccountData(
-                "Could not generate UnifiedAddressRequest for UIVK".to_string(),
-            )
-        })?;
-    let require_flags = ReceiverFlags::required(requirements);
-    let omit_flags = ReceiverFlags::omitted(requirements);
-    // This returns the most recently exposed external-scope address (the address that was exposed
-    // at the greatest block height, using the largest diversifier index to break ties)
-    // that conforms to the specified requirements.
-    let addr: Option<(String, Option<Vec<u8>>)> = conn
+    // The wallet issues post-quantum P2SH addresses from its stored receivers, which a signer
+    // may have provisioned after the wallet imported the account's UIVK, so the wallet does not
+    // check a post-quantum request against the UIVK.
+    let requirements = match address_filter {
+        #[cfg(feature = "transparent-inputs")]
+        UnifiedAddressRequest::Custom(req) if req.zip273() == Require => req,
+        _ => account
+            .uivk()
+            .receiver_requirements(address_filter)
+            .map_err(|_| {
+                SqliteClientError::BadAccountData(
+                    "Could not generate UnifiedAddressRequest for UIVK".to_string(),
+                )
+            })?,
+    };
+    let (require_flags, require_any_flags) = ReceiverFlags::required(requirements);
+    // A new address of some epochs omits the Sapling receiver, but an address that the wallet
+    // gave out in an earlier epoch still matches the request.
+    let permitted_flags = match address_filter {
+        UnifiedAddressRequest::AllAvailableKeys(epoch) if epoch.omits_sapling_receiver() => {
+            ReceiverFlags::SAPLING
+        }
+        UnifiedAddressRequest::AllAvailableKeys(_) | UnifiedAddressRequest::Custom(_) => {
+            ReceiverFlags::UNKNOWN
+        }
+    };
+    let omit_flags = ReceiverFlags::omitted(requirements).difference(permitted_flags);
+    Ok(select_last_exposed_address(
+        conn,
+        params,
+        account.internal_id(),
+        (require_flags, require_any_flags),
+        omit_flags,
+        None,
+    )?
+    .map(|exposed| (exposed.address, exposed.diversifier_index)))
+}
+
+/// An address that the wallet has exposed.
+struct ExposedAddress {
+    address: UnifiedAddress,
+    diversifier_index: DiversifierIndex,
+    exposed_at_height: BlockHeight,
+}
+
+/// Returns the most recently exposed Unified Address of an account that has given receiver types.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `account_id`: the account.
+/// - `(require_flags, require_any_flags)`: the receiver types that the address must all have, and
+///   the receiver types of which the address must have at least one, as
+///   [`ReceiverFlags::required`] returns them.
+/// - `omit_flags`: the receiver types that the address must not have.
+/// - `max_exposed_height`: the greatest height at which the wallet may have exposed the address,
+///   or `None` for no limit.
+///
+/// Outputs: the address exposed at the greatest height, with the greatest diversifier index among
+/// those exposed at that height, or `None` if no exposed address conforms. Returns
+/// [`SqliteClientError::CorruptedData`] if the selected row holds invalid data, and
+/// [`SqliteClientError::DbError`] if the query fails.
+///
+/// Side effects: None.
+fn select_last_exposed_address<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    account_id: AccountRef,
+    (require_flags, require_any_flags): (ReceiverFlags, ReceiverFlags),
+    omit_flags: ReceiverFlags,
+    max_exposed_height: Option<BlockHeight>,
+) -> Result<Option<ExposedAddress>, SqliteClientError> {
+    // This returns the most recently exposed address (the address that was exposed at the
+    // greatest block height, using the largest diversifier index to break ties) that conforms
+    // to the specified requirements. A row of the post-quantum key scope holds a
+    // post-quantum-only address, so the conditions on the receiver flags hold for such a row
+    // only if a post-quantum-only address satisfies the request.
+    let addr: Option<(String, Option<Vec<u8>>, u32)> = conn
         .query_row(
-            "SELECT address, diversifier_index_be
+            "SELECT address, diversifier_index_be, exposed_at_height
              FROM addresses
              WHERE account_id = :account_id
-             AND key_scope = :key_scope
+             AND key_scope IN (:external_key_scope, :pq_key_scope)
              AND (receiver_flags & :require_flags) = :require_flags
+             AND (:require_any_flags = 0 OR (receiver_flags & :require_any_flags) != 0)
              AND (receiver_flags & :omit_flags) = 0
              AND exposed_at_height IS NOT NULL
+             AND (:max_exposed_height IS NULL OR exposed_at_height <= :max_exposed_height)
              ORDER BY exposed_at_height DESC, diversifier_index_be DESC
              LIMIT 1",
             named_params![
-                ":account_id": account.internal_id().0,
-                ":key_scope": KeyScope::EXTERNAL.encode(),
+                ":account_id": account_id.0,
+                ":external_key_scope": KeyScope::EXTERNAL.encode(),
+                ":pq_key_scope": KeyScope::PqExternal.encode(),
+                ":max_exposed_height": max_exposed_height.map(u32::from),
                 ":require_flags": require_flags.bits(),
+                ":require_any_flags": require_any_flags.bits(),
                 ":omit_flags": omit_flags.bits(),
             ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
 
-    addr.map(|(addr_str, di_vec)| {
+    addr.map(|(addr_str, di_vec, exposed_at_height)| {
         let diversifier_index = decode_diversifier_index_be(di_vec)?.ok_or_else(|| {
             SqliteClientError::CorruptedData(
-                "Addresses in EXTERNAL scope must be HD-derived".to_owned(),
+                "Addresses in an external key scope must have a diversifier index".to_owned(),
             )
         })?;
         Address::decode(params, &addr_str)
@@ -1570,11 +2148,16 @@ pub(crate) fn get_last_generated_address_matching<P: consensus::Parameters>(
                     "Addresses table contains {addr_str} which is not a unified address",
                 ))),
             })
-            .map(|addr| (addr, diversifier_index))
+            .map(|address| ExposedAddress {
+                address,
+                diversifier_index,
+                exposed_at_height: BlockHeight::from(exposed_at_height),
+            })
     })
     .transpose()
 }
 
+<<<<<<< HEAD
 /// Returns the external-scope address row already stored for `diversifier_index`, if any,
 /// lowering its exposure height the way [`upsert_address`]'s conflict branch would.
 ///
@@ -1612,6 +2195,284 @@ pub(crate) fn existing_address_at(
     )
     .optional()
     .map_err(SqliteClientError::from)
+=======
+/// Returns the Unified Address that the wallet exposed for an account at an external diversifier
+/// index.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `account_id`: the account.
+/// - `diversifier_index`: the diversifier index.
+/// - `max_exposed_height`: the greatest height at which the wallet may have exposed the address.
+///
+/// Outputs: the address, as the wallet recorded it, or `None` if the wallet has exposed no address
+/// at the index at or below `max_exposed_height`. Returns [`SqliteClientError::CorruptedData`] if
+/// the row holds an invalid Unified Address, and [`SqliteClientError::DbError`] if the query fails.
+///
+/// Side effects: None.
+fn exposed_external_address<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    account_id: AccountRef,
+    diversifier_index: DiversifierIndex,
+    max_exposed_height: BlockHeight,
+) -> Result<Option<ExposedAddress>, SqliteClientError> {
+    conn.query_row(
+        "SELECT address, exposed_at_height
+         FROM addresses
+         WHERE account_id = :account_id
+         AND key_scope = :key_scope
+         AND diversifier_index_be = :diversifier_index_be
+         AND exposed_at_height <= :max_exposed_height",
+        named_params![
+            ":account_id": account_id.0,
+            ":key_scope": KeyScope::EXTERNAL.encode(),
+            ":diversifier_index_be": encode_diversifier_index_be(diversifier_index),
+            ":max_exposed_height": u32::from(max_exposed_height),
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
+    )
+    .optional()?
+    .map(|(address, exposed_at_height)| {
+        Ok(ExposedAddress {
+            address: UnifiedAddress::decode(params, &address)
+                .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?,
+            diversifier_index,
+            exposed_at_height: BlockHeight::from(exposed_at_height),
+        })
+    })
+    .transpose()
+}
+
+/// Returns `Ok(None)` for an error that reports that a key has no address of the requested form,
+/// either at any diversifier index or at the given index.
+fn if_satisfiable<T>(
+    result: Result<T, AddressGenerationError>,
+) -> Result<Option<T>, SqliteClientError> {
+    match result {
+        Ok(address) => Ok(Some(address)),
+        Err(
+            AddressGenerationError::NoSatisfiableReceiver
+            | AddressGenerationError::InvalidSaplingDiversifierIndex(_),
+        ) => Ok(None),
+        Err(e) => Err(SqliteClientError::AddressGeneration(e)),
+    }
+}
+
+/// Implements [`WalletRead::get_default_address`].
+///
+/// [`WalletRead::get_default_address`]: zcash_client_backend::data_api::WalletRead::get_default_address
+pub(crate) fn get_default_address<P: consensus::Parameters + zip315::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    account_uuid: AccountUuid,
+    height: BlockHeight,
+) -> Result<Option<Address>, SqliteClientError> {
+    let account =
+        get_account(conn, params, account_uuid)?.ok_or(SqliteClientError::AccountUnknown)?;
+    let default_address = account.uivk().default_address_at_height(params, height);
+    Ok(if_satisfiable(default_address)?.map(|(address, _)| address))
+}
+
+/// Implements [`WalletRead::get_last_generated_address`].
+///
+/// [`WalletRead::get_last_generated_address`]: zcash_client_backend::data_api::WalletRead::get_last_generated_address
+pub(crate) fn get_last_generated_address<P: consensus::Parameters + zip315::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    account_uuid: AccountUuid,
+    height: BlockHeight,
+) -> Result<Option<Address>, SqliteClientError> {
+    let account =
+        get_account(conn, params, account_uuid)?.ok_or(SqliteClientError::AccountUnknown)?;
+    let uivk = account.uivk();
+    let Some(epoch) = params.epoch(height) else {
+        return Ok(None);
+    };
+
+    // The recorded address at the default index can lack receivers of the default address, if the
+    // viewing key gained an item after the wallet exposed the address.
+    let default_index = if_satisfiable(uivk.default_address_at_height(params, height))?
+        .map(|(_, diversifier_index)| diversifier_index);
+    let exposed_default = default_index
+        .map(|j| exposed_external_address(conn, params, account.internal_id(), j, height))
+        .transpose()?
+        .flatten();
+
+    // An epoch in which the key has no default Unified Address gives no requirements.
+    let last_exposed = Epoch::ALL
+        .iter()
+        .filter_map(|e| uivk.to_receiver_requirements(*e).ok())
+        .map(|requirements| {
+            select_last_exposed_address(
+                conn,
+                params,
+                account.internal_id(),
+                ReceiverFlags::required(requirements),
+                ReceiverFlags::omitted(requirements),
+                Some(height),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .chain(exposed_default)
+        .max_by_key(|exposed| (exposed.exposed_at_height, exposed.diversifier_index));
+
+    last_exposed
+        .map(|exposed| {
+            let derived = uivk.address_in_epoch(exposed.diversifier_index, epoch);
+            // The wallet can issue a post-quantum P2SH receiver that the UIVK lacks. Such an
+            // address has the same form in every epoch that has Unified Addresses.
+            let is_receiver_derivable = matches!(
+                &derived,
+                Ok(Address::Unified(ua)) if ua.zip273() == exposed.address.zip273()
+            );
+            if exposed.address.has_zip273()
+                && epoch.has_unified_addresses()
+                && !is_receiver_derivable
+            {
+                Ok(Some(Address::from(exposed.address)))
+            } else {
+                if_satisfiable(derived)
+            }
+        })
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// Returns whether `address` is the default-type address of `uivk` at diversifier index `j` in
+/// some epoch.
+pub(crate) fn is_default_type_address(
+    uivk: &UnifiedIncomingViewingKey,
+    j: DiversifierIndex,
+    address: &UnifiedAddress,
+) -> bool {
+    Epoch::ALL.iter().any(|epoch| {
+        uivk.address(j, UnifiedAddressRequest::AllAvailableKeys(*epoch))
+            .is_ok_and(|default_type| &default_type == address)
+    })
+}
+
+/// Records the default address of an account, and the transparent addresses of the account that
+/// the wallet must watch.
+///
+/// Account creation, an upgrade of the viewing key of an account, and the migration that repairs
+/// earlier upgrades call this function.
+///
+/// Preconditions: the `accounts` row of the account holds the viewing key of `account`. The
+/// caller then calls `transparent::reconcile_and_extend_gaps` in the same transaction, to
+/// compare the new addresses with the transactions that the wallet already stores.
+///
+/// Inputs:
+/// - `gap_limits`: the gap limits of the wallet.
+/// - `account`: the account with its current viewing key.
+///
+/// Outputs: `Ok(())`. Returns [`SqliteClientError::AddressGeneration`] if the viewing key has no
+/// default Unified Address, and [`SqliteClientError::DbError`] if a statement fails.
+///
+/// Side effects:
+/// - The wallet stores the external transparent addresses up to the default diversifier index, and
+///   the addresses in the gap limit of each transparent key scope. An existing row without a
+///   transparent receiver gets the receiver, and a row of a standalone import becomes a row of
+///   this account, as `transparent::store_address_range` describes.
+/// - If the wallet has not exposed an address at the default diversifier index, the wallet records
+///   the default address there as exposed at the account birthday. The address has the receivers of
+///   the epoch at the birthday, or of [`Epoch::Zip252`] if Unified Addresses did not exist then.
+///   An address that the wallet has already exposed at the index keeps its encoding and its
+///   exposure height.
+pub(crate) fn record_default_address<P: consensus::Parameters + zip315::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
+    account: &Account,
+) -> Result<(), SqliteClientError> {
+    let account_id = account.internal_id();
+    let birthday_epoch = params
+        .epoch(account.birthday())
+        .filter(Epoch::has_unified_addresses)
+        .unwrap_or(Epoch::Zip252);
+    let request = UnifiedAddressRequest::AllAvailableKeys(birthday_epoch);
+    let (address, diversifier_index) = account.default_address(request)?;
+
+    #[cfg(feature = "transparent-inputs")]
+    if let Ok(default_index) = NonHardenedChildIndex::try_from(diversifier_index) {
+        let earlier_indices = default_index
+            .index()
+            .checked_sub(1)
+            .and_then(NonHardenedChildIndex::from_index)
+            .map(|last| {
+                (
+                    UnifiedAddressRequest::ALLOW_ALL,
+                    NonHardenedChildIndex::ZERO..=last,
+                )
+            });
+        let ranges = earlier_indices
+            .into_iter()
+            .chain([(request, default_index..=default_index)]);
+        for (request, range) in ranges {
+            transparent::generate_address_range(
+                conn,
+                params,
+                account_id,
+                TransparentKeyScope::EXTERNAL,
+                request,
+                range,
+                false,
+            )?;
+        }
+    }
+
+    let is_exposed = conn
+        .query_row(
+            "SELECT exposed_at_height IS NOT NULL
+             FROM addresses
+             WHERE account_id = :account_id
+             AND key_scope = :key_scope
+             AND diversifier_index_be = :diversifier_index_be",
+            named_params![
+                ":account_id": account_id.0,
+                ":key_scope": KeyScope::EXTERNAL.encode(),
+                ":diversifier_index_be": encode_diversifier_index_be(diversifier_index),
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !is_exposed {
+        upsert_address(
+            conn,
+            params,
+            account_id,
+            diversifier_index,
+            &address,
+            Some(account.birthday()),
+            true,
+        )?;
+    }
+
+    // Pre-generate transparent addresses up to the gap limits for the external, internal,
+    // and ephemeral key scopes.
+    #[cfg(feature = "transparent-inputs")]
+    for key_scope in [
+        TransparentKeyScope::EXTERNAL,
+        TransparentKeyScope::INTERNAL,
+        TransparentKeyScope::EPHEMERAL,
+    ] {
+        transparent::generate_gap_addresses(
+            conn,
+            params,
+            gap_limits,
+            account_id,
+            key_scope,
+            UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
+            false,
+        )?;
+    }
+
+    Ok(())
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 
 /// Adds the given external address and diversifier index to the addresses table.
@@ -1728,10 +2589,13 @@ pub(crate) fn upsert_address<P: consensus::Parameters>(
             .map(|i| i.index());
 
         // This upholds the `transparent_index_consistency` check on the `addresses` table.
-        match (idx, address.transparent()) {
+        match (
+            idx,
+            address.transparent().and_then(TransparentReceiver::legacy),
+        ) {
             (Some(idx), Some(r)) => Ok((Some(idx), Some(r.encode(params)))),
             (_, None) => Ok((None, None)),
-            (None, Some(addr)) => Err(SqliteClientError::AddressNotRecognized(*addr)),
+            (None, Some(addr)) => Err(SqliteClientError::AddressNotRecognized((*addr).into())),
         }
     }?;
 
@@ -1754,6 +2618,53 @@ pub(crate) fn upsert_address<P: consensus::Parameters>(
         |row| row.get(0).map(AddressRef),
     )
     .map_err(SqliteClientError::from)
+}
+
+/// Records an external address and reconciles a newly added transparent receiver against stored
+/// observations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_address_and_reconcile<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+    account_id: AccountRef,
+    diversifier_index: DiversifierIndex,
+    address: &UnifiedAddress,
+    exposed_at_height: Option<BlockHeight>,
+    force_update_address: bool,
+    #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
+) -> Result<AddressRef, SqliteClientError> {
+    #[cfg(feature = "transparent-inputs")]
+    let new_receiver = match address.transparent().and_then(TransparentReceiver::legacy) {
+        Some(receiver) => {
+            let encoded = receiver.encode(params);
+            find_account_by_exact_address(conn, &encoded, Some(&encoded))?
+                .is_none()
+                .then_some(receiver)
+        }
+        None => None,
+    };
+
+    let address_ref = upsert_address(
+        conn,
+        params,
+        account_id,
+        diversifier_index,
+        address,
+        exposed_at_height,
+        force_update_address,
+    )?;
+
+    #[cfg(feature = "transparent-inputs")]
+    if let Some(receiver) = new_receiver {
+        transparent::reconcile_and_extend_gaps(
+            conn,
+            params,
+            gap_limits,
+            transparent::observations::ReconcileScope::Addresses(std::slice::from_ref(receiver)),
+        )?;
+    }
+
+    Ok(address_ref)
 }
 
 #[cfg(feature = "transparent-inputs")]
@@ -1836,24 +2747,24 @@ fn parse_account_row<P: consensus::Parameters>(
 
     let ufvk_str: Option<String> = row.get("ufvk")?;
     let viewing_key = if let Some(ufvk_str) = ufvk_str {
-        ViewingKey::Full(Box::new(
+        ViewingKey::full(
             UnifiedFullViewingKey::decode(params, &ufvk_str).map_err(|e| {
                 SqliteClientError::CorruptedData(format!(
                     "Could not decode unified full viewing key for account {}: {}",
                     account_uuid.0, e
                 ))
             })?,
-        ))
+        )?
     } else {
         let uivk_str: String = row.get("uivk")?;
-        ViewingKey::Incoming(Box::new(
+        ViewingKey::incoming(
             UnifiedIncomingViewingKey::decode(params, &uivk_str).map_err(|e| {
                 SqliteClientError::CorruptedData(format!(
                     "Could not decode unified incoming viewing key for account {}: {}",
                     account_uuid.0, e
                 ))
             })?,
-        ))
+        )?
     };
 
     let birthday = BlockHeight::from(row.get::<_, u32>("birthday_height")?);
@@ -1891,7 +2802,23 @@ pub(crate) fn get_account<P: Parameters>(
     rows.next().transpose()
 }
 
+<<<<<<< HEAD
 #[cfg(any(feature = "transparent-inputs", feature = "orchard"))]
+=======
+/// Returns the outputs in which the given account can receive change.
+///
+/// Returns [`SqliteClientError::AccountUnknown`] if the account does not exist.
+pub(crate) fn get_change_receivers<P: Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    account_uuid: AccountUuid,
+) -> Result<ChangeReceivers, SqliteClientError> {
+    let account =
+        get_account(conn, params, account_uuid)?.ok_or(SqliteClientError::AccountUnknown)?;
+    Ok(ChangeReceivers::from_uivk(&account.uivk()))
+}
+
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 pub(crate) fn get_account_internal<P: Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -1922,12 +2849,22 @@ pub(crate) fn get_account_for_ufvk<P: consensus::Parameters>(
     params: &P,
     ufvk: &UnifiedFullViewingKey,
 ) -> Result<Option<Account>, SqliteClientError> {
-    let uivk = ufvk.to_unified_incoming_viewing_key();
+    let uivk = ufvk
+        .to_unified_incoming_viewing_key()
+        .map_err(SqliteClientError::UnsupportedViewingKey)?;
     get_account_for_uivk(conn, params, &uivk)
 }
 
-/// Returns the account corresponding to a given [`UnifiedIncomingViewingKey`],
-/// if any IVK component matches an existing account.
+/// Returns the account that the given [`UnifiedIncomingViewingKey`] identifies, if any.
+///
+/// The Orchard, Sapling and transparent items of a UIVK identify its account, whatever its list
+/// of post-quantum P2SH receivers holds. If no account matches those items, the receiver that the
+/// UIVK authorizes at diversifier index 0 identifies the account that stores the receiver at key
+/// index 0. The position of a receiver in the list does not identify an account, because
+/// [ZIP 316] lets each export of an account order the list differently and add an index mapping. A
+/// UIVK that authorizes no address at index 0 matches no account in this way.
+///
+/// [ZIP 316]: https://zips.z.cash/zip-0316
 pub(crate) fn get_account_for_uivk<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -1942,7 +2879,8 @@ pub(crate) fn get_account_for_uivk<P: consensus::Parameters>(
          FROM accounts
          WHERE orchard_ivk_item_cache = :orchard_ivk_item_cache
             OR sapling_ivk_item_cache = :sapling_ivk_item_cache
-            OR p2pkh_ivk_item_cache = :p2pkh_ivk_item_cache",
+            OR p2pkh_ivk_item_cache = :p2pkh_ivk_item_cache
+            OR p2sh_ivk_item_cache = :p2sh_ivk_item_cache",
     )?;
 
     let accounts = stmt
@@ -1951,18 +2889,31 @@ pub(crate) fn get_account_for_uivk<P: consensus::Parameters>(
                 ":orchard_ivk_item_cache": ivk_cache.orchard,
                 ":sapling_ivk_item_cache": ivk_cache.sapling,
                 ":p2pkh_ivk_item_cache": ivk_cache.p2pkh,
+                ":p2sh_ivk_item_cache": ivk_cache.p2sh,
             ],
             |row| parse_account_row(row, params),
         )?
         .collect::<Result<Vec<_>, _>>()?;
 
     if accounts.len() > 1 {
-        Err(SqliteClientError::CorruptedData(
+        return Err(SqliteClientError::CorruptedData(
             "Multiple account records matched the provided UIVK".to_owned(),
-        ))
-    } else {
-        Ok(accounts.into_iter().next())
+        ));
     }
+    if let Some(account) = accounts.into_iter().next() {
+        return Ok(Some(account));
+    }
+
+    // Only a wallet with the `transparent-inputs` feature stores post-quantum P2SH receivers.
+    #[cfg(feature = "transparent-inputs")]
+    if let Some(first_receiver) = uivk.zip273_receiver_at(DiversifierIndex::new())
+        && let Some(account_id) =
+            transparent::pq::account_for_first_receiver(conn, &first_receiver)?
+    {
+        return get_account_internal(conn, params, account_id);
+    }
+
+    Ok(None)
 }
 
 /// Upgrades an existing account to store a full viewing key, updating the UIVK
@@ -1975,6 +2926,7 @@ fn upgrade_account_ufvk<P: consensus::Parameters>(
     params: &P,
     existing_account: &Account,
     ufvk: &UnifiedFullViewingKey,
+    uivk: &UnifiedIncomingViewingKey,
 ) -> Result<Account, SqliteClientError> {
     let existing_uivk = existing_account.uivk();
 
@@ -1993,6 +2945,7 @@ fn upgrade_account_ufvk<P: consensus::Parameters>(
     }
 
     let account_id = existing_account.internal_id();
+<<<<<<< HEAD
     let ufvk_encoded = ufvk
         .encode(params)
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
@@ -2001,24 +2954,36 @@ fn upgrade_account_ufvk<P: consensus::Parameters>(
         .encode(params)
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
     let ivk_cache = IvkItemCache::from_uivk(&uivk);
+=======
+    let ufvk_encoded = ufvk.encode(params)?;
+    let uivk_encoded = uivk.encode(params)?;
+    let ivk_cache = IvkItemCache::from_uivk(uivk);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
-    conn.execute(
+    // The viewing key of a ZIP 48 account is fixed by its descriptor, so it is never upgraded.
+    let rows_affected = conn.execute(
         "UPDATE accounts
          SET ufvk = :ufvk,
              uivk = :uivk,
              orchard_ivk_item_cache = :orchard_ivk,
              sapling_ivk_item_cache = :sapling_ivk,
-             p2pkh_ivk_item_cache = :p2pkh_ivk
-         WHERE id = :id",
+             p2pkh_ivk_item_cache = :p2pkh_ivk,
+             p2sh_ivk_item_cache = :p2sh_ivk
+         WHERE id = :id
+         AND NOT EXISTS (SELECT 1 FROM zip48_account_descriptors WHERE account_id = :id)",
         named_params![
             ":ufvk": ufvk_encoded,
             ":uivk": uivk_encoded,
             ":orchard_ivk": ivk_cache.orchard,
             ":sapling_ivk": ivk_cache.sapling,
             ":p2pkh_ivk": ivk_cache.p2pkh,
+            ":p2sh_ivk": ivk_cache.p2sh,
             ":id": account_id.0,
         ],
     )?;
+    if rows_affected != 1 {
+        return Err(SqliteClientError::AccountCollision(existing_account.id()));
+    }
 
     // Reload and return the updated account.
     let mut stmt = conn.prepare_cached(
@@ -2036,8 +3001,16 @@ fn upgrade_account_ufvk<P: consensus::Parameters>(
 /// Upgrades an existing IVK-only account with a UIVK that adds new items,
 /// updating the UIVK encoding and IVK cache columns.
 ///
-/// Returns [`SqliteClientError::AccountCollision`] if the new UIVK does not
-/// strictly add capability over the existing UIVK.
+/// The "Append-only re-exports" rule of [ZIP 273] applies to the lists of post-quantum P2SH
+/// receivers. If `uivk` holds a list, and the account knows the list and every other item of
+/// `uivk`, the import is accepted and the account is returned unchanged. If `uivk` adds an item
+/// beside a shorter prefix of the known list, the account keeps the known list.
+///
+/// Otherwise, returns [`SqliteClientError::AccountCollision`] if the new UIVK does not
+/// strictly add capability over the existing UIVK, which includes a list that changes a known
+/// entry.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273
 fn upgrade_account_uivk<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -2046,31 +3019,50 @@ fn upgrade_account_uivk<P: consensus::Parameters>(
 ) -> Result<Account, SqliteClientError> {
     let existing_uivk = existing_account.uivk();
 
+    // Every item of the new UIVK is known, and its list is a known export.
+    if uivk.has_zip273() && existing_uivk.subsumes(uivk) {
+        return Ok(existing_account.clone());
+    }
+
+    // The new UIVK adds an item, or disagrees with the existing one. Keep the longer list.
+    let uivk = match (uivk.zip273(), existing_uivk.zip273()) {
+        (Some(imported), Some(known)) if imported != known && imported.is_prefix_of(known) => {
+            uivk.clone().with_zip273_receivers(known.clone(), None)?
+        }
+        _ => uivk.clone(),
+    };
+
     // The new UIVK must strictly add items: it must subsume the existing,
     // but not be identical to it.
-    if !uivk.subsumes(&existing_uivk) || *uivk == existing_uivk {
+    if !uivk.subsumes(&existing_uivk) || uivk == existing_uivk {
         return Err(SqliteClientError::AccountCollision(existing_account.id()));
     }
 
     let account_id = existing_account.internal_id();
+<<<<<<< HEAD
     let uivk_encoded = uivk
         .encode(params)
         .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
+=======
+    let uivk_encoded = uivk.encode(params)?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
-    let ivk_cache = IvkItemCache::from_uivk(uivk);
+    let ivk_cache = IvkItemCache::from_uivk(&uivk);
 
     let rows_affected = conn.execute(
         "UPDATE accounts
          SET uivk = :uivk,
              orchard_ivk_item_cache = :orchard_ivk,
              sapling_ivk_item_cache = :sapling_ivk,
-             p2pkh_ivk_item_cache = :p2pkh_ivk
+             p2pkh_ivk_item_cache = :p2pkh_ivk,
+             p2sh_ivk_item_cache = :p2sh_ivk
          WHERE id = :id AND ufvk IS NULL",
         named_params![
             ":uivk": uivk_encoded,
             ":orchard_ivk": ivk_cache.orchard,
             ":sapling_ivk": ivk_cache.sapling,
             ":p2pkh_ivk": ivk_cache.p2pkh,
+            ":p2sh_ivk": ivk_cache.p2sh,
             ":id": account_id.0,
         ],
     )?;
@@ -2158,7 +3150,7 @@ pub(crate) fn get_derived_account<P: consensus::Parameters>(
                     ),
                     key_source,
                 },
-                viewing_key: ViewingKey::Full(Box::new(ufvk)),
+                viewing_key: ViewingKey::full(ufvk)?,
                 birthday,
             })
         },
@@ -2179,6 +3171,16 @@ pub(crate) trait ProgressEstimator {
 
     #[cfg(feature = "orchard")]
     fn orchard_scan_progress<P: consensus::Parameters>(
+        &self,
+        conn: &rusqlite::Connection,
+        params: &P,
+        birthday_height: BlockHeight,
+        recover_until_height: Option<BlockHeight>,
+        chain_tip_height: BlockHeight,
+    ) -> Result<Option<Progress>, SqliteClientError>;
+
+    #[cfg(feature = "orchard")]
+    fn ironwood_scan_progress<P: consensus::Parameters>(
         &self,
         conn: &rusqlite::Connection,
         params: &P,
@@ -2340,7 +3342,8 @@ fn estimate_tree_size<P: consensus::Parameters>(
             // be the activation height for this shielded protocol.
             let subtree_notes = 1 << shard_height;
 
-            let subtree_range = u64::from(last_completed_subtree_end - pool_activation_height);
+            // The subtree includes notes from both the activation block and its end block.
+            let subtree_range = u64::from(last_completed_subtree_end - pool_activation_height) + 1;
             let unscanned_range = u64::from(chain_tip_height - last_completed_subtree_end);
 
             (subtree_notes * unscanned_range)
@@ -2355,7 +3358,8 @@ fn estimate_tree_size<P: consensus::Parameters>(
         // don't have any subtree data to draw on, we will interpolate based on the number of
         // blocks since the pool activation height
         last_scanned.and_then(|(last_scanned_height, last_scanned_tree_size)| {
-            let subtree_range = u64::from(last_scanned_height - pool_activation_height);
+            // The tree includes notes from both the activation block and the last scanned block.
+            let subtree_range = u64::from(last_scanned_height - pool_activation_height) + 1;
             let unscanned_range = u64::from(chain_tip_height - last_scanned_height);
 
             (last_scanned_tree_size * unscanned_range)
@@ -2416,6 +3420,13 @@ fn subtree_scan_progress<P: consensus::Parameters>(
         {unscanned_filter}",
     ))?;
 
+    let mut stmt_end_tree_size_at = conn.prepare_cached(&format!(
+        "SELECT {table_prefix}_commitment_tree_size
+        FROM blocks
+        WHERE height = :end_height
+        {unscanned_filter}",
+    ))?;
+
     // In case we didn't have information about the tree size at the birthday height,
     // get the tree size from a nearby subtree. It's fine for this to be approximate;
     // it just alters the magnitude of recovery progress a bit.
@@ -2459,21 +3470,24 @@ fn subtree_scan_progress<P: consensus::Parameters>(
         }
     };
 
+    // The pool's note commitment tree is empty at the start of each block up to and including
+    // the pool's activation block. The `blocks` rows for these heights can lack a tree size.
+    let empty_tree_size =
+        |start_height: BlockHeight| (start_height <= pool_activation_height).then_some(0);
+
     // Get the starting note commitment tree size from the wallet birthday, or failing that
     // from the blocks table.
-    let birthday_size = match conn
-        .query_row(
-            &format!(
-                "SELECT birthday_{table_prefix}_tree_size
+    // Accounts can share a birthday, and the size can be unknown for some of them.
+    let recorded_birthday_size = conn.query_row(
+        &format!(
+            "SELECT MAX(birthday_{table_prefix}_tree_size)
                      FROM accounts
                      WHERE birthday_height = :birthday_height",
-            ),
-            named_params![":birthday_height": u32::from(min_birthday_height)],
-            |row| row.get::<_, Option<u64>>(0),
-        )
-        .optional()?
-        .flatten()
-    {
+        ),
+        named_params![":birthday_height": u32::from(min_birthday_height)],
+        |row| row.get::<_, Option<u64>>(0),
+    )?;
+    let birthday_size = match empty_tree_size(min_birthday_height).or(recorded_birthday_size) {
         Some(tree_size) => Some(tree_size),
         // If we don't have an explicit birthday tree size, find something nearby.
         None => get_tree_size_near(min_birthday_height)?,
@@ -2525,7 +3539,22 @@ fn subtree_scan_progress<P: consensus::Parameters>(
                 .optional()?
                 .flatten();
 
-            match size_from_blocks {
+            // The tree size at the end of the preceding block is the same size.
+            let size_from_preceding_block = stmt_end_tree_size_at
+                .query_row(
+                    named_params![
+                        ":end_height": u32::from(recover_until_height - 1),
+                        ":scanned_priority": scanned_priority,
+                    ],
+                    |row| row.get::<_, Option<u64>>(0),
+                )
+                .optional()?
+                .flatten();
+
+            match empty_tree_size(recover_until_height)
+                .or(size_from_blocks)
+                .or(size_from_preceding_block)
+            {
                 // We know the tree size as of the start of the recover-until height.
                 Some(size) => Ok::<_, SqliteClientError>(Some(size)),
 
@@ -2541,14 +3570,17 @@ fn subtree_scan_progress<P: consensus::Parameters>(
                 // we have.
                 // TODO: Use a closer lower bound if available.
                 None => {
+                    // The tree does not grow before the pool activates.
+                    let growth_start = min_birthday_height.max(pool_activation_height);
                     Ok(birthday_size
                         .zip(tip_tree_size)
                         .and_then(|(lower_size, upper_size)| {
                             let total_notes = upper_size.saturating_sub(lower_size);
-                            let total_range = u64::from(chain_tip_height)
-                                .saturating_sub(u64::from(min_birthday_height));
+                            // `upper_size` includes the notes of the chain tip block.
+                            let total_range = (u64::from(chain_tip_height) + 1)
+                                .saturating_sub(u64::from(growth_start));
                             let recovery_range = u64::from(recover_until_height)
-                                .saturating_sub(u64::from(min_birthday_height));
+                                .saturating_sub(u64::from(growth_start));
 
                             (total_notes * recovery_range).checked_div(total_range).map(
                                 |extrapolated_recovery_notes| {
@@ -2728,6 +3760,56 @@ impl ProgressEstimator for SubtreeProgressEstimator {
             chain_tip_height,
         )
     }
+
+    #[cfg(feature = "orchard")]
+    #[tracing::instrument(skip(conn, params))]
+    fn ironwood_scan_progress<P: consensus::Parameters>(
+        &self,
+        conn: &rusqlite::Connection,
+        params: &P,
+        birthday_height: BlockHeight,
+        recover_until_height: Option<BlockHeight>,
+        chain_tip_height: BlockHeight,
+    ) -> Result<Option<Progress>, SqliteClientError> {
+        let nu6_3_activation_height = match params.activation_height(NetworkUpgrade::Nu6_3) {
+            Some(h) => h,
+            None => return Ok(None),
+        };
+
+        subtree_scan_progress(
+            conn,
+            params,
+            ShieldedPool::Ironwood,
+            nu6_3_activation_height,
+            birthday_height,
+            recover_until_height,
+            chain_tip_height,
+        )
+    }
+}
+
+/// Returns the sum of the progress in two pools, for which the cost to scan a note is the same.
+///
+/// - Preconditions: None.
+/// - Inputs: `a` and `b` are the progress in each pool.
+/// - Outputs: the sum of the notes scanned and of the notes expected, for scanning and for
+///   recovery. If only one input has recovery progress, the result has that recovery progress.
+/// - Side effects: None.
+fn combine_progress(a: Progress, b: Progress) -> Progress {
+    let add_ratios = |a: Ratio<u64>, b: Ratio<u64>| {
+        Ratio::new(
+            a.numerator() + b.numerator(),
+            a.denominator() + b.denominator(),
+        )
+    };
+    let scan = add_ratios(a.scan(), b.scan());
+    let recovery = a
+        .recovery()
+        .zip(b.recovery())
+        .map(|(a, b)| add_ratios(a, b))
+        .or(a.recovery())
+        .or(b.recovery());
+    Progress::new(scan, recovery)
 }
 
 fn next_subtree_index<const SHARD_HEIGHT: u8>(
@@ -2750,6 +3832,7 @@ fn next_subtree_index<const SHARD_HEIGHT: u8>(
         .unwrap_or(0))
 }
 
+<<<<<<< HEAD
 /// Returns the spendable balance for the account at the specified height.
 /// The caller must provide one consistent SQLite read snapshot.
 ///
@@ -2763,6 +3846,17 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     progress: &impl ProgressEstimator,
     include_transparent: bool,
 ) -> Result<Option<WalletSummary<AccountUuid>>, SqliteClientError> {
+=======
+/// Returns wallet balances, heights, and subtree indices without scan progress.
+///
+/// See [`crate::WalletDb::get_wallet_snapshot`].
+#[tracing::instrument(skip(tx, params))]
+pub(crate) fn get_wallet_snapshot<P: consensus::Parameters>(
+    tx: &rusqlite::Transaction,
+    params: &P,
+    confirmations_policy: ConfirmationsPolicy,
+) -> Result<Option<crate::WalletSnapshot<AccountUuid>>, SqliteClientError> {
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     let chain_tip_height = match chain_tip_height(tx)? {
         Some(h) => h,
         None => {
@@ -2777,59 +3871,9 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         }
     };
 
-    let recover_until_height = recover_until_height(tx)?;
     let fully_scanned_height = block_fully_scanned(tx, params)?.map(|m| m.block_height());
     let target_height = TargetHeight::from(chain_tip_height + 1);
     let anchor_height = get_anchor_height(tx, target_height, confirmations_policy.trusted())?;
-
-    let sapling_progress = progress.sapling_scan_progress(
-        tx,
-        params,
-        birthday_height,
-        recover_until_height,
-        chain_tip_height,
-    )?;
-
-    #[cfg(feature = "orchard")]
-    let orchard_progress = progress.orchard_scan_progress(
-        tx,
-        params,
-        birthday_height,
-        recover_until_height,
-        chain_tip_height,
-    )?;
-    #[cfg(not(feature = "orchard"))]
-    let orchard_progress: Option<Progress> = None;
-
-    // Treat Sapling and Orchard outputs as having the same cost to scan.
-    let progress = sapling_progress
-        .as_ref()
-        .zip(orchard_progress.as_ref())
-        .map(|(s, o)| {
-            Progress::new(
-                Ratio::new(
-                    s.scan().numerator() + o.scan().numerator(),
-                    s.scan().denominator() + o.scan().denominator(),
-                ),
-                s.recovery()
-                    .zip(o.recovery())
-                    .map(|(s, o)| {
-                        Ratio::new(
-                            s.numerator() + o.numerator(),
-                            s.denominator() + o.denominator(),
-                        )
-                    })
-                    .or_else(|| s.recovery())
-                    .or_else(|| o.recovery()),
-            )
-        })
-        .or(sapling_progress)
-        .or(orchard_progress);
-
-    let progress = match progress {
-        Some(p) => p,
-        None => return Ok(None),
-    };
 
     let mut stmt_accounts = tx.prepare_cached("SELECT uuid FROM accounts")?;
     let mut account_balances = stmt_accounts
@@ -2839,6 +3883,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         })
         .collect::<Result<HashMap<AccountUuid, AccountBalance>, _>>()?;
 
+<<<<<<< HEAD
     let pending_exposures = confirmations::AccountPendingUntrustedExposures::load_all(
         tx,
         params,
@@ -2850,6 +3895,12 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     fn with_pool_balances<P: consensus::Parameters, F>(
         params: &P,
         tx: &rusqlite::Connection,
+=======
+    #[allow(clippy::too_many_arguments)]
+    fn with_pool_balances<P: consensus::Parameters, F>(
+        tx: &rusqlite::Transaction,
+        params: &P,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         target_height: TargetHeight,
         anchor_height: Option<BlockHeight>,
         confirmations_policy: ConfirmationsPolicy,
@@ -2871,6 +3922,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     {
         let TableConstants {
             table_prefix,
+<<<<<<< HEAD
             switched_note,
             ..
         } = table_constants::<SqliteClientError>(protocol)?;
@@ -2906,13 +3958,27 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         let any_spendable =
             anchor_height.map_or(Ok(false), |h| is_any_spendable(tx, h, table_prefix))?;
         let scanned_from = common::scanned_from(tx, target_height - 1)?;
+=======
+            shard_height,
+            ..
+        } = table_constants::<SqliteClientError>(protocol)?;
+        let trusted_height =
+            target_height.saturating_sub(u32::from(confirmations_policy.trusted()));
+
+        let anchor_conditions = common::AnchorConditions::read(
+            tx,
+            target_height,
+            confirmations_policy,
+            anchor_height,
+            protocol,
+        )?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         let shielding_input_cols =
             common::shielding_input_height_and_trust_sql("tt", "accounts.id", "t");
         let mut stmt_select_notes = tx.prepare_cached(&format!(
             "SELECT accounts.uuid, rn.id, rn.value, rn.is_change, rn.recipient_key_scope,
-                    scan_state.max_priority,
-                    rn.witness_stabilized,
+                    {} AS spendable_at_anchor,
                     t.mined_height,
                     IFNULL(t.trust_status, 0) AS trust_status,
                     {shielding_input_cols},
@@ -2921,9 +3987,8 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id
-             LEFT OUTER JOIN v_{table_prefix}_shards_scan_state scan_state
-                ON rn.commitment_tree_position >= scan_state.start_position
-                AND rn.commitment_tree_position < scan_state.end_position_exclusive
+             LEFT OUTER JOIN {table_prefix}_tree_shards shard
+                ON shard.shard_index = rn.commitment_tree_position >> {shard_height}
              LEFT OUTER JOIN transparent_received_output_spends ros
                 ON ros.transaction_id = t.id_tx
              LEFT OUTER JOIN transparent_received_outputs tro
@@ -2934,12 +3999,23 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
              WHERE ({}) -- the transaction is unexpired
              AND rn.id NOT IN ({}) -- and the received note is unspent
              GROUP BY rn.id",
+<<<<<<< HEAD
             common::tx_unexpired_condition_at(nu7_activation_height, "t"),
             common::spent_notes_clause(nu7_activation_height, table_prefix),
+=======
+            common::note_spendable_at_anchor_condition(),
+            common::tx_unexpired_condition(params, "t"),
+            common::spent_notes_clause(params, table_prefix),
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         ))?;
+
+        let uneconomic_threshold = zip317::marginal_fee(params, target_height.into());
 
         let mut rows = stmt_select_notes.query(named_params![
             ":target_height": u32::from(target_height),
+            ":anchor_height": anchor_height.map(u32::from),
+            ":prunable_window_scanned": anchor_conditions.prunable_window_scanned,
+            ":anchor_available": anchor_conditions.anchor_available,
         ])?;
         while let Some(row) = rows.next()? {
             let account = AccountUuid(row.get::<_, Uuid>("uuid")?);
@@ -2958,21 +4034,6 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                 .map(KeyScope::decode)
                 .transpose()?;
 
-            // If `max_priority` is null, this means that the note is not positioned; the note
-            // will not be spendable, so we assign the scan priority to `ChainTip` as a priority
-            // that is greater than `Scanned`
-            let max_priority_raw = row.get::<_, Option<i64>>("max_priority")?;
-            let max_priority = max_priority_raw.map_or_else(
-                || Ok(ScanPriority::ChainTip),
-                |raw| {
-                    parse_priority_code(raw).ok_or_else(|| {
-                        SqliteClientError::CorruptedData(format!(
-                            "Priority code {raw} not recognized."
-                        ))
-                    })
-                },
-            )?;
-
             let received_height = row
                 .get::<_, Option<u32>>("mined_height")?
                 .map(BlockHeight::from);
@@ -2985,13 +4046,12 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
             let tx_shielding_inputs_trusted = row.get::<_, bool>("min_shielding_input_trust")?;
 
-            let witness_stabilized = row.get::<_, bool>("witness_stabilized")?;
-
             let is_locked = locking::is_locked_at(
                 row.get::<_, Option<u32>>("lock_expiry_height")?,
                 target_height,
             );
 
+<<<<<<< HEAD
             // A stabilized note is unconditionally spendable. Its originating transaction has been
             // confirmed well beyond any reasonable confirmation policy, and its witness data
             // cannot be removed by truncation.
@@ -3022,6 +4082,24 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             let is_switched = row.get::<_, bool>("is_switched")?;
             let is_spendable = is_spendable
                 && (!is_switched || received_height.is_some_and(|h| h >= scanned_from));
+=======
+            let spendable_at_anchor = row
+                .get::<_, Option<bool>>("spendable_at_anchor")?
+                .unwrap_or(false);
+
+            let confirmations_met = confirmations_policy.confirmations_until_spendable(
+                target_height,
+                SpendPurpose::Payment,
+                PoolType::Shielded(protocol),
+                recipient_key_scope.and_then(|k| zip32::Scope::try_from(k).ok()),
+                received_height,
+                tx_trusted,
+                false,
+                max_shielding_input_height,
+                tx_shielding_inputs_trusted,
+            ) == 0;
+            let is_spendable = spendable_at_anchor && confirmations_met;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
             let is_pending_change =
                 is_change && received_height.iter().all(|h| h > &trusted_height);
@@ -3034,9 +4112,13 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                 uneconomic_value,
             ) = {
                 let zero = Zatoshis::ZERO;
+<<<<<<< HEAD
                 if value
                     <= common::uneconomic_note_value(params, protocol, is_switched, target_height)
                 {
+=======
+                if value <= uneconomic_threshold {
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                     (zero, zero, zero, zero, value)
                 } else if is_spendable && is_locked {
                     // Only notes that would otherwise be spendable are counted as locked; a
@@ -3074,6 +4156,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         with_pool_balances(
             params,
             tx,
+            params,
             target_height,
             anchor_height,
             confirmations_policy,
@@ -3106,6 +4189,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
         with_pool_balances(
             params,
             tx,
+            params,
             target_height,
             anchor_height,
             confirmations_policy,
@@ -3141,6 +4225,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     with_pool_balances(
         params,
         tx,
+        params,
         target_height,
         anchor_height,
         confirmations_policy,
@@ -3167,6 +4252,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     drop(sapling_trace);
 
     #[cfg(feature = "transparent-inputs")]
+<<<<<<< HEAD
     if include_transparent {
         transparent::add_transparent_account_balances(
             params,
@@ -3181,6 +4267,15 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     }
     #[cfg(not(feature = "transparent-inputs"))]
     let _ = include_transparent;
+=======
+    transparent::add_transparent_account_balances(
+        tx,
+        params,
+        target_height,
+        confirmations_policy,
+        &mut account_balances,
+    )?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
     // The approach used here for shielded subtree indexing was a quick hack
     // that has not yet been replaced. TODO: Make less hacky.
@@ -3196,19 +4291,90 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     let next_ironwood_subtree_index =
         next_subtree_index::<ORCHARD_SHARD_HEIGHT>(tx, crate::IRONWOOD_TABLES_PREFIX)?;
 
-    let summary = WalletSummary::new(
+    Ok(Some(crate::WalletSnapshot::new(
         account_balances,
         chain_tip_height,
         fully_scanned_height.unwrap_or(birthday_height - 1),
-        progress,
         next_sapling_subtree_index,
         #[cfg(feature = "orchard")]
         next_orchard_subtree_index,
         #[cfg(feature = "orchard")]
         next_ironwood_subtree_index,
-    );
+    )))
+}
 
-    Ok(Some(summary))
+/// Returns the spendable balance for the account at the specified height.
+///
+/// This may be used to obtain a balance that ignores notes that have been detected so recently
+/// that they are not yet spendable, or for which it is not yet possible to construct witnesses.
+///
+/// Progress is computed before the balance snapshot so a missing progress estimate still
+/// short-circuits with `Ok(None)`.
+#[tracing::instrument(skip(tx, params, progress))]
+pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
+    tx: &rusqlite::Transaction,
+    params: &P,
+    confirmations_policy: ConfirmationsPolicy,
+    progress: &impl ProgressEstimator,
+) -> Result<Option<WalletSummary<AccountUuid>>, SqliteClientError> {
+    let chain_tip_height = match chain_tip_height(tx)? {
+        Some(h) => h,
+        None => {
+            return Ok(None);
+        }
+    };
+
+    let birthday_height = match wallet_birthday(tx)? {
+        Some(h) => h,
+        None => {
+            return Ok(None);
+        }
+    };
+
+    let recover_until_height = recover_until_height(tx)?;
+
+    let sapling_progress = progress.sapling_scan_progress(
+        tx,
+        params,
+        birthday_height,
+        recover_until_height,
+        chain_tip_height,
+    )?;
+
+    #[cfg(feature = "orchard")]
+    let orchard_progress = progress.orchard_scan_progress(
+        tx,
+        params,
+        birthday_height,
+        recover_until_height,
+        chain_tip_height,
+    )?;
+    #[cfg(not(feature = "orchard"))]
+    let orchard_progress: Option<Progress> = None;
+
+    #[cfg(feature = "orchard")]
+    let ironwood_progress = progress.ironwood_scan_progress(
+        tx,
+        params,
+        birthday_height,
+        recover_until_height,
+        chain_tip_height,
+    )?;
+    #[cfg(not(feature = "orchard"))]
+    let ironwood_progress: Option<Progress> = None;
+
+    let progress = [sapling_progress, orchard_progress, ironwood_progress]
+        .into_iter()
+        .flatten()
+        .reduce(combine_progress);
+
+    let progress = match progress {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+
+    Ok(get_wallet_snapshot(tx, params, confirmations_policy)?
+        .map(|snapshot| snapshot.into_wallet_summary(progress)))
 }
 
 /// Returns the memo for a received note, if the note is known to the wallet.
@@ -3246,11 +4412,30 @@ pub(crate) fn get_received_memo(
     Ok(memo)
 }
 
+/// Parses stored transaction bytes, or returns `None` if they do not parse.
+///
+/// The consensus branch ID a transaction is parsed under does not affect the parse: versions
+/// before v5 do not encode it, and v5 onward carry their own, so a placeholder suffices and no
+/// height needs to be resolved for an unmined transaction with no expiry height.
+///
+/// Bytes that do not parse are data the wallet cannot act on. No caller may fail on them: the
+/// paths that read them run inside migrations, which cannot be reverted, so an error there would
+/// leave the wallet unable to open. Every path that reads stored bytes back agrees on skipping
+/// them.
+///
+/// A failure here is permanent for that row: `queue_tx_retrieval` records enhancement intent
+/// only for a transaction whose data the wallet lacks, and a row with unusable bytes still has
+/// `raw` set, so no re-fetch is ever recorded for it.
+pub(crate) fn parse_stored(raw: &[u8]) -> Option<Transaction> {
+    Transaction::read(raw, BranchId::Sprout).ok()
+}
+
 fn parse_tx<P: consensus::Parameters>(
     params: &P,
     tx_bytes: &[u8],
     block_height: Option<BlockHeight>,
     expiry_height: Option<BlockHeight>,
+    fallback_height: Option<BlockHeight>,
 ) -> Result<(BlockHeight, Transaction), SqliteClientError> {
     // We need to provide a consensus branch ID so that pre-v5 `Transaction` structs
     // (which don't commit directly to one) can store it internally.
@@ -3260,6 +4445,7 @@ fn parse_tx<P: consensus::Parameters>(
     //   upgrade boundary, so the expiry height must be in the same epoch).
     // - Otherwise, we use a placeholder for the initial transaction parse (as the
     //   consensus branch ID is not used there), and then either use its non-zero expiry
+<<<<<<< HEAD
     //   height or return an error.
     if let Some(height) =
         block_height.or_else(|| expiry_height.filter(|h| h > &BlockHeight::from(0)))
@@ -3303,6 +4489,32 @@ fn parse_tx<P: consensus::Parameters>(
             ))
         }
     }
+=======
+    //   height, or fall back to the caller-supplied fallback height (typically the
+    //   wallet's view of the chain tip).
+    //
+    // The transaction is always read from `tx_bytes` under the selected branch ID, never
+    // rebuilt from its parts, so that the result is exactly the transaction the bytes
+    // encode. Versions from v5 onward keep the branch ID they commit to, whatever the
+    // selected one.
+    let nonzero = |height: &BlockHeight| *height > BlockHeight::from(0);
+    let height = match block_height.or_else(|| expiry_height.filter(nonzero)) {
+        Some(height) => height,
+        None => Some(Transaction::read(tx_bytes, BranchId::Sprout)?.expiry_height())
+            .filter(nonzero)
+            .or(fallback_height)
+            .ok_or_else(|| {
+                SqliteClientError::CorruptedData(
+                    "Consensus branch ID not known, cannot parse this transaction until it is mined"
+                        .to_string(),
+                )
+            })?,
+    };
+
+    Transaction::read(tx_bytes, BranchId::for_height(params, height))
+        .map(|t| (height, t))
+        .map_err(SqliteClientError::from)
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 
 /// Looks up a transaction by its [`TxId`].
@@ -3332,6 +4544,7 @@ pub(crate) fn get_transaction<P: Parameters>(
         },
     )
     .optional()?
+<<<<<<< HEAD
     .and_then(|(raw, mined, expiry, created)| {
         raw.map(|bytes| {
             let (height, tx) = parse_tx(params, &bytes, mined, expiry)?;
@@ -3343,6 +4556,12 @@ pub(crate) fn get_transaction<P: Parameters>(
             }
             Ok((height, tx))
         })
+=======
+    .and_then(|(t_opt, b, e)| {
+        t_opt
+            .as_ref()
+            .map(|t| parse_tx(params, t, b, e, chain_tip_height(conn)?))
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     })
     .transpose()
 }
@@ -3502,34 +4721,42 @@ pub(crate) fn mempool_height(
     Ok(chain_tip_height(conn)?.map(|h| TargetHeight::from(h + 1)))
 }
 
+/// Returns the anchor height for a transaction targeting `target_height`.
+///
+/// The anchor is the tree state at the policy depth `target_height - min_confirmations`. It is
+/// identified by the highest checkpoint at or below that depth. Every scanned height within
+/// `PRUNING_DEPTH` of the chain tip is checkpointed, so when the depth lies in that window and
+/// every block up to it has been scanned, that checkpoint is at the depth itself. Returns `None`
+/// when no tree holds such a checkpoint, when the trees disagree on it, or when any block
+/// between it and the policy depth is unscanned.
+/// The wallet then has no anchor; it never substitutes an older tree state, which would reveal
+/// on chain how far behind the tip the wallet was when it spent.
 pub(crate) fn get_anchor_height(
     conn: &rusqlite::Connection,
     target_height: TargetHeight,
     min_confirmations: NonZeroU32,
 ) -> Result<Option<BlockHeight>, SqliteClientError> {
-    let sapling_anchor_height = get_max_checkpointed_height(
-        conn,
-        ShieldedPool::Sapling,
-        target_height,
-        min_confirmations,
-    )?;
+    let policy_depth = target_height.saturating_sub(u32::from(min_confirmations));
 
+    let sapling = max_checkpoint_at_or_below(conn, crate::SAPLING_TABLES_PREFIX, policy_depth)?;
     #[cfg(feature = "orchard")]
-    let orchard_anchor_height = get_max_checkpointed_height(
-        conn,
-        ShieldedPool::Orchard,
-        target_height,
-        min_confirmations,
-    )?;
-
+    let orchard = max_checkpoint_at_or_below(conn, crate::ORCHARD_TABLES_PREFIX, policy_depth)?;
+    #[cfg(feature = "orchard")]
+    let ironwood = max_checkpoint_at_or_below(conn, crate::IRONWOOD_TABLES_PREFIX, policy_depth)?;
     #[cfg(not(feature = "orchard"))]
-    let orchard_anchor_height: Option<BlockHeight> = None;
+    let (orchard, ironwood): (Option<BlockHeight>, Option<BlockHeight>) = (None, None);
 
-    Ok(sapling_anchor_height
-        .zip(orchard_anchor_height)
-        .map(|(s, o)| std::cmp::min(s, o))
-        .or(sapling_anchor_height)
-        .or(orchard_anchor_height))
+    let mut present = [sapling, orchard, ironwood].into_iter().flatten();
+    let Some(anchor_height) = present.next() else {
+        return Ok(None);
+    };
+    if present.any(|h| h != anchor_height) {
+        return Ok(None);
+    }
+
+    let state_reaches_policy_depth =
+        scanning::range_fully_scanned(conn, (anchor_height + 1)..=policy_depth)?;
+    Ok(state_reaches_policy_depth.then_some(anchor_height))
 }
 
 pub(crate) fn get_target_and_anchor_heights(
@@ -3767,6 +4994,19 @@ pub(crate) fn get_tx_height(
     Ok(tx_height.filter(|h| h <= &chain_tip_height))
 }
 
+/// Returns whether the wallet has a record of the transaction `txid`, mined or not, with or without
+/// its raw bytes.
+pub(crate) fn is_transaction_recorded(
+    conn: &rusqlite::Connection,
+    txid: TxId,
+) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM transactions WHERE txid = ?)",
+        [txid.as_ref()],
+        |row| row.get(0),
+    )
+}
+
 /// Returns the block hash for the block at the specified height,
 /// if any.
 pub(crate) fn get_block_hash(
@@ -3799,6 +5039,8 @@ pub(crate) fn get_max_height_hash(
     .optional()
 }
 
+/// Returns the [`TxRef`] of the stored transaction row, so a caller can attach further
+/// per-transaction facts (e.g. its ZIP 318 classification) in the same database transaction.
 pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     #[cfg(feature = "orchard")]
@@ -3806,6 +5048,7 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
     params: &P,
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
     sent_tx: &SentTransaction<AccountUuid>,
+<<<<<<< HEAD
 ) -> Result<(), SqliteClientError> {
     let pq_inputs = sent_tx.tx().pq_parts().map_or(&[][..], |pq| pq.inputs());
     let legacy = sent_tx.tx().transparent_bundle();
@@ -3826,6 +5069,9 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
             )?;
         }
     }
+=======
+) -> Result<TxRef, SqliteClientError> {
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     let tx_ref = put_tx_data(
         conn,
         sent_tx.tx(),
@@ -3835,9 +5081,24 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
         sent_tx.target_height().into(),
     )?;
 
+<<<<<<< HEAD
     // The sent-transaction contract supplies original local construction context. Payload
     // ingestion never calls this evidence writer.
     record_transaction_created(conn, sent_tx.tx().txid(), sent_tx.target_height().into())?;
+=======
+    // The wallet created this transaction, so it involves the wallet and its complete data is in
+    // hand: both involvement directions are recorded, as for any other transaction the wallet
+    // stores. An output paying an address of this wallet that no account has derived yet — the
+    // middle hop of a ZIP 320 pair, or an address beyond another account's gap — is recognized
+    // when that address is derived.
+    #[cfg(feature = "transparent-inputs")]
+    transparent::observations::put_observations(
+        conn,
+        params,
+        tx_ref,
+        &transparent_address_observations(sent_tx.tx()),
+    )?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
     let mut detectable_via_scanning = false;
 
@@ -3949,7 +5210,7 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                 // it's not necessary to add them here, and we don't have the note information
                 // needed to do so.
                 #[cfg(feature = "transparent-inputs")]
-                if _pool == &PoolType::Transparent {
+                if matches!(_pool, PoolType::Transparent(_)) {
                     let address = Address::try_from_zcash_address(params, _zaddr.clone())
                         .expect("recipient is an understood Zcash address.");
                     if let Some(taddr) = address.to_transparent_address()
@@ -3979,7 +5240,11 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                             ),
                             sent_tx.target_height().into(),
                             true,
+<<<<<<< HEAD
                             transparent_ledger::ProjectionOrigin::LocalConstruction,
+=======
+                            transparent::GapAdvance::Immediate,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                         )?;
                     }
                 }
@@ -4011,6 +5276,8 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                             tx_ref,
                             Some(sent_tx.target_height().into()),
                             None,
+                            #[cfg(feature = "transparent-inputs")]
+                            gap_limits,
                         )?;
                     }
                     #[cfg(feature = "orchard")]
@@ -4034,6 +5301,8 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                             tx_ref,
                             Some(sent_tx.target_height().into()),
                             None,
+                            #[cfg(feature = "transparent-inputs")]
+                            gap_limits,
                         )?;
                     }
                 }
@@ -4077,7 +5346,11 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                     .expect("can extract a recipient address from an ephemeral address script"),
                     sent_tx.target_height().into(),
                     true,
+<<<<<<< HEAD
                     transparent_ledger::ProjectionOrigin::LocalConstruction,
+=======
+                    transparent::GapAdvance::Immediate,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 )?;
             }
             #[cfg(feature = "transparent-inputs")]
@@ -4104,7 +5377,101 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                     .expect("can extract a recipient address from a transparent recipient_address"),
                     sent_tx.target_height().into(),
                     true,
+<<<<<<< HEAD
                     transparent_ledger::ProjectionOrigin::LocalConstruction,
+=======
+                    transparent::GapAdvance::Immediate,
+                )?;
+            }
+            #[cfg(feature = "transparent-inputs")]
+            Recipient::InternalPq {
+                receiving_account,
+                receiver,
+            } => {
+                let output_index =
+                    u32::try_from(output.output_index()).expect("output index fits into a u32");
+                let coin = sent_tx
+                    .tx()
+                    .transparent_bundle()
+                    .and_then(|bundle| bundle.output(output_index))
+                    .and_then(|output| output.pq())
+                    .ok_or_else(|| {
+                        SqliteClientError::CorruptedData(
+                            "ZIP 333 change metadata has no corresponding PQ output".to_string(),
+                        )
+                    })?;
+                if transparent::pq::receiver_for_index(conn, *receiving_account, PqKeyIndex::ZERO)?
+                    != Some(*receiver)
+                {
+                    return Err(SqliteClientError::CorruptedData(
+                        "ZIP 333 change does not pay the account's first receiver".to_string(),
+                    ));
+                }
+                let outpoint = OutPoint::new(sent_tx.tx().txid().into(), output_index);
+                let change = WalletTransparentOutput::from_pq_parts(
+                    outpoint,
+                    coin.clone(),
+                    *receiver,
+                    None,
+                    Some(*receiving_account),
+                    None,
+                    Some(*sent_tx.funding_account()),
+                )
+                .ok_or_else(|| {
+                    SqliteClientError::CorruptedData(
+                        "ZIP 333 change metadata does not match the output".to_string(),
+                    )
+                })?;
+                transparent::put_transparent_output(
+                    conn,
+                    params,
+                    gap_limits,
+                    &change,
+                    sent_tx.target_height().into(),
+                    true,
+                    transparent::GapAdvance::Immediate,
+                )?;
+            }
+        }
+    }
+
+    // The bundle is authoritative for which transparent outputs pay a PQ receiver and
+    // for their outpoint indices, which follow the legacy outputs.
+    #[cfg(feature = "transparent-inputs")]
+    if let Some(bundle) = sent_tx.tx().transparent_bundle() {
+        let txid = <[u8; 32]>::from(sent_tx.tx().txid());
+        let funding_account = Some(*sent_tx.funding_account());
+        let observation_height = BlockHeight::from(sent_tx.target_height());
+        for (output_index, output) in bundle.outputs_with_index() {
+            let Some(coin) = output.pq() else {
+                continue;
+            };
+            let outpoint = OutPoint::new(txid, output_index);
+            let output = WalletTransparentOutput::from_pq_coin(
+                outpoint,
+                coin.clone(),
+                None,
+                None,
+                None,
+                funding_account,
+            );
+            let stored = transparent::put_transparent_output_if_known(
+                conn,
+                params,
+                gap_limits,
+                &output,
+                observation_height,
+                false,
+                transparent::GapAdvance::Immediate,
+            )?;
+            if stored.is_some() {
+                transparent::queue_transparent_spend_detection(
+                    conn,
+                    params,
+                    output.recipient(),
+                    tx_ref,
+                    output_index,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 )?;
             }
         }
@@ -4118,13 +5485,17 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
         queue_tx_status(conn, sent_tx.tx().txid())?;
     }
 
-    Ok(())
+    Ok(tx_ref)
 }
 
 pub(crate) fn set_transaction_status<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
+<<<<<<< HEAD
     tpir_session: &crate::wallet::transparent_ledger::session::SessionState,
     _params: &P,
+=======
+    params: &P,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     #[cfg(feature = "transparent-inputs")] gap_limits: &GapLimits,
     txid: TxId,
     status: TransactionStatus,
@@ -4147,7 +5518,12 @@ pub(crate) fn set_transaction_status<P: consensus::Parameters>(
             )?;
 
             conn.execute(
+<<<<<<< HEAD
                 &format!("DELETE FROM tx_retrieval_queue
+=======
+                &format!(
+                    "DELETE FROM tx_retrieval_queue
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                  WHERE txid = :txid
                  AND query_type = :status_type
                  AND NOT EXISTS (
@@ -4164,6 +5540,7 @@ pub(crate) fn set_transaction_status<P: consensus::Parameters>(
                         OR (
                             t.expiry_height IS NULL
                             AND t.confirmed_unmined_at_height
+<<<<<<< HEAD
                                 < COALESCE(t.target_height, t.min_observed_height) + :certainty_depth + {expiry_delta}
                         )
                     )
@@ -4172,6 +5549,18 @@ pub(crate) fn set_transaction_status<P: consensus::Parameters>(
                     ":txid": txid.as_ref(),
                     ":status_type": TxQueryType::Status.code(),
                     ":certainty_depth": PRUNING_DEPTH,
+=======
+                                < t.min_observed_height + :pruning_depth + {}
+                        )
+                    )
+                 )",
+                    default_tx_expiry_delta_sql(params, "t.min_observed_height")
+                ),
+                named_params![
+                    ":txid": txid.as_ref(),
+                    ":status_type": TxQueryType::Status.code(),
+                    ":pruning_depth": PRUNING_DEPTH,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
                 ],
             )?;
         }
@@ -4185,6 +5574,23 @@ pub(crate) fn set_transaction_status<P: consensus::Parameters>(
                 txid,
                 height,
             )?;
+<<<<<<< HEAD
+=======
+
+            conn.execute(
+                "UPDATE transactions
+                 SET block = blocks.height
+                 FROM blocks
+                 WHERE txid = :txid
+                 AND blocks.height = :height",
+                sql_args,
+            )?;
+
+            #[cfg(feature = "transparent-inputs")]
+            transparent::update_gap_limits(conn, params, gap_limits, txid, height)?;
+
+            delete_retrieval_queue_entry(conn, txid, TxQueryType::Enhancement)?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         }
     }
 
@@ -4573,15 +5979,15 @@ fn witness_destroying_truncation_error(
 }
 
 /// Reports a [`TreeTruncation::DivergedCheckpoints`] classification for the given pool as
-/// [`SqliteClientError::CorruptedData`].
+/// [`SqliteClientError::DivergedCheckpoints`].
 fn diverged_checkpoints_error(
     pool: ShieldedPool,
     truncation_height: BlockHeight,
 ) -> SqliteClientError {
-    SqliteClientError::CorruptedData(format!(
-        "the {pool:?} note commitment tree retains checkpoints both above and below \
-         height {truncation_height}, but none at that height to truncate to"
-    ))
+    SqliteClientError::DivergedCheckpoints {
+        pool,
+        height: truncation_height,
+    }
 }
 
 /// Returns whether any pool's note commitment tree has a checkpoint above `height`.
@@ -4621,7 +6027,7 @@ fn trees_reach_above(
 /// inexecutable without indicating any inconsistency in the wallet's state; this is
 /// reported as [`SqliteClientError::RequestedRewindInvalid`]. A pool classified as
 /// [`TreeTruncation::DivergedCheckpoints`] is reported as
-/// [`SqliteClientError::CorruptedData`].
+/// [`SqliteClientError::DivergedCheckpoints`].
 pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
@@ -4671,6 +6077,7 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
         named_params![":height": u32::from(truncation_height)],
     )?;
 
+<<<<<<< HEAD
     ironwood_hooks::truncate_before_unmine(conn, truncation_height)?;
 
     // Rescanning re-observes a transaction only through the wallet's shielded spends or outputs in
@@ -4690,6 +6097,30 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
          JOIN transactions stx ON stx.id_tx = s.transaction_id
          WHERE stx.mined_height > :height
          ON CONFLICT (transaction_id, output_index) DO NOTHING",
+=======
+    // An observation that an unmined transaction is absent from the chain at a tip above the
+    // truncation height may describe blocks that the truncation discards. The observation
+    // still holds for the retained blocks, so lower it to the truncation height. The wallet
+    // removes the status request of a transaction once it observes the transaction absent at
+    // or above the expiry height, so restore that request first.
+    conn.execute(
+        "INSERT INTO tx_retrieval_queue (txid, query_type)
+         SELECT txid, :status_type
+         FROM transactions
+         WHERE mined_height IS NULL
+         AND confirmed_unmined_at_height > :height
+         ON CONFLICT (txid, query_type) DO NOTHING",
+        named_params![
+            ":height": u32::from(truncation_height),
+            ":status_type": TxQueryType::Status.code(),
+        ],
+    )?;
+    conn.execute(
+        "UPDATE transactions
+         SET confirmed_unmined_at_height = :height
+         WHERE mined_height IS NULL
+         AND confirmed_unmined_at_height > :height",
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         named_params![":height": u32::from(truncation_height)],
     )?;
 
@@ -4901,6 +6332,7 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
         )?;
     }
 
+<<<<<<< HEAD
     // Candidate recovery evidence must never stay anchored above the rescan floor. Blocks
     // between the floor and a higher retained checkpoint are requeued for rescanning, so they
     // may yet be replaced.
@@ -4910,6 +6342,45 @@ pub(crate) fn truncate_to_height_internal<P: consensus::Parameters>(
     // height actually ACHIEVED. This fork does not carry the pool-migration engine, so there are
     // no migration rows to roll back; the tables still exist, because their schema migrations are
     // kept for database compatibility, but nothing writes them.
+=======
+    // Roll every stored pool migration back with the wallet. A migration's marks and mined heights
+    // are chain-derived exactly as the wallet's own scanned state is, and must not be able to
+    // outlive it: an unsatisfiability mark resting on a rolled-back observation would strand live
+    // value behind evidence that no longer exists, and a transaction still recorded mined above the
+    // truncation would keep its dependents unblocked. The truncation is the only moment at which
+    // either is noticeable, so it is driven here rather than left to the consumer to remember, and
+    // it runs in the same transaction, at the height actually ACHIEVED — which a caller that asked
+    // for a lower one never sees.
+    crate::pool_migration::truncate_to_height(conn, truncation_height)?;
+
+    // A note's settled height asserts that every block after the note's block, through that
+    // height, has been scanned. Blocks above the truncation height are discarded, so a settled
+    // height above it no longer holds. Clear it. `mark_stabilized_notes` sets it again once the
+    // wallet has rescanned the note's witness region.
+    {
+        let clear_stale_settled_heights = |table_prefix: &str| {
+            conn.execute(
+                &format!(
+                    "UPDATE {table_prefix}_received_notes
+                     SET witness_settled_height = NULL
+                     WHERE witness_settled_height > :truncation_height"
+                ),
+                named_params![":truncation_height": u32::from(truncation_height)],
+            )
+        };
+        // The tables of every pool exist whatever features are enabled, so clear all of them.
+        clear_stale_settled_heights(crate::SAPLING_TABLES_PREFIX)?;
+        clear_stale_settled_heights(crate::ORCHARD_TABLES_PREFIX)?;
+        clear_stale_settled_heights(crate::IRONWOOD_TABLES_PREFIX)?;
+    }
+
+    // After truncation the chain-tip pruning window may contain ranges whose priority is
+    // no longer `Scanned`. Give the window `Anchor` priority so that re-establishing
+    // a usable anchor takes precedence over normal forward sync. If the window is fully
+    // `Scanned` already (e.g. the truncation didn't actually mutate any blocks), the
+    // dominance rule preserves those ranges and this is effectively a no-op.
+    scanning::mark_anchor_priority_window(conn)?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
     Ok(truncation_height)
 }
@@ -5201,12 +6672,21 @@ fn has_ordinary_checkpoint_below(
 /// empty *and* every account in the wallet has a birthday greater than
 /// `chain_state.block_height() + 1`. Returns `Err(RewindError::DataSource(_))` with a
 /// `CorruptedData` payload if `reset_account_birthdays` contains any account UUID that is not
+<<<<<<< HEAD
 /// present in the wallet, or if a pool's note commitment tree retains ordinary checkpoints that
 /// straddle the truncation height without one at it (see [`plan_tree_truncation`]); and with
 /// a `RequestedRewindInvalid` payload if discarding a pool tree's scanned state would destroy
 /// witness data for notes below the rewind target that the requeued rescan would not
 /// re-create — a valid wallet state from which the requested rewind simply cannot be
 /// executed.
+=======
+/// present in the wallet; with a `DivergedCheckpoints` payload if a pool's note commitment
+/// tree retains checkpoints that straddle the truncation height without one at it (see
+/// [`plan_tree_truncation`]); and with a `RequestedRewindInvalid` payload if discarding a pool
+/// tree's scanned state would destroy witness data for notes below the rewind target that the
+/// requeued rescan would not re-create — a valid wallet state from which the requested rewind
+/// simply cannot be executed.
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
@@ -5265,6 +6745,13 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
     // pruning window.
     let chain_tip = chain_tip_height(conn).map_err(|e| RewindError::DataSource(e.into()))?;
 
+    // The rewind rewrites the scan queue above its target height to `Historic`. Advance each
+    // note's settled height through the scanned blocks first. Truncation preserves the note
+    // commitment trees at and below the truncation height, so a settled height at or below it
+    // stays valid, and the note does not wait for a rescan of blocks the wallet has already
+    // scanned. Truncation then clears any settled height above the truncation height.
+    scanning::mark_stabilized_notes(conn).map_err(RewindError::DataSource)?;
+
     // Truncate wallet data above the pruning floor only when the target is below the wallet's
     // max scanned height; if the target is at or above the max scanned height, the wallet has
     // not yet scanned past the rewind point and there is nothing above it to remove.
@@ -5273,6 +6760,7 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
         .map(|m| m.block_height())
         && target_height < max_scanned_height
     {
+<<<<<<< HEAD
         // Compute the floor height of the pruning window from the wallet's view of the chain
         // tip. A rewind lowers `MAX(blocks.height)` but preserves the chain tip, so a floor
         // taken from the former would drop by up to `PRUNING_DEPTH - 1` blocks with every
@@ -5282,6 +6770,15 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
         let window_top = chain_tip.map_or(max_scanned_height, |tip| tip.max(max_scanned_height));
         let pruning_floor = window_top.saturating_sub(PRUNING_DEPTH - 1);
         let truncation_target = target_height.max(pruning_floor);
+=======
+        // The lowest height in the chain-tip pruning window; truncation must not
+        // go below this, because the shardtree retains checkpoints only for the
+        // window. `scanning::pruning_floor` returns the highest height *outside*
+        // the window (heights strictly greater are inside), so the inclusive
+        // lower bound of the window is `pruning_floor + 1`.
+        let lowest_window_checkpoint = scanning::pruning_floor(max_scanned_height) + 1;
+        let truncation_target = target_height.max(lowest_window_checkpoint);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         // Determine the height to which the note commitment trees can actually be truncated:
         // the deepest checkpoint at or above `truncation_target`, retained by any pool, that no
@@ -5304,6 +6801,7 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
             rewind_truncation_height(conn, pool_table_prefixes, truncation_target, target_height)
                 .map_err(RewindError::DataSource)?;
 
+<<<<<<< HEAD
         // When no pool retains a checkpoint at or above `truncation_target`, no tree holds
         // state above it: scanning checkpoints every block that appends a note commitment,
         // and checkpoint pruning removes the oldest first. Truncating at the target then
@@ -5313,6 +6811,9 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
         // that height, which is the normal state of a wallet whose last shielded activity
         // lies inside the pruning window.
         let truncation_height = window_floor.unwrap_or(truncation_target);
+=======
+        let truncation_height = window_floor.unwrap_or(lowest_window_checkpoint);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         // Use `truncate_to_height_internal` to perform full truncation of data within the
         // pruning window. Blocks above `target_height` are re-scanned by the `Historic`
@@ -5332,11 +6833,42 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
         pq_transparent::invalidate_above(conn, target_height).map_err(RewindError::DataSource)?;
     }
 
+<<<<<<< HEAD
     // Even an unscanned suffix can contain a transaction on the replacement branch.
     // The rescan floor, not the retained tree checkpoint, bounds that possibility.
     lower_creation_evidence(conn, target_height).map_err(RewindError::DataSource)?;
     transaction_reconfirmation::reset_validation_after_rewind(conn, target_height)
         .map_err(RewindError::DataSource)?;
+=======
+    let new_sapling_tree_size: u64 = chain_state.final_sapling_tree().tree_size();
+    #[cfg(feature = "orchard")]
+    let new_orchard_tree_size = Some(chain_state.final_orchard_tree().tree_size());
+    #[cfg(not(feature = "orchard"))]
+    let new_orchard_tree_size: Option<u64> = None;
+    #[cfg(feature = "orchard")]
+    let new_ironwood_tree_size = Some(chain_state.final_ironwood_tree().tree_size());
+    #[cfg(not(feature = "orchard"))]
+    let new_ironwood_tree_size: Option<u64> = None;
+
+    for uuid in &reset_account_birthdays {
+        conn.execute(
+            "UPDATE accounts
+             SET birthday_height = :new_birthday,
+                 birthday_sapling_tree_size = :new_sapling_tree_size,
+                 birthday_orchard_tree_size = :new_orchard_tree_size,
+                 birthday_ironwood_tree_size = :new_ironwood_tree_size
+             WHERE uuid = :uuid AND birthday_height > :new_birthday",
+            named_params![
+                ":new_birthday": u32::from(new_birthday),
+                ":new_sapling_tree_size": new_sapling_tree_size,
+                ":new_orchard_tree_size": new_orchard_tree_size,
+                ":new_ironwood_tree_size": new_ironwood_tree_size,
+                ":uuid": uuid.0,
+            ],
+        )
+        .map_err(|e| RewindError::DataSource(e.into()))?;
+    }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
     // Overwrite the scan-queue range above the rewind target with a `Historic` rescan range,
     // forcing re-scan of any blocks that previously appeared above the target. This both
@@ -5345,12 +6877,16 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
     // `(target_height, truncation_height]` window that survived a deep rewind, so the sync
     // loop will re-scan them. With `force_rescans = true` the only entries this preserves are
     // those whose priority would dominate `Historic` even under a forced rescan
-    // (`ChainTip`, `OpenAdjacent`, `FoundNote`, `Verify`); `Ignored` is the lowest priority
-    // and cannot overwrite anything.
-    if let Some(t) = chain_tip
-        && target_height < t
+    // (`ChainTip`, `OpenAdjacent`, `FoundNote`, `Anchor`, `Verify`); `Ignored` is the lowest
+    // priority and cannot overwrite anything. This runs after the birthday update above,
+    // because `mark_anchor_priority_window` reads the updated birthday.
+    if let Some(chain_tip) = chain_tip
+        && target_height < chain_tip
     {
-        let rescan_range = (target_height + 1)..(t + 1);
+        // PQ history can run ahead of the scanned blocks. Invalidate it even when no
+        // scanned blocks were truncated.
+        truncate_pq_history_to(conn, target_height).map_err(RewindError::DataSource)?;
+        let rescan_range = new_birthday..(chain_tip + 1);
         replace_queue_entries::<SqliteClientError>(
             conn,
             &rescan_range,
@@ -5361,8 +6897,14 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
             true,
         )
         .map_err(RewindError::DataSource)?;
+
+        // Give the chain-tip pruning window `Anchor` priority again. The Historic
+        // rewrite above downgrades the window's previously-Scanned ranges; the new priority makes
+        // the window scan ahead of the rest of the rewritten range.
+        scanning::mark_anchor_priority_window(conn).map_err(RewindError::DataSource)?;
     }
 
+<<<<<<< HEAD
     let new_sapling_tree_size: u64 = chain_state.final_sapling_tree().tree_size();
     #[cfg(feature = "orchard")]
     let new_orchard_tree_size = Some(chain_state.final_orchard_tree().tree_size());
@@ -5393,7 +6935,21 @@ pub(crate) fn rewind_to_chain_state<P: consensus::Parameters>(
                 .map_err(RewindError::DataSource)?;
         }
     }
+=======
+    Ok(())
+}
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
+/// Invalidates PQ receiver history progress above the retained block height.
+pub(crate) fn truncate_pq_history_to(
+    conn: &rusqlite::Transaction,
+    height: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let end = height + 1;
+    conn.execute(
+        "UPDATE addresses SET pq_history_end = :end WHERE pq_history_end > :end",
+        named_params![":end": u32::from(end)],
+    )?;
     Ok(())
 }
 
@@ -5421,13 +6977,14 @@ pub(crate) fn trim_scan_queue_to(
     Ok(())
 }
 
-/// Returns a vector with the IDs of all accounts known to this wallet.
+/// Returns a vector with the IDs of all accounts known to this wallet, in the order in which the
+/// accounts were created.
 ///
 /// Note that this is called from db migration code.
 pub(crate) fn get_account_ids(
     conn: &rusqlite::Connection,
 ) -> Result<Vec<AccountUuid>, rusqlite::Error> {
-    let mut stmt = conn.prepare("SELECT uuid FROM accounts")?;
+    let mut stmt = conn.prepare("SELECT uuid FROM accounts ORDER BY id")?;
     let mut rows = stmt.query([])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
@@ -5437,7 +6994,31 @@ pub(crate) fn get_account_ids(
     Ok(result)
 }
 
-/// Inserts information about a scanned block into the database.
+/// Returns the hash of the block that the database holds at `block_height`, if any.
+pub(crate) fn stored_block_hash(
+    conn: &rusqlite::Connection,
+    block_height: BlockHeight,
+) -> Result<Option<BlockHash>, SqliteClientError> {
+    conn.query_row(
+        "SELECT hash FROM blocks WHERE height = ?",
+        [u32::from(block_height)],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()?
+    .map(|bytes| {
+        BlockHash::try_from_slice(&bytes).ok_or_else(|| {
+            SqliteClientError::CorruptedData(format!(
+                "Invalid block hash at height {}",
+                u32::from(block_height)
+            ))
+        })
+    })
+    .transpose()
+}
+
+/// Inserts information about a scanned block into the database, replacing any information
+/// stored for a block at the same height. The caller checks first that a block stored at
+/// `block_height` has the hash `block_hash`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_block(
     conn: &rusqlite::Transaction<'_>,
@@ -5451,6 +7032,7 @@ pub(crate) fn put_block(
     #[cfg(feature = "orchard")] ironwood_commitment_tree_size: u32,
     #[cfg(feature = "orchard")] ironwood_action_count: u32,
 ) -> Result<(), SqliteClientError> {
+<<<<<<< HEAD
     let block_hash_data = conn
         .prepare_cached("SELECT hash FROM blocks WHERE height = ?")?
         .query_row([u32::from(block_height)], |row| row.get::<_, Vec<u8>>(0))
@@ -5470,6 +7052,8 @@ pub(crate) fn put_block(
         }
     }
 
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     let mut stmt_upsert_block = conn.prepare_cached(
         "INSERT INTO blocks (
             height,
@@ -5549,11 +7133,14 @@ pub(crate) fn put_block(
     Ok(())
 }
 
-pub(crate) fn get_txs_spending_transparent_outputs_of<P: consensus::Parameters>(
+/// Returns the transactions that spend a transparent output of the transaction `tx_ref`, for
+/// which the fee is unknown and the raw transaction data is stored.
+pub(crate) fn get_unknown_fee_spenders_of<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
     tx_ref: TxRef,
 ) -> Result<Vec<(TxRef, Transaction)>, SqliteClientError> {
+<<<<<<< HEAD
     // For each transaction that spends a transparent output of this transaction and does not
     // already have a known fee value.
     //
@@ -5590,8 +7177,22 @@ pub(crate) fn get_txs_spending_transparent_outputs_of<P: consensus::Parameters>(
              WHERE tsm.prevout_txid = spent.txid
          ) spenders ON spenders.spender = t.id_tx
          WHERE t.fee IS NULL
+=======
+    let mut spending_txs_stmt = conn.prepare(
+        "SELECT DISTINCT t.id_tx, t.raw, t.mined_height, t.expiry_height
+         FROM transactions t
+         -- find transactions that spend transparent outputs of the decrypted tx
+         JOIN transparent_received_output_spends ts
+            ON ts.transaction_id = t.id_tx
+         JOIN transparent_received_outputs tro
+            ON tro.id = ts.transparent_received_output_id
+         WHERE tro.transaction_id = :transaction_id
+         AND t.fee IS NULL
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
          AND t.raw IS NOT NULL",
     )?;
+
+    let chain_tip = chain_tip_height(conn)?;
 
     spending_txs_stmt
         .query_and_then(named_params![":transaction_id": tx_ref.0], |row| {
@@ -5605,6 +7206,7 @@ pub(crate) fn get_txs_spending_transparent_outputs_of<P: consensus::Parameters>(
                 &tx_bytes,
                 block.map(BlockHeight::from),
                 expiry.map(BlockHeight::from),
+                chain_tip,
             )?;
 
             Ok((spending_tx_ref, spending_tx))
@@ -5697,7 +7299,7 @@ pub(crate) fn select_receiving_address<P: consensus::Parameters>(
                  FROM addresses
                  WHERE cached_transparent_receiver_address = :taddr",
                 named_params! {
-                    ":taddr": Address::Transparent(*taddr).encode(_params)
+                    ":taddr": taddr.encode(_params)
                 },
                 |row| row.get::<_, String>(0),
             )
@@ -5761,9 +7363,13 @@ pub(crate) fn put_tx_data(
     let mut raw_tx = vec![];
     tx.write(&mut raw_tx)?;
 
+<<<<<<< HEAD
     // A v7 coinbase transaction has a coinbase bundle and no transparent inputs, so this
     // must not look at the transparent bundle.
     let tx_index = tx.is_coinbase().then_some(0i64);
+=======
+    let tx_index = is_coinbase(tx).then_some(0i64);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
     let tx_params = named_params![
         ":txid": &txid.as_ref()[..],
@@ -5779,6 +7385,7 @@ pub(crate) fn put_tx_data(
     stmt_upsert_tx_data
         .query_row(tx_params, |row| row.get::<_, i64>(0).map(TxRef))
         .map_err(SqliteClientError::from)
+<<<<<<< HEAD
         .and_then(|tx_ref| {
             #[cfg(not(feature = "orchard"))]
             let deferred = ironwood_hooks::defer_receipt_check(conn, tx_ref)?;
@@ -5790,6 +7397,41 @@ pub(crate) fn put_tx_data(
             transparent_ledger::details::clear(conn, tx_ref)?;
             Ok(tx_ref)
         })
+=======
+}
+
+/// Records how a transaction classifies against ZIP 318.
+///
+/// The column defaults to the code for "not classified", so a row this was never called for
+/// reports as unclassified rather than as a decision that the transaction is not a migration
+/// transaction. Rows written before this column existed keep that default, and need the
+/// transaction rescanned before they can be labelled.
+///
+/// `tx_ref` must name an existing row. An `UPDATE` matching nothing is not a SQLite error, so
+/// without the row-count check below this would report success having written nothing, and the
+/// transaction would afterwards read as never classified — indistinguishable from one that was
+/// never a candidate, which is the distinction the "not classified" code exists to preserve.
+pub(crate) fn put_zip318_classification(
+    conn: &rusqlite::Connection,
+    tx_ref: TxRef,
+    classification: zcash_protocol::zip318::Zip318Classification,
+) -> Result<(), SqliteClientError> {
+    let rows_affected = conn.execute(
+        "UPDATE transactions SET zip318_kind = :zip318_kind WHERE id_tx = :id_tx",
+        named_params![
+            ":zip318_kind": classification.to_code(),
+            ":id_tx": tx_ref.0,
+        ],
+    )?;
+    if rows_affected != 1 {
+        return Err(SqliteClientError::CorruptedData(format!(
+            "ZIP 318 classification names transaction {}, which does not exist",
+            tx_ref.0,
+        )));
+    }
+
+    Ok(())
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5814,12 +7456,13 @@ pub(crate) fn queue_transparent_input_retrieval<AccountId>(
     d_tx: &DecryptedTransaction<Transaction, AccountId>,
 ) -> Result<(), SqliteClientError> {
     if let Some(b) = d_tx.tx().transparent_bundle()
-        && !b.is_coinbase()
+        && !is_coinbase(d_tx.tx())
     {
         // queue the transparent inputs for enhancement
         queue_tx_retrieval(
             conn,
-            b.vin.iter().map(|txin| *txin.prevout().txid()),
+            b.prevouts()
+                .map(|prevout| TxId::from_bytes(*prevout.hash())),
             Some(tx_ref),
         )?;
     }
@@ -5894,6 +7537,7 @@ pub(crate) fn queue_tx_status(
     Ok(())
 }
 
+<<<<<<< HEAD
 /// Queues a durable obligation to re-confirm the mined state of every transaction that
 /// compact-block scanning cannot observe, because the wallet has neither a shielded spend nor a
 /// shielded output in it: those mined above `above`, which a truncation is about to un-mine, or,
@@ -5987,6 +7631,38 @@ pub(crate) fn transaction_status_work(
             )
          )", expiry_delta = common::expiry_delta_sql(nu7_activation_height, "COALESCE(t.target_height, t.min_observed_height)")),
         )?;
+=======
+/// Returns the vector of [`TransactionDataRequest`]s that represents the information needed by the
+/// wallet backend in order to be able to present a complete view of wallet history and memo data.
+pub(crate) fn transaction_data_requests<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+) -> Result<Vec<TransactionDataRequest>, SqliteClientError> {
+    let mut tx_retrieval_stmt = conn.prepare_cached(&format!(
+        "SELECT q.txid, q.query_type
+         FROM tx_retrieval_queue q
+         LEFT JOIN transactions t ON t.txid = q.txid
+         WHERE q.query_type = :enhancement_type
+         OR (
+            q.query_type = :status_type
+            AND t.mined_height IS NULL
+            AND (
+                t.confirmed_unmined_at_height IS NULL
+                OR t.expiry_height = 0
+                OR (
+                    t.expiry_height > 0
+                    AND t.confirmed_unmined_at_height < t.expiry_height
+                )
+                OR (
+                    t.expiry_height IS NULL
+                    AND t.confirmed_unmined_at_height
+                        < t.min_observed_height + :pruning_depth + {}
+                )
+            )
+         )",
+        default_tx_expiry_delta_sql(params, "t.min_observed_height")
+    ))?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
         let rows = tx_retrieval_stmt
             .query_and_then(
@@ -6142,9 +7818,13 @@ pub(crate) fn public_enhancement_work(
         stmt.query_and_then(
             named_params![
                 ":enhancement_type": TxQueryType::Enhancement.code(),
+<<<<<<< HEAD
                 ":generation": i64::try_from(current_generation).map_err(|_| {
                     SqliteClientError::CorruptedData("policy_generation does not fit i64".into())
                 })?,
+=======
+                ":pruning_depth": PRUNING_DEPTH
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
             ],
             |row| {
                 row.get(0).map(|txid| {
@@ -6184,8 +7864,7 @@ fn delete_retrieval_queue_entry(
     Ok(())
 }
 
-// A utility function for creation of parameters for use in `insert_sent_output`
-// and `put_sent_output`
+// A utility function for creation of parameters for use in `put_sent_output`
 fn recipient_params<P: consensus::Parameters>(
     conn: &Connection,
     _params: &P,
@@ -6215,7 +7894,7 @@ fn recipient_params<P: consensus::Parameters>(
                 from_account_id,
                 Some(ephemeral_address.encode(_params)),
                 Some(to_account),
-                PoolType::TRANSPARENT,
+                PoolType::LEGACY_TRANSPARENT,
             ))
         }
         #[cfg(feature = "transparent-inputs")]
@@ -6228,7 +7907,21 @@ fn recipient_params<P: consensus::Parameters>(
                 from_account_id,
                 Some(recipient_address.encode(_params)),
                 Some(to_account),
-                PoolType::TRANSPARENT,
+                PoolType::LEGACY_TRANSPARENT,
+            ))
+        }
+        #[cfg(feature = "transparent-inputs")]
+        Recipient::InternalPq {
+            receiving_account,
+            receiver,
+        } => {
+            let to_account = get_account_ref(conn, *receiving_account)?;
+            let address = Address::from(TransparentReceiver::from(*receiver)).encode(_params);
+            Ok((
+                from_account_id,
+                Some(address),
+                Some(to_account),
+                PoolType::ZIP273_TRANSPARENT,
             ))
         }
         Recipient::InternalShielded {
@@ -6286,6 +7979,10 @@ fn flag_previously_received_change(
 }
 
 /// Records information about a transaction output that your wallet created.
+///
+/// Upserting, via [`put_sent_output`]: re-storing a transaction the wallet already recorded —
+/// a flow that obtains a transaction's bytes, dies before submitting them, and is handed the
+/// same transaction again — overwrites that output's row instead of failing on it.
 pub(crate) fn insert_sent_output<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
@@ -6293,32 +7990,16 @@ pub(crate) fn insert_sent_output<P: consensus::Parameters>(
     from_account_uuid: AccountUuid,
     output: &SentTransactionOutput<AccountUuid>,
 ) -> Result<(), SqliteClientError> {
-    let mut stmt_insert_sent_output = conn.prepare_cached(
-        "INSERT INTO sent_notes (
-            transaction_id, output_pool, output_index, from_account_id,
-            to_address, to_account_id, value, memo)
-         VALUES (
-            :transaction_id, :output_pool, :output_index, :from_account_id,
-            :to_address, :to_account_id, :value, :memo)",
-    )?;
-
-    let (from_account_id, to_address, to_account_id, pool_type) =
-        recipient_params(conn, params, from_account_uuid, output.recipient())?;
-    let sql_args = named_params![
-        ":transaction_id": tx_ref.0,
-        ":output_pool": &pool_code(pool_type),
-        ":output_index": &i64::try_from(output.output_index()).unwrap(),
-        ":from_account_id": from_account_id.0,
-        ":to_address": &to_address,
-        ":to_account_id": to_account_id.map(|a| a.0),
-        ":value": &i64::from(ZatBalance::from(output.value())),
-        ":memo": memo_repr(output.memo())
-    ];
-
-    stmt_insert_sent_output.execute(sql_args)?;
-    flag_previously_received_change(conn, tx_ref)?;
-
-    Ok(())
+    put_sent_output(
+        conn,
+        params,
+        from_account_uuid,
+        tx_ref,
+        output.output_index(),
+        output.recipient(),
+        output.value(),
+        output.memo(),
+    )
 }
 
 /// Records information about a transaction output that your wallet created, from the constituent
@@ -6330,6 +8011,9 @@ pub(crate) fn insert_sent_output<P: consensus::Parameters>(
 ///   the transaction.
 /// - If `recipient` is a transparent address, `output_index` is an index into the transparent
 ///   outputs of the transaction.
+/// - If the output pays a post-quantum P2SH receiver, `output_index` is its index in the
+///   transaction's transparent outpoint numbering, which counts the legacy transparent outputs
+///   first and then the post-quantum outputs.
 /// - If `recipient` is an internal account, `output_index` is an index into the outputs of
 ///   the transaction in the transaction bundle corresponding to the recipient pool.
 #[allow(clippy::too_many_arguments)]
@@ -6414,16 +8098,17 @@ fn upsert_sent_output(
     Ok(())
 }
 
-/// Inserts the given entries into the nullifier map.
+/// Records the transaction locator `(block_height, tx_index)` for `txid`, so that a spend map
+/// keyed by locator can reference the transaction without a `transactions` row.
 ///
-/// Returns an error if the new entries conflict with existing ones. This indicates either
-/// corrupted data, or that a reorg has occurred and the caller needs to repair the wallet
-/// state with [`truncate_to_height`].
-pub(crate) fn insert_nullifier_map<N: AsRef<[u8]>>(
+/// Returns an error if the locator conflicts with one already recorded. This indicates either
+/// corrupted data, or that a reorg has occurred and the caller needs to repair the wallet state
+/// with [`truncate_to_height`].
+fn ensure_tx_locator(
     conn: &rusqlite::Transaction<'_>,
     block_height: BlockHeight,
-    spend_pool: ShieldedPool,
-    new_entries: &[(TxIndex, TxId, Vec<N>)],
+    tx_index: TxIndex,
+    txid: TxId,
 ) -> Result<(), SqliteClientError> {
     let mut stmt_select_tx_locators = conn.prepare_cached(
         "SELECT block_height, tx_index, txid
@@ -6435,6 +8120,71 @@ pub(crate) fn insert_nullifier_map<N: AsRef<[u8]>>(
         (block_height, tx_index, txid)
         VALUES (:block_height, :tx_index, :txid)",
     )?;
+
+    let tx_args = named_params![
+        ":block_height": u32::from(block_height),
+        ":tx_index": u16::from(tx_index),
+        ":txid": txid.as_ref(),
+    ];
+
+    // We cannot use an upsert here, because the spend maps use the tx locator as their
+    // foreign key instead of `txid` for database size efficiency. If an insert into
+    // `tx_locator_map` were to conflict, we would need the resulting update to cascade into
+    // those maps as either:
+    // - an update (if a transaction moved within a block), or
+    // - a deletion (if the locator now points to a different transaction).
+    //
+    // `ON UPDATE` has `CASCADE` to always update, but has no deletion option. So we
+    // instead set `ON UPDATE RESTRICT` on the foreign key relation, and require the
+    // caller to manually rewind the database in this situation.
+    let locator = stmt_select_tx_locators
+        .query_map(tx_args, |row| {
+            Ok((
+                BlockHeight::from_u32(row.get(0)?),
+                TxIndex::from(row.get::<_, u16>(1)?),
+                TxId::from_bytes(row.get(2)?),
+            ))
+        })?
+        .try_fold(None, |acc, row| -> Result<_, SqliteClientError> {
+            match (acc, row?) {
+                (None, rhs) => Ok(Some(Some(rhs))),
+                // If there was more than one row, then due to the uniqueness
+                // constraints on the `tx_locator_map` table, all of the rows conflict
+                // with the locator being inserted.
+                (Some(_), _) => Ok(Some(None)),
+            }
+        })?;
+
+    match locator {
+        // If the locator in the table matches the one being inserted, do nothing.
+        Some(Some(loc)) if loc == (block_height, tx_index, txid) => Ok(()),
+        // If the locator being inserted would conflict, report it.
+        Some(_) => Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            Some(
+                "UNIQUE constraint failed: tx_locator_map.block_height, tx_locator_map.tx_index"
+                    .into(),
+            ),
+        ))),
+        // If the locator doesn't exist, insert it.
+        None => stmt_insert_tx_locator
+            .execute(tx_args)
+            .map(|_| ())
+            .map_err(SqliteClientError::from),
+    }
+}
+
+/// Inserts the given entries into the nullifier map.
+///
+/// Returns an error if the new entries conflict with existing ones. This indicates either
+/// corrupted data, or that a reorg has occurred and the caller needs to repair the wallet
+/// state with [`truncate_to_height`].
+pub(crate) fn insert_nullifier_map<N: AsRef<[u8]>>(
+    conn: &rusqlite::Transaction<'_>,
+    block_height: BlockHeight,
+    spend_pool: ShieldedPool,
+    new_entries: &[(TxIndex, TxId, Vec<N>)],
+) -> Result<(), SqliteClientError> {
     let mut stmt_insert_nullifier_mapping = conn.prepare_cached(
         "INSERT INTO nullifier_map
         (spend_pool, nf, block_height, tx_index)
@@ -6445,51 +8195,7 @@ pub(crate) fn insert_nullifier_map<N: AsRef<[u8]>>(
     )?;
 
     for (tx_index, txid, nullifiers) in new_entries {
-        let tx_args = named_params![
-            ":block_height": u32::from(block_height),
-            ":tx_index": u16::from(*tx_index),
-            ":txid": txid.as_ref(),
-        ];
-
-        // We cannot use an upsert here, because we use the tx locator as the foreign key
-        // in `nullifier_map` instead of `txid` for database size efficiency. If an insert
-        // into `tx_locator_map` were to conflict, we would need the resulting update to
-        // cascade into `nullifier_map` as either:
-        // - an update (if a transaction moved within a block), or
-        // - a deletion (if the locator now points to a different transaction).
-        //
-        // `ON UPDATE` has `CASCADE` to always update, but has no deletion option. So we
-        // instead set `ON UPDATE RESTRICT` on the foreign key relation, and require the
-        // caller to manually rewind the database in this situation.
-        let locator = stmt_select_tx_locators
-            .query_map(tx_args, |row| {
-                Ok((
-                    BlockHeight::from_u32(row.get(0)?),
-                    TxIndex::from(row.get::<_, u16>(1)?),
-                    TxId::from_bytes(row.get(2)?),
-                ))
-            })?
-            .try_fold(None, |acc, row| -> Result<_, SqliteClientError> {
-                match (acc, row?) {
-                    (None, rhs) => Ok(Some(Some(rhs))),
-                    // If there was more than one row, then due to the uniqueness
-                    // constraints on the `tx_locator_map` table, all of the rows conflict
-                    // with the locator being inserted.
-                    (Some(_), _) => Ok(Some(None)),
-                }
-            })?;
-
-        match locator {
-            // If the locator in the table matches the one being inserted, do nothing.
-            Some(Some(loc)) if loc == (block_height, *tx_index, *txid) => (),
-            // If the locator being inserted would conflict, report it.
-            Some(_) => Err(SqliteClientError::DbError(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
-                Some("UNIQUE constraint failed: tx_locator_map.block_height, tx_locator_map.tx_index".into()),
-            )))?,
-            // If the locator doesn't exist, insert it.
-            None => stmt_insert_tx_locator.execute(tx_args).map(|_| ())?,
-        }
+        ensure_tx_locator(conn, block_height, *tx_index, *txid)?;
 
         for nf in nullifiers {
             // Here it is okay to use an upsert, because per above we've confirmed that
@@ -6507,9 +8213,118 @@ pub(crate) fn insert_nullifier_map<N: AsRef<[u8]>>(
     Ok(())
 }
 
+/// Inserts the given entries into the transparent spend locator map.
+///
+/// Each entry records that the transaction at the given locator spends the listed outpoints, so
+/// that the spend can be recognized if the wallet later discovers that it holds one of the
+/// outputs. This is the transparent counterpart of [`insert_nullifier_map`].
+///
+/// Returns an error if the new entries conflict with existing ones. This indicates either
+/// corrupted data, or that a reorg has occurred and the caller needs to repair the wallet
+/// state with [`truncate_to_height`].
+#[cfg(feature = "transparent-inputs")]
+pub(crate) fn insert_transparent_spend_locator_map(
+    conn: &rusqlite::Transaction<'_>,
+    block_height: BlockHeight,
+    new_entries: &[(TxIndex, TxId, Vec<OutPoint>)],
+) -> Result<(), SqliteClientError> {
+    let mut stmt_insert_spend_mapping = conn.prepare_cached(
+        "INSERT INTO transparent_spend_locator_map
+        (prevout_txid, prevout_output_index, block_height, tx_index)
+        VALUES (:prevout_txid, :prevout_output_index, :block_height, :tx_index)
+        ON CONFLICT (prevout_txid, prevout_output_index) DO UPDATE
+        SET block_height = :block_height,
+            tx_index = :tx_index",
+    )?;
+
+    for (tx_index, txid, prevouts) in new_entries {
+        if prevouts.is_empty() {
+            continue;
+        }
+
+        ensure_tx_locator(conn, block_height, *tx_index, *txid)?;
+
+        for prevout in prevouts {
+            // As in `insert_nullifier_map`, an upsert is safe here because the locator has been
+            // confirmed to point at the same transaction.
+            stmt_insert_spend_mapping.execute(named_params![
+                ":prevout_txid": prevout.hash(),
+                ":prevout_output_index": prevout.n(),
+                ":block_height": u32::from(block_height),
+                ":tx_index": u16::from(*tx_index),
+            ])?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns the row of the `transactions` table corresponding to the transaction that spends the
+/// given outpoint, if one was observed while scanning before the wallet knew it held the output.
+///
+/// This is the transparent counterpart of [`find_or_create_spending_tx_for_nullifier`]. As
+/// there, the `transactions` row is created lazily: the spending transaction is recorded in
+/// the map by locator alone, and only becomes a transaction the wallet stores once one of its
+/// inputs is found to spend a wallet output.
+#[cfg(feature = "transparent-inputs")]
+pub(crate) fn find_or_create_spending_tx_for_outpoint(
+    conn: &rusqlite::Transaction<'_>,
+    outpoint: &OutPoint,
+) -> Result<Option<TxRef>, SqliteClientError> {
+    let locator = conn
+        .query_row(
+            "SELECT block_height, tx_index, txid
+            FROM transparent_spend_locator_map
+            LEFT JOIN tx_locator_map USING (block_height, tx_index)
+            WHERE prevout_txid = :prevout_txid
+            AND prevout_output_index = :prevout_output_index",
+            named_params![
+                ":prevout_txid": outpoint.hash(),
+                ":prevout_output_index": outpoint.n(),
+            ],
+            |row| {
+                Ok((
+                    BlockHeight::from_u32(row.get(0)?),
+                    TxIndex::from(row.get::<_, u16>(1)?),
+                    TxId::from_bytes(row.get(2)?),
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((height, index, txid)) = locator else {
+        return Ok(None);
+    };
+
+    put_tx_meta(
+        conn,
+        &WalletTx::new(
+            txid,
+            index,
+            vec![],
+            vec![],
+            #[cfg(feature = "transparent-inputs")]
+            vec![],
+            vec![],
+            vec![],
+            #[cfg(feature = "orchard")]
+            vec![],
+            #[cfg(feature = "orchard")]
+            vec![],
+            #[cfg(feature = "orchard")]
+            vec![],
+            #[cfg(feature = "orchard")]
+            vec![],
+        ),
+        height,
+    )
+    .map(Some)
+}
+
 /// Returns the row of the `transactions` table corresponding to the transaction in which
-/// this nullifier is revealed, if any.
-pub(crate) fn query_nullifier_map<N: AsRef<[u8]>>(
+/// this nullifier is revealed, if any, creating the row if the transaction is so far known
+/// only by its locator.
+pub(crate) fn find_or_create_spending_tx_for_nullifier<N: AsRef<[u8]>>(
     conn: &rusqlite::Transaction<'_>,
     tpir_session: &crate::wallet::transparent_ledger::session::SessionState,
     spend_pool: ShieldedPool,
@@ -6554,6 +8369,9 @@ pub(crate) fn query_nullifier_map<N: AsRef<[u8]>>(
             index,
             vec![],
             vec![],
+            #[cfg(feature = "transparent-inputs")]
+            vec![],
+            vec![],
             vec![],
             #[cfg(feature = "orchard")]
             vec![],
@@ -6569,6 +8387,7 @@ pub(crate) fn query_nullifier_map<N: AsRef<[u8]>>(
     .map(Some)
 }
 
+<<<<<<< HEAD
 /// Deletes from the nullifier map any entries with a locator referencing a block height
 /// lower than the pruning height.
 /// Threshold above which `prune_nullifier_map` defers to `bulk_prune_nullifier_map_truncate`
@@ -6643,6 +8462,14 @@ fn should_bulk_truncate_nullifier_map(
 }
 
 pub(crate) fn prune_nullifier_map(
+=======
+/// Deletes from the nullifier and transparent spend maps any entries with a locator
+/// referencing a block height lower than the pruning height.
+///
+/// Both maps key their entries by a `tx_locator_map` row, so deleting the locators removes
+/// the entries of both by cascade.
+pub(crate) fn prune_spend_maps(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     conn: &rusqlite::Transaction<'_>,
     block_height: BlockHeight,
     defer_bulk: bool,
@@ -6853,13 +8680,25 @@ pub(crate) fn get_block_range(
     .map_err(SqliteClientError::from)
 }
 
+<<<<<<< HEAD
 pub(crate) fn get_received_outputs<P: consensus::Parameters>(
+=======
+/// Returns the outputs of the transaction `txid` that the wallet received, each with the number
+/// of further confirmations that `confirmations_policy` requires before the output can be spent at
+/// `target_height` in a transaction of the kind `spend_purpose`.
+///
+/// A transparent output is treated as sent by the wallet to itself when its transaction spends an
+/// output, in any pool, of the account that received it, as for the transparent selectors.
+pub(crate) fn get_received_outputs(
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     conn: &rusqlite::Connection,
     params: &P,
     txid: TxId,
     target_height: TargetHeight,
     confirmations_policy: ConfirmationsPolicy,
+    spend_purpose: SpendPurpose,
 ) -> Result<Vec<ReceivedTransactionOutput>, SqliteClientError> {
+<<<<<<< HEAD
     let pending_exposures = confirmations::AccountPendingUntrustedExposures::load_all(
         conn,
         params,
@@ -6871,6 +8710,8 @@ pub(crate) fn get_received_outputs<P: consensus::Parameters>(
     let sapling_pool = pool_code(PoolType::SAPLING);
     let orchard_pool = pool_code(PoolType::ORCHARD);
     let ironwood_pool = pool_code(PoolType::IRONWOOD);
+=======
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     let mut stmt_received_outputs = conn.prepare_cached(&format!(
         "SELECT
              vto.output_pool,
@@ -6902,10 +8743,19 @@ pub(crate) fn get_received_outputs<P: consensus::Parameters>(
              vto.value,
              vto.tx_mined_height,
              IFNULL(vto.tx_trust_status, 0) AS tx_trust_status,
+<<<<<<< HEAD
              {shielding_input_cols}
          FROM v_tx_outputs vto
          LEFT OUTER JOIN accounts to_acct
             ON to_acct.uuid = vto.to_account_uuid
+=======
+             ({}) AS sent_by_wallet_to_self,
+             MAX(tt.mined_height) AS max_shielding_input_height,
+             MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
+         FROM v_tx_outputs vto
+         LEFT OUTER JOIN accounts to_account
+            ON to_account.uuid = vto.to_account_uuid
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
          LEFT OUTER JOIN transparent_received_output_spends ros
             ON ros.transaction_id = vto.transaction_id
          LEFT OUTER JOIN transparent_received_outputs tro
@@ -6914,7 +8764,14 @@ pub(crate) fn get_received_outputs<P: consensus::Parameters>(
          LEFT OUTER JOIN transactions tt
             ON tt.id_tx = tro.transaction_id
          WHERE vto.txid = :txid
+<<<<<<< HEAD
          GROUP BY vto.output_pool, vto.output_index"
+=======
+         -- only the outputs that an account of the wallet received
+         AND vto.to_account_uuid IS NOT NULL
+         GROUP BY vto.output_pool, vto.output_index",
+        tx_spends_account_output_condition("vto.transaction_id", "to_account.id"),
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     ))?;
 
     let results = stmt_received_outputs
@@ -6940,17 +8797,25 @@ pub(crate) fn get_received_outputs<P: consensus::Parameters>(
                     .map(KeyScope::decode)
                     .transpose()?;
                 let tx_trusted = row.get::<_, bool>("tx_trust_status")?;
+<<<<<<< HEAD
                 let exposure = receiving_account
                     .map(|account| pending_exposures.for_account(account))
                     .unwrap_or_else(|| pending_exposures.empty());
+=======
+                // `confirmations_until_spendable` reads this fact only for transparent outputs.
+                let sent_by_wallet_to_self = matches!(pool_type, PoolType::Transparent(_))
+                    && row.get::<_, bool>("sent_by_wallet_to_self")?;
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
 
                 let confirmations_until_spendable = confirmations_policy
                     .confirmations_until_spendable_with_exposure(
                         target_height,
+                        spend_purpose,
                         pool_type,
                         key_scope.and_then(|s| zip32::Scope::try_from(s).ok()),
                         mined_height,
                         tx_trusted,
+                        sent_by_wallet_to_self,
                         max_shielding_input_height,
                         tx_shielding_inputs_trusted,
                         exposure,
@@ -6997,7 +8862,7 @@ pub mod testing {
 
         let results = stmt
             .query_and_then::<_, SqliteClientError, _, _>([], |row| {
-                Ok(TransactionSummary::from_parts(
+                let summary = TransactionSummary::from_parts(
                     AccountUuid(row.get("account_uuid")?),
                     TxId::from_bytes(row.get("txid")?),
                     row.get::<_, Option<u32>>("expiry_height")?
@@ -7020,7 +8885,10 @@ pub mod testing {
                     row.get::<_, Option<i64>>("pool_crossing_value")?
                         .map(Zatoshis::from_nonnegative_i64)
                         .transpose()?,
-                ))
+                );
+                let pq_spent = Zatoshis::from_nonnegative_i64(row.get("pq_spent")?)?;
+                let pq_received = Zatoshis::from_nonnegative_i64(row.get("pq_received")?)?;
+                Ok(summary.with_pq_amounts(pq_spent, pq_received))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -7061,10 +8929,19 @@ mod tests {
     };
     use zcash_client_backend::data_api::status::TransactionStatusRead;
 
+    use proptest::{
+        prelude::{ProptestConfig, Strategy, TestCaseError, any},
+        prop_assert, prop_assert_eq, proptest,
+    };
     use rusqlite::{Connection, named_params};
     use sapling::zip32::ExtendedSpendingKey;
-    use secrecy::{ExposeSecret, SecretVec};
+    use secrecy::{ExposeSecret, Secret, SecretVec};
+    use transparent::{
+        address::Script,
+        bundle::{Authorized as TransparentAuthorized, Bundle as TransparentBundle, OutPoint, pq},
+    };
     use uuid::Uuid;
+<<<<<<< HEAD
     #[cfg(feature = "orchard")]
     #[cfg(feature = "orchard")]
     use zcash_client_backend::data_api::enhance_pir::EnhancementMode;
@@ -7077,24 +8954,49 @@ mod tests {
             AddressType, DataStoreFactory, FakeCompactOutput, InitialChainState, TestBuilder,
             TestFvk, TestRng, TestState, pool::ShieldedPoolTester,
             random_frontier_with_prior_subtree_roots, sapling::SaplingPoolTester,
+=======
+    use zcash_client_backend::{
+        data_api::{
+            Account as _, AccountBirthday, AccountSource, TransactionDataRequest,
+            TransactionStatus, WalletRead, WalletTest, WalletWrite,
+            chain::{ChainState, CommitmentTreeRoot},
+            error::RewindError,
+            testing::{
+                AddressType, DataStoreFactory, FakeCompactOutput, InitialChainState, TestBuilder,
+                TestState, pool::ShieldedPoolTester, sapling::SaplingPoolTester,
+                single_output_change_strategy,
+            },
+            wallet::{ConfirmationsPolicy, input_selection::GreedyInputSelector},
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         },
-        wallet::ConfirmationsPolicy,
+        fees::StandardFeeRule,
+        wallet::OvkPolicy,
     };
     use zcash_keys::keys::UnifiedAddressRequest;
-    use zcash_primitives::block::BlockHash;
+    use zcash_primitives::{
+        block::{BlockHash, testing::arb_block_hash},
+        transaction::{Transaction, TransactionData, TxVersion, testing::arb_tx},
+    };
     use zcash_protocol::{
         TxId,
-        consensus::{BlockHeight, NetworkUpgrade, Parameters},
-        value::Zatoshis,
+        consensus::{
+            BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters, testing::arb_branch_id,
+        },
+        local_consensus::LocalNetwork,
+        value::{ZatBalance, Zatoshis},
+        zip315::{BLOSSOM_DEFAULT_TX_EXPIRY_DELTA, Epoch, NU7_DEFAULT_TX_EXPIRY_DELTA},
+        zip318::{Zip318Classification, Zip318TxKind},
     };
+    use zip321::{Payment, TransactionRequest};
 
     use crate::{
-        AccountUuid,
+        AccountUuid, PRUNING_DEPTH,
         error::SqliteClientError,
         testing::{BlockCache, db::TestDbFactory},
     };
 
     use super::{
+<<<<<<< HEAD
         KeyScope, ShieldedPool, TxQueryType, TxRef, account_birthday,
         flag_previously_received_change, min_shared_checkpoint_height, queue_tx_retrieval,
         rewind_truncation_height, select_truncation_height,
@@ -7109,6 +9011,32 @@ mod tests {
         incrementalmerkletree::Hashable as _,
         shardtree::error::ShardTreeError,
         zcash_client_backend::data_api::{WalletCommitmentTrees, testing::IronwoodFvk},
+=======
+        KeyScope, ShieldedPool, TxQueryType, TxRef, account_birthday, chain_tip_height,
+        flag_previously_received_change, get_transaction, get_unknown_fee_spenders_of,
+        min_shared_checkpoint_height, parse_tx, put_zip318_classification, queue_tx_retrieval,
+        select_truncation_height,
+    };
+
+    use incrementalmerkletree::frontier::Frontier;
+
+    use crate::testing::db::TestDb;
+
+    #[cfg(feature = "orchard")]
+    use {
+        super::common::{TableConstants, table_constants},
+        ::orchard::tree::MerkleHashOrchard,
+        incrementalmerkletree::Hashable as _,
+        proptest::{strategy::ValueTree, test_runner::TestRunner},
+        rand_chacha::ChaChaRng,
+        rand_core::SeedableRng,
+        shardtree::error::ShardTreeError,
+        zcash_client_backend::data_api::{
+            ORCHARD_SHARD_HEIGHT, Progress, Ratio, WalletCommitmentTrees,
+            testing::{IronwoodFvk, ironwood_active_network, orchard::OrchardPoolTester},
+        },
+        zcash_primitives::transaction::components::orchard::testing::arb_ironwood_bundle_for_version,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     };
 
     fn random_sapling_frontier<const DEPTH: u8>(
@@ -7379,6 +9307,225 @@ mod tests {
     }
 
     #[test]
+    fn wallet_snapshot_matches_summary_on_empty_wallet() {
+        let st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        assert_eq!(
+            st.wallet()
+                .db()
+                .get_wallet_snapshot(ConfirmationsPolicy::MIN)
+                .unwrap(),
+            None
+        );
+        assert_eq!(st.get_wallet_summary(ConfirmationsPolicy::MIN), None);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn wallet_snapshot_matches_summary_after_scan() {
+        use zcash_client_backend::data_api::testing::{
+            pool::ShieldedPoolTester, sapling::SaplingPoolTester,
+        };
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let dfvk = SaplingPoolTester::test_account_fvk(&st);
+        let value = Zatoshis::const_from_u64(10_000);
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, value);
+        st.scan_cached_blocks(h, 1);
+
+        // A scanned wallet always has tip + birthday, so the snapshot must be
+        // present even when LocalNetwork progress accounting still returns None.
+        let snapshot = st
+            .wallet()
+            .db()
+            .get_wallet_snapshot(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .expect("scanned wallet must have a snapshot");
+        assert_eq!(snapshot.account_balances().len(), 1);
+
+        if let Some(summary) = st
+            .wallet()
+            .get_wallet_summary(ConfirmationsPolicy::MIN)
+            .unwrap()
+        {
+            assert_eq!(snapshot.account_balances(), summary.account_balances());
+            assert_eq!(snapshot.chain_tip_height(), summary.chain_tip_height());
+            assert_eq!(
+                snapshot.fully_scanned_height(),
+                summary.fully_scanned_height()
+            );
+            assert_eq!(
+                snapshot.next_sapling_subtree_index(),
+                summary.next_sapling_subtree_index()
+            );
+            assert_eq!(
+                snapshot.next_orchard_subtree_index(),
+                summary.next_orchard_subtree_index()
+            );
+            assert_eq!(
+                snapshot.next_ironwood_subtree_index(),
+                summary.next_ironwood_subtree_index()
+            );
+            assert_eq!(snapshot.is_synced(), summary.is_synced());
+            assert_eq!(
+                snapshot.clone().into_wallet_summary(summary.progress()),
+                summary
+            );
+        }
+
+        // Multi-account: both paths must report every account's balance map.
+        let seed = SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+        let birthday = st.test_account().unwrap().birthday().clone();
+        st.wallet_mut()
+            .create_account("", &seed, &birthday, None)
+            .unwrap();
+
+        // Fixed progress estimator: proves the snapshot path produces a full
+        // summary even when real progress accounting would return None.
+        struct FixedProgress;
+        impl super::ProgressEstimator for FixedProgress {
+            fn sapling_scan_progress<P: zcash_protocol::consensus::Parameters>(
+                &self,
+                _: &rusqlite::Connection,
+                _: &P,
+                _: BlockHeight,
+                _: Option<BlockHeight>,
+                _: BlockHeight,
+            ) -> Result<Option<zcash_client_backend::data_api::Progress>, SqliteClientError>
+            {
+                Ok(Some(zcash_client_backend::data_api::Progress::new(
+                    zcash_client_backend::data_api::Ratio::new(1, 1),
+                    None,
+                )))
+            }
+
+            fn orchard_scan_progress<P: zcash_protocol::consensus::Parameters>(
+                &self,
+                _: &rusqlite::Connection,
+                _: &P,
+                _: BlockHeight,
+                _: Option<BlockHeight>,
+                _: BlockHeight,
+            ) -> Result<Option<zcash_client_backend::data_api::Progress>, SqliteClientError>
+            {
+                Ok(Some(zcash_client_backend::data_api::Progress::new(
+                    zcash_client_backend::data_api::Ratio::new(1, 1),
+                    None,
+                )))
+            }
+
+            fn ironwood_scan_progress<P: zcash_protocol::consensus::Parameters>(
+                &self,
+                _: &rusqlite::Connection,
+                _: &P,
+                _: BlockHeight,
+                _: Option<BlockHeight>,
+                _: BlockHeight,
+            ) -> Result<Option<zcash_client_backend::data_api::Progress>, SqliteClientError>
+            {
+                Ok(Some(zcash_client_backend::data_api::Progress::new(
+                    zcash_client_backend::data_api::Ratio::new(1, 1),
+                    None,
+                )))
+            }
+        }
+
+        let tx = st.wallet().conn().unchecked_transaction().unwrap();
+        let forced =
+            super::get_wallet_summary(&tx, st.network(), ConfirmationsPolicy::MIN, &FixedProgress)
+                .unwrap()
+                .expect("fixed progress plus snapshot must yield a summary");
+        let snapshot = super::get_wallet_snapshot(&tx, st.network(), ConfirmationsPolicy::MIN)
+            .unwrap()
+            .expect("scanned wallet has a snapshot");
+        assert_eq!(snapshot.account_balances().len(), 2);
+        assert_eq!(snapshot.account_balances(), forced.account_balances());
+        assert_eq!(
+            snapshot.clone().into_wallet_summary(forced.progress()),
+            forced
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn wallet_snapshot_available_when_progress_is_missing() {
+        use zcash_client_backend::data_api::testing::{
+            pool::ShieldedPoolTester, sapling::SaplingPoolTester,
+        };
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let dfvk = SaplingPoolTester::test_account_fvk(&st);
+        let value = Zatoshis::const_from_u64(10_000);
+        let (h, _, _) = st.generate_next_block(&dfvk, AddressType::DefaultExternal, value);
+        st.scan_cached_blocks(h, 1);
+
+        struct NoProgress;
+        impl super::ProgressEstimator for NoProgress {
+            fn sapling_scan_progress<P: zcash_protocol::consensus::Parameters>(
+                &self,
+                _: &rusqlite::Connection,
+                _: &P,
+                _: BlockHeight,
+                _: Option<BlockHeight>,
+                _: BlockHeight,
+            ) -> Result<Option<zcash_client_backend::data_api::Progress>, SqliteClientError>
+            {
+                Ok(None)
+            }
+
+            fn orchard_scan_progress<P: zcash_protocol::consensus::Parameters>(
+                &self,
+                _: &rusqlite::Connection,
+                _: &P,
+                _: BlockHeight,
+                _: Option<BlockHeight>,
+                _: BlockHeight,
+            ) -> Result<Option<zcash_client_backend::data_api::Progress>, SqliteClientError>
+            {
+                Ok(None)
+            }
+
+            fn ironwood_scan_progress<P: zcash_protocol::consensus::Parameters>(
+                &self,
+                _: &rusqlite::Connection,
+                _: &P,
+                _: BlockHeight,
+                _: Option<BlockHeight>,
+                _: BlockHeight,
+            ) -> Result<Option<zcash_client_backend::data_api::Progress>, SqliteClientError>
+            {
+                Ok(None)
+            }
+        }
+
+        let tx = st.wallet().conn().unchecked_transaction().unwrap();
+        assert_eq!(
+            super::get_wallet_summary(&tx, st.network(), ConfirmationsPolicy::MIN, &NoProgress)
+                .unwrap(),
+            None,
+            "missing progress must keep get_wallet_summary returning None"
+        );
+        let snapshot = super::get_wallet_snapshot(&tx, st.network(), ConfirmationsPolicy::MIN)
+            .unwrap()
+            .expect("snapshot must still return balances when progress is unavailable");
+        assert_eq!(snapshot.account_balances().len(), 1);
+        assert_eq!(snapshot.chain_tip_height(), h);
+    }
+
+    #[test]
     fn empty_database_has_no_balance() {
         let st = TestBuilder::new()
             .with_data_store_factory(TestDbFactory::default())
@@ -7401,7 +9548,7 @@ mod tests {
         assert_matches!(
             st.wallet().get_last_generated_address_matching(
                 account.id(),
-                UnifiedAddressRequest::AllAvailableKeys
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252)
             ),
             Ok(Some(_))
         );
@@ -7410,7 +9557,7 @@ mod tests {
         assert_matches!(
             st.wallet().get_last_generated_address_matching(
                 AccountUuid(Uuid::nil()),
-                UnifiedAddressRequest::AllAvailableKeys
+                UnifiedAddressRequest::AllAvailableKeys(Epoch::Zip252)
             ),
             Err(SqliteClientError::AccountUnknown)
         );
@@ -7429,7 +9576,9 @@ mod tests {
             .with_account_from_sapling_activation(BlockHash([0; 32]))
             .build();
 
-        let dfvk = ExtendedSpendingKey::master(&[]).to_diversifiable_full_viewing_key();
+        let dfvk = ExtendedSpendingKey::master(&[])
+            .expect("the derivation path yields a valid key")
+            .to_diversifiable_full_viewing_key();
         let tip = st.sapling_activation_height();
         st.generate_block_at(
             tip,
@@ -7915,6 +10064,564 @@ mod tests {
     }
 
     #[test]
+    fn unknown_expiry_status_request_uses_nu7_default_delta() {
+        const RETAINED_TXID_BYTES: [u8; 32] = [3; 32];
+        const DROPPED_TXID_BYTES: [u8; 32] = [4; 32];
+
+        // A network on which every upgrade through NU7 activates at Sapling activation.
+        let activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("the default test network activates Sapling");
+        let network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, activation)
+            .and_then(|network| network.activating_through(NetworkUpgrade::Nu7, activation))
+            .expect("the activation heights are in activation order");
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let tip = activation + PRUNING_DEPTH + NU7_DEFAULT_TX_EXPIRY_DELTA;
+        st.wallet_mut().update_chain_tip(tip).unwrap();
+
+        // A status request for an unmined transaction with an unknown expiry height stays
+        // queued while the chain tip is below the transaction's observed height plus
+        // `PRUNING_DEPTH` plus the default expiry delta, which is the NU7 delta here.
+        let retained_txid = TxId::from_bytes(RETAINED_TXID_BYTES);
+        let dropped_txid = TxId::from_bytes(DROPPED_TXID_BYTES);
+        for (txid, min_observed_height) in [
+            (
+                retained_txid,
+                tip - (PRUNING_DEPTH + BLOSSOM_DEFAULT_TX_EXPIRY_DELTA),
+            ),
+            (
+                dropped_txid,
+                tip - (PRUNING_DEPTH + NU7_DEFAULT_TX_EXPIRY_DELTA),
+            ),
+        ] {
+            st.wallet()
+                .conn()
+                .execute(
+                    "INSERT INTO transactions (txid, min_observed_height)
+                     VALUES (:txid, :min_observed_height)",
+                    named_params![
+                        ":txid": txid.as_ref(),
+                        ":min_observed_height": u32::from(min_observed_height),
+                    ],
+                )
+                .unwrap();
+            st.wallet()
+                .conn()
+                .execute(
+                    "INSERT INTO tx_retrieval_queue (txid, query_type)
+                     VALUES (:txid, :query_type)",
+                    named_params![
+                        ":txid": txid.as_ref(),
+                        ":query_type": TxQueryType::Status.code(),
+                    ],
+                )
+                .unwrap();
+            st.wallet_mut()
+                .set_transaction_status(txid, TransactionStatus::NotInMainChain)
+                .unwrap();
+        }
+
+        let requests = st.wallet().transaction_data_requests().unwrap();
+        assert!(requests.contains(&TransactionDataRequest::GetStatus(retained_txid)));
+        assert!(!requests.contains(&TransactionDataRequest::GetStatus(dropped_txid)));
+    }
+
+    /// Returns a minimal serialized v1 transparent coinbase-style transaction: one input
+    /// spending the null prevout, one output. The v1 format predates ZIP 203, so the
+    /// transaction's expiry height parses as zero.
+    fn raw_v1_zero_expiry_tx() -> Vec<u8> {
+        let mut raw = vec![];
+        raw.extend_from_slice(&1u32.to_le_bytes()); // version
+        raw.push(0x01); // vin count
+        raw.extend_from_slice(&[0u8; 32]); // prevout txid (null)
+        raw.extend_from_slice(&u32::MAX.to_le_bytes()); // prevout index (coinbase)
+        raw.extend_from_slice(&[0x01, 0x51]); // script_sig
+        raw.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+        raw.push(0x01); // vout count
+        raw.extend_from_slice(&5_000_000_000u64.to_le_bytes()); // value
+        raw.extend_from_slice(&[0x01, 0x51]); // script_pubkey
+        raw.extend_from_slice(&0u32.to_le_bytes()); // lock_time
+        raw
+    }
+
+    /// An unmined transaction with a zero expiry height carries no epoch information from
+    /// which to select a consensus branch ID, so parsing falls back to the wallet's view
+    /// of the chain tip; without a known chain tip it remains an error.
+    #[test]
+    fn parse_tx_unmined_zero_expiry_uses_fallback_height() {
+        let raw = raw_v1_zero_expiry_tx();
+        let chain_tip = MAIN_NETWORK.activation_height(NetworkUpgrade::Nu5).unwrap();
+
+        let (height, tx) = parse_tx(
+            &MAIN_NETWORK,
+            &raw,
+            None,
+            Some(BlockHeight::from(0)),
+            Some(chain_tip),
+        )
+        .unwrap();
+        assert_eq!(height, chain_tip);
+        assert_eq!(tx.expiry_height(), BlockHeight::from(0));
+        assert_eq!(
+            tx.consensus_branch_id(),
+            BranchId::for_height(&MAIN_NETWORK, chain_tip)
+        );
+
+        assert!(matches!(
+            parse_tx(&MAIN_NETWORK, &raw, None, Some(BlockHeight::from(0)), None),
+            Err(SqliteClientError::CorruptedData(_))
+        ));
+    }
+
+    /// A network on which each upgrade activates at its own height, so that some height
+    /// selects each consensus branch from Overwinter onward.
+    const DISTINCT_ACTIVATIONS_NETWORK: LocalNetwork = match LocalNetwork::new(&[
+        (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
+        (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
+        (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
+        (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
+        (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
+        (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
+        (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
+        (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
+        (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10)),
+        (NetworkUpgrade::Nu7, BlockHeight::from_u32(11)),
+        (NetworkUpgrade::Nu8, BlockHeight::from_u32(12)),
+        #[cfg(zcash_unstable = "nutachyon")]
+        (NetworkUpgrade::NuTachyon, BlockHeight::from_u32(13)),
+    ]) {
+        Ok(network) => network,
+        // Evaluated at compile time, so this cannot be reached at run time.
+        Err(_) => panic!("the activation heights are in activation order"),
+    };
+
+    /// A nonzero height in any epoch of [`DISTINCT_ACTIVATIONS_NETWORK`].
+    fn arb_nonzero_height() -> impl Strategy<Value = BlockHeight> {
+        // Every height past the last activation selects the final epoch.
+        (1u32..16).prop_map(BlockHeight::from_u32)
+    }
+
+    /// Checks `parse_tx` on the serialized form of `tx`, under every combination of an unknown
+    /// or known mined height, a missing, zero or nonzero cached expiry height, and an unknown or
+    /// known fallback height.
+    ///
+    /// `parse_tx` must select the first available of: the mined height, the nonzero cached
+    /// expiry height, the transaction's own nonzero expiry height, and the fallback height. It
+    /// must fail with `CorruptedData` when none is available. Otherwise it must return the
+    /// selected height and the stored transaction unchanged, with the same txid and the same
+    /// serialized bytes. A pre-v5 transaction does not commit to a consensus branch ID, so the
+    /// returned one must carry the branch ID of the selected height.
+    fn check_parse_tx_returns_stored_tx(
+        tx: &Transaction,
+        mined_height: BlockHeight,
+        cached_expiry_height: BlockHeight,
+        fallback_height: BlockHeight,
+    ) -> Result<(), TestCaseError> {
+        let params = DISTINCT_ACTIVATIONS_NETWORK;
+        let mut tx_bytes = vec![];
+        tx.write(&mut tx_bytes).unwrap();
+        // Pre-Overwinter versions do not serialize an expiry height, so the stored transaction
+        // is the one its bytes encode, rather than `tx` itself.
+        let stored = Transaction::read(&tx_bytes[..], tx.consensus_branch_id()).unwrap();
+        let nonzero = |height: &BlockHeight| *height > BlockHeight::from(0);
+
+        for block_height in [None, Some(mined_height)] {
+            for expiry_height in [None, Some(BlockHeight::from(0)), Some(cached_expiry_height)] {
+                for fallback in [None, Some(fallback_height)] {
+                    let context = format!(
+                        "block height {block_height:?}, cached expiry height {expiry_height:?}, \
+                         fallback height {fallback:?}"
+                    );
+                    let expected_height = block_height
+                        .or(expiry_height.filter(nonzero))
+                        .or(Some(stored.expiry_height()).filter(nonzero))
+                        .or(fallback);
+                    let result =
+                        parse_tx(&params, &tx_bytes, block_height, expiry_height, fallback);
+
+                    match expected_height {
+                        None => prop_assert!(
+                            matches!(result, Err(SqliteClientError::CorruptedData(_))),
+                            "{}",
+                            context
+                        ),
+                        Some(expected_height) => {
+                            let (height, parsed) = result
+                                .map_err(|e| TestCaseError::fail(format!("{context}: {e}")))?;
+                            let mut parsed_bytes = vec![];
+                            parsed.write(&mut parsed_bytes).unwrap();
+                            let expected_branch_id = match stored.version() {
+                                TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => {
+                                    BranchId::for_height(&params, expected_height)
+                                }
+                                _ => stored.consensus_branch_id(),
+                            };
+
+                            prop_assert_eq!(height, expected_height, "{}", context);
+                            prop_assert_eq!(parsed.txid(), stored.txid(), "{}", context);
+                            prop_assert_eq!(&parsed_bytes, &tx_bytes, "{}", context);
+                            prop_assert_eq!(
+                                parsed.consensus_branch_id(),
+                                expected_branch_id,
+                                "{}",
+                                context
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        /// `parse_tx` returns a stored transaction of any version unchanged.
+        #[test]
+        fn parse_tx_returns_stored_tx(
+            tx in arb_branch_id().prop_flat_map(arb_tx),
+            mined_height in arb_nonzero_height(),
+            cached_expiry_height in arb_nonzero_height(),
+            fallback_height in arb_nonzero_height(),
+        ) {
+            check_parse_tx_returns_stored_tx(
+                &tx,
+                mined_height,
+                cached_expiry_height,
+                fallback_height,
+            )?;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        /// `parse_tx` keeps the Ironwood bundle of a v6 transaction, including when the
+        /// transaction is unmined and its consensus branch is selected by the expiry height
+        /// encoded in it.
+        #[test]
+        fn parse_tx_returns_stored_ironwood_tx(
+            tx in arb_tx(BranchId::Nu6_3).prop_filter(
+                "an Ironwood bundle and a nonzero expiry height",
+                |tx| tx.ironwood_bundle().is_some() && tx.expiry_height() > BlockHeight::from(0),
+            ),
+            mined_height in arb_nonzero_height(),
+            cached_expiry_height in arb_nonzero_height(),
+            fallback_height in arb_nonzero_height(),
+        ) {
+            check_parse_tx_returns_stored_tx(
+                &tx,
+                mined_height,
+                cached_expiry_height,
+                fallback_height,
+            )?;
+        }
+    }
+
+    #[test]
+    fn parse_tx_returns_stored_v7_pq_lists() {
+        let prevout = OutPoint::new([1; 32], 2);
+        let value = Zatoshis::const_from_u64(1000);
+        let transparent = TransparentBundle::from_parts(
+            vec![],
+            vec![],
+            vec![pq::Input::new(prevout.clone(), Script::default(), 3).unwrap()],
+            vec![pq::Output::new(
+                value,
+                pq::Scheme::BONSAI,
+                pq::Commitment::from_bytes([4; pq::COMMITMENT_BYTES]),
+            )],
+            TransparentAuthorized,
+        );
+        let tx = TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            5,
+            BlockHeight::from_u32(100),
+            ZatBalance::zero(),
+            |outpoint| (outpoint == &prevout).then_some(value),
+            Zatoshis::ZERO,
+            Zatoshis::ZERO,
+            Some(transparent),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        check_parse_tx_returns_stored_tx(
+            &tx,
+            BlockHeight::from_u32(1),
+            BlockHeight::from_u32(2),
+            BlockHeight::from_u32(3),
+        )
+        .unwrap();
+    }
+
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn parse_tx_uncached_expiry_preserves_v6_ironwood() {
+        let expiry_height = MAIN_NETWORK
+            .activation_height(NetworkUpgrade::Nu6_3)
+            .expect("NU6.3 has an activation height");
+        let mut runner = TestRunner::deterministic();
+        let ironwood = arb_ironwood_bundle_for_version(TxVersion::V6)
+            .prop_filter("an Ironwood bundle is required", Option::is_some)
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        let original = TransactionData::from_parts_v6(
+            BranchId::Nu6_3,
+            0,
+            expiry_height,
+            None,
+            None,
+            None,
+            ironwood,
+        )
+        .freeze()
+        .unwrap();
+        let mut raw = vec![];
+        original.write(&mut raw).unwrap();
+
+        for cached_expiry in [None, Some(BlockHeight::from(0))] {
+            let (height, parsed) =
+                parse_tx(&MAIN_NETWORK, &raw, None, cached_expiry, None).unwrap();
+            assert_eq!(height, expiry_height);
+            assert_eq!(parsed.txid(), original.txid());
+            assert!(parsed.ironwood_bundle().is_some());
+            assert_eq!(
+                parsed.ironwood_bundle().unwrap().value_balance(),
+                original.ironwood_bundle().unwrap().value_balance(),
+            );
+            let mut rewritten = vec![];
+            parsed.write(&mut rewritten).unwrap();
+            assert_eq!(rewritten, raw);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        /// `parse_tx` preserves v7 bundles and the encoded branch under every height source.
+        #[test]
+        fn parse_tx_returns_stored_v7_tx(
+            tx in arb_tx(BranchId::Nu8),
+            mined_height in arb_nonzero_height(),
+            cached_expiry_height in arb_nonzero_height(),
+            fallback_height in arb_nonzero_height(),
+        ) {
+            check_parse_tx_returns_stored_tx(
+                &tx,
+                mined_height,
+                cached_expiry_height,
+                fallback_height,
+            )?;
+        }
+    }
+
+    #[test]
+    fn parse_tx_uncached_expiry_preserves_encoded_branch_and_txid() {
+        let expiry_height = MAIN_NETWORK
+            .activation_height(NetworkUpgrade::Nu6_3)
+            .unwrap();
+        let versions = [TxVersion::V5, TxVersion::V6].into_iter();
+        let versions = versions.chain(core::iter::once(TxVersion::V7));
+        for version in versions {
+            let branch = match version {
+                TxVersion::V7 => BranchId::Nu8,
+                _ => BranchId::Nu7,
+            };
+            assert_ne!(branch, BranchId::for_height(&MAIN_NETWORK, expiry_height));
+            let original = match version {
+                TxVersion::V7 => TransactionData::from_parts_v7(
+                    branch,
+                    0,
+                    expiry_height,
+                    ZatBalance::zero(),
+                    |_| None,
+                    Zatoshis::ZERO,
+                    Zatoshis::ZERO,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                version => TransactionData::from_parts(
+                    version,
+                    branch,
+                    0,
+                    expiry_height,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            }
+            .unwrap()
+            .freeze()
+            .unwrap();
+            let mut raw = vec![];
+            original.write(&mut raw).unwrap();
+            for cached_expiry in [None, Some(BlockHeight::from(0)), Some(expiry_height)] {
+                let (height, parsed) =
+                    parse_tx(&MAIN_NETWORK, &raw, None, cached_expiry, None).unwrap();
+                assert_eq!(height, expiry_height);
+                assert_eq!(parsed.consensus_branch_id(), branch);
+                assert_eq!(parsed.txid(), original.txid());
+                let mut rewritten = vec![];
+                parsed.write(&mut rewritten).unwrap();
+                assert_eq!(rewritten, raw);
+            }
+        }
+    }
+
+    /// A stored unmined transaction with a zero expiry height (e.g. a coinbase
+    /// transaction imported from a zcashd wallet before any chain scan) must be readable
+    /// back from the wallet database.
+    #[test]
+    fn get_transaction_reads_unmined_zero_expiry_tx() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let dfvk = ExtendedSpendingKey::master(&[])
+            .expect("the derivation path yields a valid key")
+            .to_diversifiable_full_viewing_key();
+        let tip = st.sapling_activation_height();
+        st.generate_block_at(
+            tip,
+            BlockHash([0; 32]),
+            &[FakeCompactOutput::new(
+                &dfvk,
+                AddressType::DefaultExternal,
+                Zatoshis::const_from_u64(10_000),
+            )],
+            0,
+            0,
+            0,
+            false,
+        );
+        st.scan_cached_blocks(tip, 1);
+
+        let txid = TxId::from_bytes([3; 32]);
+        st.wallet()
+            .conn()
+            .execute(
+                "INSERT INTO transactions (txid, expiry_height, raw, min_observed_height)
+                 VALUES (:txid, 0, :raw, :min_observed_height)",
+                named_params![
+                    ":txid": txid.as_ref(),
+                    ":raw": raw_v1_zero_expiry_tx(),
+                    ":min_observed_height": u32::from(tip),
+                ],
+            )
+            .unwrap();
+
+        let chain_tip = chain_tip_height(st.wallet().conn())
+            .unwrap()
+            .expect("chain tip is known");
+        let (height, tx) = get_transaction(st.wallet().conn(), st.network(), txid)
+            .unwrap()
+            .expect("transaction is present");
+        assert_eq!(height, chain_tip);
+        assert_eq!(tx.expiry_height(), BlockHeight::from(0));
+    }
+
+    #[test]
+    fn get_unknown_fee_spenders_of_ignores_spends_of_other_txs() {
+        const TARGET_TXID_BYTES: [u8; 32] = [1; 32];
+        const OTHER_TXID_BYTES: [u8; 32] = [2; 32];
+        const SPENDING_TXID_BYTES: [u8; 32] = [3; 32];
+        const OUTPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(10_000);
+
+        let st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let conn = st.wallet().conn();
+        let mined_height = u32::from(st.sapling_activation_height());
+
+        let (account_id, address_id, address): (i64, i64, String) = conn
+            .query_row(
+                "SELECT account_id, id, address FROM addresses LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+
+        // Stores a mined transaction with no known fee.
+        let insert_tx = |txid: [u8; 32]| {
+            conn.execute(
+                "INSERT INTO transactions (txid, raw, mined_height, min_observed_height)
+                 VALUES (:txid, :raw, :height, :height)",
+                named_params![
+                    ":txid": &txid[..],
+                    ":raw": raw_v1_zero_expiry_tx(),
+                    ":height": mined_height,
+                ],
+            )
+            .unwrap();
+            TxRef(conn.last_insert_rowid())
+        };
+        // Stores a transparent output of `tx_ref` received by the test account.
+        let insert_output = |tx_ref: TxRef| {
+            conn.execute(
+                "INSERT INTO transparent_received_outputs
+                     (transaction_id, output_index, account_id, address, script, value_zat,
+                      address_id)
+                 VALUES (:tx, 0, :account_id, :address, X'', :value, :address_id)",
+                named_params![
+                    ":tx": tx_ref.0,
+                    ":account_id": account_id,
+                    ":address": &address,
+                    ":value": u64::from(OUTPUT_VALUE),
+                    ":address_id": address_id,
+                ],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let target_tx = insert_tx(TARGET_TXID_BYTES);
+        let other_tx = insert_tx(OTHER_TXID_BYTES);
+        let spending_tx = insert_tx(SPENDING_TXID_BYTES);
+        insert_output(target_tx);
+        let other_output = insert_output(other_tx);
+
+        // `spending_tx` spends the output of `other_tx`, and nothing from `target_tx`.
+        conn.execute(
+            "INSERT INTO transparent_received_output_spends
+                 (transparent_received_output_id, transaction_id)
+             VALUES (:output_id, :tx)",
+            named_params![":output_id": other_output, ":tx": spending_tx.0],
+        )
+        .unwrap();
+
+        let spenders_of = |tx_ref: TxRef| {
+            get_unknown_fee_spenders_of(conn, st.network(), tx_ref)
+                .unwrap()
+                .into_iter()
+                .map(|(spender, _)| spender)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spenders_of(other_tx), vec![spending_tx]);
+        assert_eq!(spenders_of(target_tx), vec![]);
+    }
+
+    #[test]
     fn get_default_account_index() {
         let st = TestBuilder::new()
             .with_data_store_factory(TestDbFactory::default())
@@ -7949,6 +10656,37 @@ mod tests {
         }
     }
 
+    proptest! {
+        // Each case creates a wallet database.
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        /// `get_account_ids` returns the accounts of a wallet in the order of their creation.
+        #[test]
+        fn get_account_ids_returns_creation_order(
+            seed in any::<[u8; 32]>(),
+            prior_hash in arb_block_hash(),
+            account_count in 2..=8usize,
+        ) {
+            let mut st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .build();
+            let seed = SecretVec::new(seed.to_vec());
+            let birthday = AccountBirthday::from_sapling_activation(st.network(), prior_hash);
+            let mut exp_account_ids = vec![];
+            for _ in 0..account_count {
+                let (account_id, _) = st
+                    .wallet_mut()
+                    .create_account("", &seed, &birthday, None)
+                    .unwrap();
+                exp_account_ids.push(account_id);
+            }
+
+            let account_ids = st.wallet().get_account_ids().unwrap();
+
+            prop_assert_eq!(account_ids, exp_account_ids);
+        }
+    }
+
     #[test]
     fn block_fully_scanned() {
         check_block_fully_scanned(TestDbFactory::default())
@@ -7972,7 +10710,9 @@ mod tests {
         assert_eq!(block_fully_scanned(&st), None);
 
         // Scan a block above the wallet's birthday height.
-        let not_our_key = ExtendedSpendingKey::master(&[]).to_diversifiable_full_viewing_key();
+        let not_our_key = ExtendedSpendingKey::master(&[])
+            .expect("the derivation path yields a valid key")
+            .to_diversifiable_full_viewing_key();
         let not_our_value = Zatoshis::const_from_u64(10000);
         let start_height = st.sapling_activation_height();
         let _ = st.generate_block_at(
@@ -8169,6 +10909,441 @@ mod tests {
             birthday = sapling_activation_height,
             first = initial_height,
         );
+    }
+
+    /// The offset from Sapling activation at which the pool under test activates in
+    /// [`progress_across_pool_activation`].
+    #[cfg(feature = "orchard")]
+    const POOL_ACTIVATION_OFFSET: u32 = 10;
+
+    /// The offset from Sapling activation of the chain tip in
+    /// [`progress_across_pool_activation`].
+    #[cfg(feature = "orchard")]
+    const CHAIN_TIP_OFFSET: u32 = POOL_ACTIVATION_OFFSET + 2;
+
+    /// The size of the note commitment tree of the pool under test at the chain tip in
+    /// [`progress_across_pool_activation`].
+    #[cfg(feature = "orchard")]
+    const CHAIN_TIP_TREE_SIZE: u32 = 9;
+
+    /// Returns the progress in `pool` of a wallet that has scanned blocks on both sides of the
+    /// activation of `pool`, and that holds no `pool` tree sizes for the blocks before it.
+    ///
+    /// - Preconditions: None.
+    /// - Inputs: `upgrade` is the network upgrade that activates `pool`. `recover_until_offset`
+    ///   is the offset of the recover-until height from Sapling activation, which is also the
+    ///   wallet birthday.
+    /// - Outputs: the progress of the wallet. The function panics if there is none.
+    /// - Side effects: None.
+    #[cfg(feature = "orchard")]
+    fn progress_across_pool_activation(
+        pool: ShieldedPool,
+        upgrade: NetworkUpgrade,
+        recover_until_offset: u32,
+    ) -> Progress {
+        const BLOCKS_BEFORE_POOL_ACTIVATION: u32 = 5;
+
+        let default_network = TestBuilder::<(), ()>::DEFAULT_NETWORK;
+        let overwinter = default_network
+            .activation_height(NetworkUpgrade::Overwinter)
+            .expect("the default test network activates Overwinter");
+        let birthday = default_network
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("the default test network activates Sapling");
+        let pool_activation = birthday + POOL_ACTIVATION_OFFSET;
+        let network = LocalNetwork::new(&[
+            (NetworkUpgrade::Overwinter, overwinter),
+            (NetworkUpgrade::Sapling, birthday),
+        ])
+        .and_then(|network| network.activating_through(upgrade, pool_activation))
+        .expect("the activation heights are in activation order");
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+
+        let dfvk = SaplingPoolTester::test_account_fvk(&st);
+        let value = Zatoshis::const_from_u64(10_000);
+        for _ in 0..BLOCKS_BEFORE_POOL_ACTIVATION {
+            st.generate_next_block(&dfvk, AddressType::DefaultExternal, value);
+        }
+        st.scan_cached_blocks(
+            birthday,
+            usize::try_from(BLOCKS_BEFORE_POOL_ACTIVATION).unwrap(),
+        );
+
+        let chain_tip = birthday + CHAIN_TIP_OFFSET;
+        let (orchard_tree_size, ironwood_tree_size) = match pool {
+            ShieldedPool::Sapling => (0, 0),
+            ShieldedPool::Orchard => (CHAIN_TIP_TREE_SIZE, 0),
+            ShieldedPool::Ironwood => (0, CHAIN_TIP_TREE_SIZE),
+        };
+        st.generate_block_at(
+            chain_tip,
+            BlockHash([1; 32]),
+            &[FakeCompactOutput::new(
+                &dfvk,
+                AddressType::DefaultExternal,
+                value,
+            )],
+            BLOCKS_BEFORE_POOL_ACTIVATION,
+            orchard_tree_size,
+            ironwood_tree_size,
+            false,
+        );
+        st.scan_cached_blocks(chain_tip, 1);
+
+        // Remove the data that a wallet lacks when it scanned these blocks before the wallet
+        // software supported the pool.
+        let TableConstants {
+            table_prefix,
+            output_count_col,
+            ..
+        } = table_constants::<SqliteClientError>(pool).unwrap();
+        let conn = st.wallet().conn();
+        conn.execute(
+            &format!(
+                "UPDATE blocks
+                 SET {table_prefix}_commitment_tree_size = NULL, {output_count_col} = NULL
+                 WHERE height < :pool_activation"
+            ),
+            named_params! {":pool_activation": u32::from(pool_activation)},
+        )
+        .unwrap();
+        conn.execute(
+            &format!("UPDATE accounts SET birthday_{table_prefix}_tree_size = NULL"),
+            [],
+        )
+        .unwrap();
+
+        super::subtree_scan_progress(
+            conn,
+            st.network(),
+            pool,
+            pool_activation,
+            birthday,
+            Some(birthday + recover_until_offset),
+            chain_tip,
+        )
+        .unwrap()
+        .expect("the wallet has scanned the chain tip")
+    }
+
+    /// Checks progress in `pool` when recovery ends before, and after, the activation of `pool`.
+    ///
+    /// - Preconditions: None.
+    /// - Inputs: `upgrade` is the network upgrade that activates `pool`.
+    /// - Outputs: None. The function panics if a check fails.
+    /// - Side effects: None.
+    #[cfg(feature = "orchard")]
+    fn check_progress_across_pool_activation(pool: ShieldedPool, upgrade: NetworkUpgrade) {
+        let tip_tree_size = u64::from(CHAIN_TIP_TREE_SIZE);
+
+        // The pool has no notes to recover, so all of its notes count towards scanning.
+        let ends_before =
+            progress_across_pool_activation(pool, upgrade, POOL_ACTIVATION_OFFSET - 1);
+        let exp_ends_before = Progress::new(Ratio::new(0, tip_tree_size), Some(Ratio::new(0, 0)));
+        assert_eq!(ends_before, exp_ends_before);
+
+        // The pool is active in three blocks. Recovery includes one of them, and so the estimate
+        // for recovery is a third of the notes.
+        let ends_after = progress_across_pool_activation(pool, upgrade, POOL_ACTIVATION_OFFSET + 1);
+        let exp_recovery_notes = tip_tree_size / 3;
+        let exp_ends_after = Progress::new(
+            Ratio::new(0, tip_tree_size - exp_recovery_notes),
+            Some(Ratio::new(0, exp_recovery_notes)),
+        );
+        assert_eq!(ends_after, exp_ends_after);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn orchard_notes_are_not_expected_before_nu5_activation() {
+        check_progress_across_pool_activation(ShieldedPool::Orchard, NetworkUpgrade::Nu5);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn ironwood_notes_are_not_expected_before_nu6_3_activation() {
+        check_progress_across_pool_activation(ShieldedPool::Ironwood, NetworkUpgrade::Nu6_3);
+    }
+
+    /// Returns the progress that `get_wallet_summary` reports for a wallet that has scanned a
+    /// block with one Sapling note and a block with one Ironwood note, and whose chain tip is
+    /// two blocks higher.
+    ///
+    /// - Preconditions: None.
+    /// - Inputs: `recover_until_offset` is the offset of the recover-until height from the
+    ///   wallet birthday, if the wallet has a recover-until height.
+    /// - Outputs: the progress. The function panics if there is no wallet summary.
+    /// - Side effects: None.
+    #[cfg(feature = "orchard")]
+    fn progress_with_sapling_and_ironwood_notes(recover_until_offset: Option<u32>) -> Progress {
+        const UNSCANNED_BLOCKS: u32 = 2;
+
+        let mut st = TestBuilder::new()
+            .with_network(ironwood_active_network())
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let birthday = st.sapling_activation_height();
+        st.wallet()
+            .conn()
+            .execute(
+                "UPDATE accounts SET recover_until_height = :recover_until_height",
+                named_params! {
+                    ":recover_until_height":
+                        recover_until_offset.map(|offset| u32::from(birthday + offset)),
+                },
+            )
+            .unwrap();
+
+        let sapling_fvk = SaplingPoolTester::test_account_fvk(&st);
+        let ironwood_fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
+        let value = Zatoshis::const_from_u64(10_000);
+        st.generate_next_block(&sapling_fvk, AddressType::DefaultExternal, value);
+        let (last_scanned, _, _) =
+            st.generate_next_block(&ironwood_fvk, AddressType::DefaultExternal, value);
+        st.scan_cached_blocks(birthday, 2);
+        st.wallet_mut()
+            .update_chain_tip(last_scanned + UNSCANNED_BLOCKS)
+            .unwrap();
+
+        st.get_wallet_summary(ConfirmationsPolicy::MIN)
+            .expect("the wallet has scanned blocks")
+            .progress()
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn scan_progress_counts_ironwood_notes() {
+        let progress = progress_with_sapling_and_ironwood_notes(None);
+
+        // Each pool has one note in the two scanned blocks. The wallet expects one more note in
+        // each pool in the two unscanned blocks.
+        let exp_progress = Progress::new(Ratio::new(2, 4), Some(Ratio::new(0, 0)));
+        assert_eq!(progress, exp_progress);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn recovery_progress_counts_ironwood_notes() {
+        // The recover-until height is the first unscanned block.
+        let progress = progress_with_sapling_and_ironwood_notes(Some(2));
+
+        // Each pool has one note in the blocks to recover, and the wallet has scanned both. It
+        // expects one note in each pool in the two unscanned blocks.
+        let exp_progress = Progress::new(Ratio::new(0, 2), Some(Ratio::new(2, 2)));
+        assert_eq!(progress, exp_progress);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn recovery_is_complete_when_every_block_to_recover_is_scanned() {
+        // The number of Ironwood notes in each block. The first block is the only block to
+        // recover, and it has more than its share of the notes.
+        const NOTES_PER_BLOCK: [usize; 3] = [5, 1, 2];
+
+        let mut st = TestBuilder::new()
+            .with_network(ironwood_active_network())
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let birthday = st.sapling_activation_height();
+        st.wallet()
+            .conn()
+            .execute(
+                "UPDATE accounts SET recover_until_height = :recover_until_height",
+                named_params! {":recover_until_height": u32::from(birthday + 1)},
+            )
+            .unwrap();
+        let ironwood_fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(&st));
+        for note_count in NOTES_PER_BLOCK {
+            let outputs = vec![
+                FakeCompactOutput::new(
+                    ironwood_fvk.clone(),
+                    AddressType::DefaultExternal,
+                    Zatoshis::const_from_u64(10_000),
+                );
+                note_count
+            ];
+            st.generate_next_block_multi(&outputs);
+        }
+
+        // Scan the block to recover and the chain tip, but not the block between them.
+        st.scan_cached_blocks(birthday, 1);
+        st.scan_cached_blocks(birthday + 2, 1);
+        let progress = st
+            .get_wallet_summary(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .progress();
+
+        let exp_progress = Progress::new(Ratio::new(2, 3), Some(Ratio::new(5, 5)));
+        assert_eq!(progress, exp_progress);
+    }
+
+    /// The size of the Ironwood note commitment tree at the birthday of the account that
+    /// [`wallet_with_ironwood_notes_before_birthday`] adds.
+    #[cfg(feature = "orchard")]
+    const BIRTHDAY_IRONWOOD_TREE_SIZE: u32 = 1234;
+
+    /// The number of notes that [`scan_ironwood_note_above_birthday`] leaves unscanned.
+    #[cfg(feature = "orchard")]
+    const UNSCANNED_IRONWOOD_NOTES: u32 = 9;
+
+    /// Returns a wallet whose account has a birthday after Ironwood notes were added to the
+    /// chain.
+    ///
+    /// - Preconditions: None.
+    /// - Inputs: None.
+    /// - Outputs: the wallet, which has scanned no blocks.
+    /// - Side effects: None.
+    #[cfg(feature = "orchard")]
+    fn wallet_with_ironwood_notes_before_birthday() -> TestState<BlockCache, TestDb, LocalNetwork> {
+        const BIRTHDAY_OFFSET: u32 = 10;
+
+        let prior_block_hash = BlockHash([0; 32]);
+        TestBuilder::new()
+            .with_network(ironwood_active_network())
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_initial_chain_state(|rng, network| {
+                let sapling_activation =
+                    network.activation_height(NetworkUpgrade::Sapling).unwrap();
+                let (_, ironwood_tree) = Frontier::random_with_prior_subtree_roots(
+                    rng,
+                    BIRTHDAY_IRONWOOD_TREE_SIZE.into(),
+                    NonZeroU8::new(ORCHARD_SHARD_HEIGHT).unwrap(),
+                );
+                InitialChainState {
+                    chain_state: ChainState::new(
+                        sapling_activation + BIRTHDAY_OFFSET - 1,
+                        prior_block_hash,
+                        Frontier::empty(),
+                        Frontier::empty(),
+                        ironwood_tree,
+                    ),
+                    prior_sapling_roots: vec![],
+                    prior_orchard_roots: vec![],
+                }
+            })
+            .with_account_having_current_birthday()
+            .build()
+    }
+
+    /// Scans one block with one Ironwood note at the chain tip, and returns the progress.
+    ///
+    /// - Preconditions: `st` comes from [`wallet_with_ironwood_notes_before_birthday`], and has
+    ///   scanned no blocks.
+    /// - Inputs: `st` is the wallet.
+    /// - Outputs: the progress. The function panics if there is no wallet summary.
+    /// - Side effects: adds the block to the cache and to the wallet.
+    #[cfg(feature = "orchard")]
+    fn scan_ironwood_note_above_birthday(
+        st: &mut TestState<BlockCache, TestDb, LocalNetwork>,
+    ) -> Progress {
+        let birthday = st.test_account().unwrap().birthday().height();
+
+        // Scan only a block above the birthday block, so that the wallet can learn the tree size
+        // at the birthday only from the account.
+        let ironwood_fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(st));
+        let chain_tip = birthday + 5;
+        st.generate_block_at(
+            chain_tip,
+            BlockHash([1; 32]),
+            &[FakeCompactOutput::new(
+                &ironwood_fvk,
+                AddressType::DefaultExternal,
+                Zatoshis::const_from_u64(10_000),
+            )],
+            0,
+            0,
+            BIRTHDAY_IRONWOOD_TREE_SIZE + UNSCANNED_IRONWOOD_NOTES,
+            false,
+        );
+        st.scan_cached_blocks(chain_tip, 1);
+
+        st.get_wallet_summary(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .progress()
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn a_birthday_tree_size_known_for_one_of_two_accounts_is_used() {
+        let mut st = wallet_with_ironwood_notes_before_birthday();
+        let first_account = st.test_account().unwrap().id();
+        let seed = SecretVec::new(st.test_seed().unwrap().expose_secret().clone());
+        let birthday = st.test_account().unwrap().birthday().clone();
+        st.wallet_mut()
+            .create_account("", &seed, &birthday, None)
+            .unwrap();
+        // An account that existed before the migration has no recorded tree size.
+        st.wallet()
+            .conn()
+            .execute(
+                "UPDATE accounts SET birthday_ironwood_tree_size = NULL WHERE uuid = :uuid",
+                named_params! {":uuid": first_account.expose_uuid()},
+            )
+            .unwrap();
+
+        let progress = scan_ironwood_note_above_birthday(&mut st);
+
+        let exp_progress = Progress::new(
+            Ratio::new(1, u64::from(UNSCANNED_IRONWOOD_NOTES) + 1),
+            Some(Ratio::new(0, 0)),
+        );
+        assert_eq!(progress, exp_progress);
+    }
+
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn ironwood_progress_excludes_notes_before_the_birthday() {
+        const REWIND_IRONWOOD_TREE_SIZE: u32 = 1000;
+
+        let mut st = wallet_with_ironwood_notes_before_birthday();
+        let birthday = st.test_account().unwrap().birthday().height();
+        let account_id = st.test_account().unwrap().id();
+
+        let progress = scan_ironwood_note_above_birthday(&mut st);
+
+        let exp_progress = Progress::new(
+            Ratio::new(1, u64::from(UNSCANNED_IRONWOOD_NOTES) + 1),
+            Some(Ratio::new(0, 0)),
+        );
+        assert_eq!(progress, exp_progress);
+
+        // A rewind below the birthday moves the birthday, and replaces the tree size.
+        let (_, rewind_tree) = Frontier::random_with_prior_subtree_roots(
+            &mut ChaChaRng::seed_from_u64(0),
+            REWIND_IRONWOOD_TREE_SIZE.into(),
+            NonZeroU8::new(ORCHARD_SHARD_HEIGHT).unwrap(),
+        );
+        let rewind_state = ChainState::new(
+            birthday - 5,
+            BlockHash([2; 32]),
+            Frontier::empty(),
+            Frontier::empty(),
+            rewind_tree,
+        );
+        st.wallet_mut()
+            .rewind_to_chain_state(rewind_state, HashSet::from([account_id]))
+            .unwrap();
+
+        let tree_size: Option<u32> = st
+            .wallet()
+            .conn()
+            .query_row(
+                "SELECT birthday_ironwood_tree_size FROM accounts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tree_size, Some(REWIND_IRONWOOD_TREE_SIZE));
     }
 
     #[test]
@@ -8788,7 +11963,9 @@ mod tests {
             .with_account_from_sapling_activation(BlockHash([0; 32]))
             .build();
 
-        let dfvk = ExtendedSpendingKey::master(&[]).to_diversifiable_full_viewing_key();
+        let dfvk = ExtendedSpendingKey::master(&[])
+            .expect("the derivation path yields a valid key")
+            .to_diversifiable_full_viewing_key();
         let value = Zatoshis::const_from_u64(10000);
         let start_height = st.sapling_activation_height();
 
@@ -9051,9 +12228,8 @@ mod tests {
     }
 
     /// An Ironwood tree with checkpoints both above and below the truncation height but none
-    /// at it must still be treated as corruption: the tree cannot be truncated to the height
-    /// consistently, and its state genuinely diverges from the pools that determined that
-    /// height.
+    /// at it cannot be truncated to that height consistently, so the rewind must fail with
+    /// `DivergedCheckpoints` naming the Ironwood pool and the truncation height.
     #[test]
     #[cfg(feature = "orchard")]
     fn rewind_to_chain_state_with_straddling_ironwood_checkpoints_errors() {
@@ -9078,7 +12254,12 @@ mod tests {
 
         assert_matches!(
             result,
-            Err(RewindError::DataSource(SqliteClientError::CorruptedData(_)))
+            Err(RewindError::DataSource(
+                SqliteClientError::DivergedCheckpoints {
+                    pool: ShieldedPool::Ironwood,
+                    height,
+                }
+            )) if height == target_height
         );
     }
 
@@ -9336,6 +12517,7 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
     /// Builds a wallet with its birthday at the Sapling activation height `b` and scans its
     /// first five blocks, `b..b + 5`, in one batch. Only block `b + 3` has a shielded output,
     /// paid to `stranger` (not the wallet), unless `stranger` is `None`. Returns the wallet and
@@ -9347,6 +12529,20 @@ mod tests {
         stranger: Option<&F>,
     ) -> (
         TestState<BlockCache, crate::testing::db::TestDb, LocalNetwork>,
+=======
+    /// Number of blocks scanned after the block containing the note in the settled-height
+    /// truncation tests.
+    const SETTLED_HEIGHT_TEST_BLOCKS_AFTER_NOTE: u32 = 9;
+    /// Height offset, from the note's block, of the truncation in the settled-height tests.
+    const SETTLED_HEIGHT_TEST_TRUNCATION_OFFSET: u32 = 5;
+
+    /// Builds a wallet holding one Sapling note, with a scanned run of blocks after it, and sets
+    /// the note's settled height to the last scanned block. Returns the note's block height and
+    /// that settled height.
+    fn wallet_with_settled_note() -> (
+        TestState<BlockCache, TestDb, LocalNetwork>,
+        BlockHeight,
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
         BlockHeight,
     ) {
         let mut st = TestBuilder::new()
@@ -9354,6 +12550,7 @@ mod tests {
             .with_block_cache(BlockCache::new())
             .with_account_from_sapling_activation(BlockHash([0; 32]))
             .build();
+<<<<<<< HEAD
         let b = st.sapling_activation_height();
 
         st.generate_empty_block();
@@ -9696,6 +12893,98 @@ mod tests {
             follow_fork(&mut st, &stranger, b + 1, b + 1);
         }
         for_each_pool!(check);
+=======
+
+        let dfvk = SaplingPoolTester::test_account_fvk(&st);
+        let (note_height, _, _) = st.generate_next_block(
+            &dfvk,
+            AddressType::DefaultExternal,
+            Zatoshis::const_from_u64(10_000),
+        );
+        for _ in 0..SETTLED_HEIGHT_TEST_BLOCKS_AFTER_NOTE {
+            st.generate_empty_block();
+        }
+        st.scan_cached_blocks(
+            note_height,
+            SETTLED_HEIGHT_TEST_BLOCKS_AFTER_NOTE as usize + 1,
+        );
+
+        // The wallet has scanned every block through `settled_height`, so this value satisfies
+        // the settled-height invariant. The scan sets a lower value, because the note's shard is
+        // not complete and the note is above the pruning floor.
+        let settled_height = note_height + SETTLED_HEIGHT_TEST_BLOCKS_AFTER_NOTE;
+        st.wallet()
+            .conn()
+            .execute(
+                "UPDATE sapling_received_notes SET witness_settled_height = ?",
+                [u32::from(settled_height)],
+            )
+            .unwrap();
+
+        (st, note_height, settled_height)
+    }
+
+    /// Returns the settled height of every received note of every pool.
+    fn settled_heights(conn: &Connection) -> Vec<Option<BlockHeight>> {
+        let mut heights = vec![];
+        for table in [
+            "sapling_received_notes",
+            "orchard_received_notes",
+            "ironwood_received_notes",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("SELECT witness_settled_height FROM {table}"))
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| row.get::<_, Option<u32>>(0))
+                .unwrap();
+            for row in rows {
+                heights.push(row.unwrap().map(BlockHeight::from));
+            }
+        }
+        heights
+    }
+
+    /// A truncation leaves no note with a settled height above the truncation height.
+    #[test]
+    fn truncate_to_height_clears_settled_heights_above_truncation() {
+        let (mut st, note_height, settled_height) = wallet_with_settled_note();
+        let truncation_height = note_height + SETTLED_HEIGHT_TEST_TRUNCATION_OFFSET;
+        assert!(settled_height > truncation_height);
+
+        let result = st.wallet_mut().truncate_to_height(truncation_height);
+        assert_matches!(result, Ok(h) if h == truncation_height);
+
+        let heights = settled_heights(st.wallet().conn());
+        assert!(!heights.is_empty());
+        assert!(
+            heights
+                .iter()
+                .all(|h| h.is_none_or(|h| h <= truncation_height)),
+            "settled heights after truncation to {truncation_height}: {heights:?}"
+        );
+    }
+
+    /// A truncation inside a transaction that fails changes no settled height and no block.
+    #[test]
+    fn truncate_to_height_rolls_back_settled_heights_on_error() {
+        let (mut st, note_height, settled_height) = wallet_with_settled_note();
+        let truncation_height = note_height + SETTLED_HEIGHT_TEST_TRUNCATION_OFFSET;
+        let heights_before = settled_heights(st.wallet().conn());
+        assert_eq!(heights_before, vec![Some(settled_height)]);
+        let tip_before = chain_tip_height(st.wallet().conn()).unwrap();
+
+        let result: Result<(), SqliteClientError> =
+            st.wallet_mut().db_mut().transactionally(|wdb| {
+                wdb.truncate_to_height(truncation_height)?;
+                // Fail after the truncation; everything in this transaction must roll back.
+                Err(SqliteClientError::AccountUnknown)
+            });
+        assert_matches!(result, Err(SqliteClientError::AccountUnknown));
+
+        assert_eq!(settled_heights(st.wallet().conn()), heights_before);
+        assert_eq!(chain_tip_height(st.wallet().conn()).unwrap(), tip_before);
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 
     /// The name of the received-note table for a pool, written out rather than derived from
@@ -9917,6 +13206,7 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
     #[test]
     fn bulk_prune_nullifier_map_truncate_preserves_window_and_reclaims_pages() {
         let mut st = TestBuilder::new()
@@ -10305,6 +13595,454 @@ mod tests {
         assert_eq!(stale_remaining, 0);
         assert_eq!(total_remaining, i64::from(keep_count));
         assert_eq!(fk_enabled, 1);
+=======
+    /// A ZIP 318 classification write must name a transaction that exists.
+    ///
+    /// `UPDATE ... WHERE id_tx = ?` matching no row is not a SQLite error, so without an explicit
+    /// row-count check this reports success having written nothing. That failure is invisible
+    /// afterwards: the transaction reads as the "not classified" default, which is exactly the
+    /// value a transaction nothing ever looked at reads as. The whole point of that code being a
+    /// real value rather than NULL is to keep "we never looked" distinct from "we looked and it is
+    /// not a migration transaction", and a silently dropped write collapses the two.
+    #[test]
+    fn put_zip318_classification_rejects_an_unknown_transaction() {
+        // Placeholders for columns this never reads; they exist to satisfy the table's NOT NULL
+        // constraints, so any well-formed value will do.
+        const TXID: [u8; 32] = [7; 32];
+        const OBSERVED_HEIGHT: i64 = 0;
+
+        const PRESENT: i64 = 1;
+        /// A row id no transaction has, standing in for a `TxRef` that has outlived its row.
+        const ABSENT: i64 = 404;
+
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let conn = st.wallet_mut().conn_mut();
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, min_observed_height)
+             VALUES (:id_tx, :txid, :min_observed_height)",
+            named_params! {
+                ":id_tx": PRESENT,
+                ":txid": &TXID[..],
+                ":min_observed_height": OBSERVED_HEIGHT,
+            },
+        )
+        .unwrap();
+
+        let classification = Zip318Classification::Conforms(Zip318TxKind::Transfer);
+
+        // Control: naming a row that exists writes it, so the rejection below is about the missing
+        // row and not about the write path being broken outright.
+        put_zip318_classification(conn, TxRef(PRESENT), classification).unwrap();
+        let stored: i64 = conn
+            .query_row(
+                "SELECT zip318_kind FROM transactions WHERE id_tx = :id_tx",
+                named_params! { ":id_tx": PRESENT },
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            classification.to_code(),
+            "naming an existing transaction records the classification",
+        );
+
+        // Re-classifying a transaction that is ALREADY classified must remain allowed, and this is
+        // the case the row-count check is most at risk of breaking. Both writers into this column
+        // legitimately run over the same row: proving classifies a migration transaction when it
+        // stores it, and the enhance path re-derives the same answer once it mines. A check that
+        // counted rows whose value actually changed rather than rows matched would reject that
+        // second, identical write as if it had named a missing transaction.
+        put_zip318_classification(conn, TxRef(PRESENT), classification)
+            .expect("re-writing an unchanged classification is not a missing row");
+
+        // The same holds when the value does change, which is what a re-classification looks like
+        // when the later writer has strictly more evidence than the earlier one.
+        let refined = Zip318Classification::Nonconforming;
+        put_zip318_classification(conn, TxRef(PRESENT), refined)
+            .expect("re-writing a different classification is not a missing row");
+        let stored: i64 = conn
+            .query_row(
+                "SELECT zip318_kind FROM transactions WHERE id_tx = :id_tx",
+                named_params! { ":id_tx": PRESENT },
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            refined.to_code(),
+            "the later classification replaces the earlier one",
+        );
+
+        assert_matches!(
+            put_zip318_classification(conn, TxRef(ABSENT), classification),
+            Err(SqliteClientError::CorruptedData(_))
+        );
+    }
+
+    /// A transaction's outputs may be received into several of the wallet's accounts, and into
+    /// none of them. The sending account's row in `v_transactions` must report what that account
+    /// actually spent and received, once, however many recipients the transaction has.
+    ///
+    /// Account 1 spends its single note to pay account 2, account 3, and an address outside the
+    /// wallet. The subquery that counts the notes the wallet created groups them, and grouping
+    /// them by the receiving account rather than the sending one emits one row per distinct
+    /// recipient account (outputs the wallet does not receive forming a group of their own); the
+    /// outer join then multiplies every aggregate of the sending account's row by the number of
+    /// those groups. Three groups make a threefold total, which no rounding or off-by-one can
+    /// account for.
+    #[test]
+    fn v_transactions_totals_do_not_scale_with_the_recipient_account_count() {
+        let mut st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .build();
+
+        // Three accounts in one wallet, so that payments between them are payments the wallet
+        // sees both halves of.
+        let seed = Secret::new(vec![0u8; 32]);
+        let birthday = AccountBirthday::from_sapling_activation(st.network(), BlockHash([0; 32]));
+        let (account1, usk1) = st
+            .wallet_mut()
+            .create_account("account1", &seed, &birthday, None)
+            .unwrap();
+        let dfvk1 = SaplingPoolTester::sk_to_fvk(SaplingPoolTester::usk_to_sk(&usk1));
+        let (account2, usk2) = st
+            .wallet_mut()
+            .create_account("account2", &seed, &birthday, None)
+            .unwrap();
+        let dfvk2 = SaplingPoolTester::sk_to_fvk(SaplingPoolTester::usk_to_sk(&usk2));
+        let (account3, usk3) = st
+            .wallet_mut()
+            .create_account("account3", &seed, &birthday, None)
+            .unwrap();
+        let dfvk3 = SaplingPoolTester::sk_to_fvk(SaplingPoolTester::usk_to_sk(&usk3));
+
+        // Fund account 1 with exactly one note, so that the spent total the view reports is a
+        // value no arithmetic over several notes could coincidentally produce.
+        let note_value = Zatoshis::const_from_u64(200_000);
+        let (h, _, _) = st.generate_next_block(&dfvk1, AddressType::DefaultExternal, note_value);
+        st.scan_cached_blocks(h, 1);
+        assert_eq!(st.get_total_balance(account1), note_value);
+
+        // One transaction paying three recipients: two of the wallet's own accounts and one
+        // address the wallet does not hold. None of the three outputs is change, so all three
+        // survive into the sent-note subquery, in three distinct groups.
+        let to_account2 = Zatoshis::const_from_u64(20_000);
+        let to_account3 = Zatoshis::const_from_u64(30_000);
+        let to_external = Zatoshis::const_from_u64(40_000);
+        let external = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0xf5; 32]));
+        let request = TransactionRequest::new(vec![
+            Payment::without_memo(
+                SaplingPoolTester::fvk_default_address(&dfvk2).to_zcash_address(st.network()),
+                to_account2,
+            ),
+            Payment::without_memo(
+                SaplingPoolTester::fvk_default_address(&dfvk3).to_zcash_address(st.network()),
+                to_account3,
+            ),
+            Payment::without_memo(external.to_zcash_address(st.network()), to_external),
+        ])
+        .unwrap();
+
+        let change_strategy = single_output_change_strategy(
+            StandardFeeRule::Zip317,
+            None,
+            SaplingPoolTester::SHIELDED_PROTOCOL,
+        );
+        let input_selector = GreedyInputSelector::new();
+        let txid = st
+            .spend(
+                &input_selector,
+                &change_strategy,
+                &usk1,
+                request,
+                OvkPolicy::Sender,
+                ConfirmationsPolicy::MIN,
+            )
+            .unwrap()[0];
+
+        let (h, _) = st.generate_next_block_including(txid);
+        st.scan_cached_blocks(h, 1);
+
+        let history = st.wallet().get_tx_history().unwrap();
+        let row_for = |account| {
+            history
+                .iter()
+                .find(|tx| tx.txid() == txid && tx.account_id() == &account)
+                .unwrap_or_else(|| panic!("{account:?} has a row for the transaction"))
+        };
+        let sender = row_for(account1);
+
+        // The one funding note, counted once.
+        assert_eq!(sender.total_spent(), note_value);
+        assert_eq!(sender.spent_note_count(), 1);
+
+        // The three outputs the wallet created for a recipient address, counted once each.
+        assert_eq!(sender.sent_note_count(), 3);
+
+        // Everything the transaction did not pay out or spend on the fee returns to account 1
+        // as change, and change is all it receives.
+        let fee = sender
+            .fee_paid()
+            .expect("the wallet created the transaction");
+        let paid_out = (to_account2 + to_account3 + to_external + fee).unwrap();
+        assert!(sender.has_change());
+        assert_eq!(sender.received_note_count(), 0);
+        assert_eq!(
+            sender.total_received(),
+            (note_value - paid_out).unwrap(),
+            "the change returned to the sending account, counted once",
+        );
+        assert_eq!(sender.account_value_delta(), -ZatBalance::from(paid_out));
+
+        // The recipient accounts' own rows are unaffected: each spent nothing and received the
+        // payment made to it.
+        for (account, paid) in [(account2, to_account2), (account3, to_account3)] {
+            let recipient = row_for(account);
+            assert_eq!(recipient.total_spent(), Zatoshis::ZERO);
+            assert_eq!(recipient.total_received(), paid);
+            assert_eq!(recipient.received_note_count(), 1);
+        }
+    }
+
+    /// Properties of [`get_next_available_address`] for requests that allow a transparent
+    /// receiver.
+    ///
+    /// [`get_next_available_address`]: super::get_next_available_address
+    #[cfg(feature = "transparent-inputs")]
+    pub(crate) mod transparent_requests {
+        use std::collections::BTreeSet;
+
+        use proptest::{
+            array::uniform32, collection::vec, prelude::*, strategy::ValueTree,
+            test_runner::TestRunner,
+        };
+        use rusqlite::named_params;
+        use transparent::address::TransparentAddress;
+        use zcash_address::unified::{
+            Encoding as _, Ivk, Revision, Uitem, Uivk, Zip273Receiver, Zip273Receivers,
+            Zip273Scheme,
+        };
+        use zcash_client_backend::data_api::{
+            Account as _, AccountBirthday, AccountPurpose, AccountSource, ChangeReceivers,
+            WalletWrite,
+            chain::ChainState,
+            testing::{TestBuilder, TestState},
+        };
+        use zcash_keys::{
+            address::TransparentReceiver,
+            keys::{
+                AddressGenerationError, UnifiedAddressRequest, UnifiedFullViewingKey,
+                UnifiedIncomingViewingKey,
+                testing::{arb_transparent_allowing_request, arb_unified_spending_key},
+                transparent::{
+                    IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope,
+                },
+            },
+        };
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::{
+            PoolType,
+            consensus::{Network, NetworkType, Parameters as _},
+            local_consensus::LocalNetwork,
+        };
+
+        use crate::{
+            AccountUuid, GapLimits,
+            error::SqliteClientError,
+            testing::db::{TestDb, TestDbFactory, test_clock},
+            wallet::{
+                ViewingKey, add_account, encoding::KeyScope, get_account_ref,
+                get_next_available_address,
+            },
+        };
+
+        /// Returns a test state without accounts, and a birthday at the height just below
+        /// Sapling activation.
+        pub(crate) fn test_state() -> (TestState<(), TestDb, LocalNetwork>, AccountBirthday) {
+            let st = TestBuilder::new()
+                .with_data_store_factory(TestDbFactory::default())
+                .build();
+            let birthday = AccountBirthday::from_parts(
+                ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
+                None,
+            );
+            (st, birthday)
+        }
+
+        /// Draws one value from `strategy`, for a fixture that a whole property shares.
+        fn draw<S: Strategy>(strategy: S) -> S::Value {
+            strategy
+                .new_tree(&mut TestRunner::default())
+                .expect("the strategy generates a value")
+                .current()
+        }
+
+        /// Asserts that an account whose key has only a transparent item serves any sequence
+        /// of requests that allow a transparent receiver from the transparent issue window.
+        ///
+        /// Call `i` returns the `i`-th unexposed index of the issue window, which is `[0, W)`
+        /// since no payment is settled, with `derive(index)` as its transparent receiver. Once
+        /// those indices are used, a call returns [`SqliteClientError::ReachedGapLimit`] at the
+        /// window end. Each case runs in a transaction that is rolled back.
+        pub(crate) fn check_transparent_only_issuance(
+            st: &TestState<(), TestDb, LocalNetwork>,
+            account_uuid: AccountUuid,
+            derive: impl Fn(NonHardenedChildIndex) -> TransparentAddress,
+        ) {
+            let gap_limits = GapLimits::default();
+            let window_len = gap_limits.external().get();
+            let max_calls = usize::try_from(window_len).unwrap() + 1;
+            TestRunner::default()
+                .run(
+                    &vec(arb_transparent_allowing_request(), 1..=max_calls),
+                    |requests| {
+                        let tx = st.wallet().db().conn.unchecked_transaction().unwrap();
+                        let account_ref = get_account_ref(&tx, account_uuid).unwrap();
+                        let exposed: BTreeSet<u32> = tx
+                            .prepare(
+                                "SELECT transparent_child_index FROM addresses
+                                 WHERE account_id = :account_id AND key_scope = :key_scope
+                                 AND exposed_at_height IS NOT NULL
+                                 AND transparent_child_index IS NOT NULL",
+                            )
+                            .unwrap()
+                            .query_map(
+                                named_params![
+                                    ":account_id": account_ref.0,
+                                    ":key_scope": KeyScope::EXTERNAL.encode(),
+                                ],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                            .collect::<Result<_, _>>()
+                            .unwrap();
+                        let mut exp_indices = (0..window_len).filter(|i| !exposed.contains(i));
+
+                        for request in requests {
+                            let result = get_next_available_address(
+                                &tx,
+                                st.network(),
+                                &test_clock(),
+                                account_uuid,
+                                request,
+                                &gap_limits,
+                            );
+                            match exp_indices.next() {
+                                Some(exp_index) => {
+                                    let (ua, j) = result
+                                        .map_err(|e| {
+                                            TestCaseError::fail(format!("{request:?}: {e:?}"))
+                                        })?
+                                        .expect("the account exists");
+                                    let index = NonHardenedChildIndex::try_from(j).unwrap();
+                                    prop_assert_eq!(index.index(), exp_index);
+                                    prop_assert_eq!(
+                                        ua.transparent().and_then(TransparentReceiver::legacy),
+                                        Some(&derive(index))
+                                    );
+                                }
+                                None => prop_assert!(
+                                    matches!(
+                                        result,
+                                        Err(SqliteClientError::ReachedGapLimit(
+                                            TransparentKeyScope::EXTERNAL,
+                                            end,
+                                        )) if end == window_len
+                                    ),
+                                    "{:?}: the issue window is used up",
+                                    request
+                                ),
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+
+        /// An account imported from a P2PKH-only UFVK serves every request that allows a
+        /// transparent receiver from the transparent issue window.
+        #[test]
+        fn p2pkh_only_account_serves_transparent_allowing_requests_from_the_issue_window() {
+            let (mut st, birthday) = test_state();
+            let usk = draw(arb_unified_spending_key(Network::TestNetwork));
+            let pubkey = usk
+                .to_unified_full_viewing_key()
+                .p2pkh()
+                .cloned()
+                .expect("the key has a transparent item");
+            let ufvk = UnifiedFullViewingKey::new(
+                Some(pubkey.clone()),
+                None,
+                #[cfg(feature = "orchard")]
+                None,
+            )
+            .unwrap();
+            let account = st
+                .wallet_mut()
+                .import_account_ufvk("p2pkh", &ufvk, &birthday, AccountPurpose::ViewOnly, None)
+                .unwrap();
+            st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+            let external = pubkey.derive_external_ivk().unwrap();
+            check_transparent_only_issuance(&st, account.id(), |index| {
+                external.derive_address(index).unwrap()
+            });
+        }
+
+        /// An account whose key has only a post-quantum P2SH list has no transparent item, so
+        /// it reports that no receiver satisfies a request that allows P2PKH, instead of
+        /// reporting a full transparent window.
+        #[test]
+        fn pq_p2sh_only_account_reports_no_satisfiable_receiver() {
+            let (mut st, birthday) = test_state();
+            let commitments = draw((uniform32(any::<u8>()), uniform32(any::<u8>())));
+            let receivers = Zip273Receivers::from_receivers(&[
+                Zip273Receiver::from_parts(Zip273Scheme::BONSAI, commitments.0),
+                Zip273Receiver::from_parts(Zip273Scheme::BONSAI, commitments.1),
+            ])
+            .unwrap();
+            let container =
+                Uivk::try_from_items(Revision::R2, vec![Uitem::Data(Ivk::Zip273(receivers))])
+                    .unwrap();
+            let network_type: NetworkType = st.network().network_type();
+            let uivk =
+                UnifiedIncomingViewingKey::decode(st.network(), &container.encode(&network_type))
+                    .unwrap();
+            let change = ChangeReceivers::from_uivk(&uivk);
+            assert!(change.can_receive(PoolType::ZIP273_TRANSPARENT));
+            assert!(!change.can_receive(PoolType::LEGACY_TRANSPARENT));
+            let account = st
+                .wallet_mut()
+                .db_mut()
+                .transactionally(|wdb| {
+                    add_account(
+                        wdb.conn.0,
+                        &wdb.params,
+                        "pq-only",
+                        &AccountSource::Imported {
+                            purpose: AccountPurpose::ViewOnly,
+                            key_source: None,
+                        },
+                        ViewingKey::incoming(uivk)?,
+                        &birthday,
+                        &GapLimits::default(),
+                    )
+                })
+                .unwrap();
+            st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+            assert!(matches!(
+                st.wallet_mut()
+                    .get_next_available_address(account.id(), UnifiedAddressRequest::ALLOW_ALL),
+                Err(SqliteClientError::AddressGeneration(
+                    AddressGenerationError::NoSatisfiableReceiver
+                ))
+            ));
+        }
+>>>>>>> 9dde1a2e5ec072571723e2537ae53f36e4c82421
     }
 }
 
