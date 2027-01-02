@@ -321,6 +321,7 @@ mod tests {
                 .create_unbootstrapped()
                 .unwrap(),
             timeouts: Default::default(),
+            tls_config: None,
         };
         let exchanges = Exchanges::builder(Quote(7)).with(Unavailable).build();
         let quote = exchanges.trusted.query(&client).await.unwrap();

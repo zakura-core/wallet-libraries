@@ -6,6 +6,7 @@
 use std::{fmt, io, path::Path, sync::Arc, time::Duration};
 
 use arti_client::{TorClient, config::TorClientConfigBuilder};
+use tokio_rustls::rustls::{ClientConfig, client::Resumption};
 use tor_rtcompat::PreferredRuntime;
 use tracing::debug;
 
@@ -106,6 +107,7 @@ impl Timeouts {
 pub struct Client {
     inner: Arc<TorClient<PreferredRuntime>>,
     timeouts: Timeouts,
+    tls_config: Option<Arc<ClientConfig>>,
 }
 
 impl Client {
@@ -161,7 +163,11 @@ impl Client {
         let inner = client_builder.create_bootstrapped().await?;
         debug!("Tor bootstrapped");
 
-        Ok(Self { inner, timeouts })
+        Ok(Self {
+            inner,
+            timeouts,
+            tls_config: None,
+        })
     }
 
     /// Ensures the Tor client is bootstrapped.
@@ -198,13 +204,41 @@ impl Client {
     /// (Connections made with clones of the returned `tor::Client` may share circuits
     /// with each other.)
     ///
-    /// The returned handle uses the same [`Timeouts`] as this one.
+    /// The returned handle uses the same [`Timeouts`] and TLS config as this one.
     #[must_use]
     pub fn isolated_client(&self) -> Self {
         Self {
             inner: self.inner.isolated_client(),
             timeouts: self.timeouts,
+            tls_config: self.tls_config.clone(),
         }
+    }
+
+    /// Returns this handle with its HTTPS requests completing the TLS handshake over
+    /// the Tor stream with `config`.
+    ///
+    /// This covers [`Self::http_get`], [`Self::http_post`] and the helpers built on
+    /// them, including on retries. gRPC connections to `lightwalletd` keep their own
+    /// TLS settings.
+    ///
+    /// The handle uses a copy of `config` that offers only `http/1.1` over ALPN, since
+    /// requests use HTTP/1.1. The copy never resumes sessions or sends early data, so
+    /// session tickets can't link isolated circuits.
+    ///
+    /// The config only protects `https` URLs. `http` requests stay cleartext from the
+    /// Tor exit, so callers sending sensitive data must refuse `http` URLs.
+    ///
+    /// Without a supplied config, each HTTPS request builds one that trusts the webpki
+    /// roots and uses rustls's process-default crypto provider. This doesn't isolate
+    /// the handle's circuits from other clones; see [`Self::isolated_client`].
+    #[must_use]
+    pub fn with_tls_config(mut self, config: Arc<ClientConfig>) -> Self {
+        let mut config = ClientConfig::clone(&config);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.resumption = Resumption::disabled();
+        config.enable_early_data = false;
+        self.tls_config = Some(Arc::new(config));
+        self
     }
 
     /// Changes the client's current dormant mode, putting background tasks to sleep or
