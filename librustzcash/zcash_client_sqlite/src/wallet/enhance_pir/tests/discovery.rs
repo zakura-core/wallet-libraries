@@ -1,6 +1,7 @@
 use super::*;
 use group::{Group, GroupEncoding};
 use orchard::{
+    bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN,
     keys::{FullViewingKey, OutgoingViewingKey},
     note::{ExtractedNoteCommitment, NoteVersion},
     note_encryption::{IronwoodDomain, IronwoodNoteEncryption, JoinSplitOutput},
@@ -687,7 +688,7 @@ fn joinsplit_output(
         cmx: output.cmx().to_bytes().to_vec(),
         ephemeral_key: output.ephemeral_key().0.to_vec(),
         ciphertext: compact.to_vec(),
-        ..Default::default()
+        opaque_payload: vec![0; OPAQUE_PAYLOAD_LEN],
     };
     let record = EnhanceRecord::from_parts(EnhanceRecordParts {
         enc_ciphertext_suffix: suffix.try_into().unwrap(),
