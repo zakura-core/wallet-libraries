@@ -163,6 +163,13 @@ wallet, an index that was given out but never paid can be given out again, also 
 So can a paid one until such a restore has found its payment: finish the restore before giving out an
 address.
 
+An app that asks for an address inside a larger database transaction must show it only after the
+commit. If that transaction fails, the count is not saved, and the same index can be given out again.
+
+An address that does not ask for tags can still be paid after the wallet changes to PIR. PIR can't
+find such a payment. It stays hidden until the wallet does a full scan, which finds payments to both
+kinds.
+
 The address at `(s, j)` is the Ironwood address of the payment viewing key at diversifier index
 `j` in scope `s`, with the ML-KEM key of `(s, j)`:
 
