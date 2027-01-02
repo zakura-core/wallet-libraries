@@ -16,6 +16,11 @@ and this library adheres to Rust's notion of
 - `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
   payments, and scanned those from before a restore in full.
 
+### Changed
+
+- From NU9, Ironwood notes of 5,000 zatoshis or less count in the balance and can be spent. The fee
+  then depends on the size of a transaction, so such a note can fill an empty slot for free.
+
 ### Fixed
 
 - Importing an account while searching by tag keeps previously scanned untagged payments

@@ -421,7 +421,7 @@ impl AccountBalance {
     }
 
     /// Returns the [`Balance`] of Ironwood funds in the account, without those of
-    /// [`Self::switched_ironwood_balance`].
+    /// [`Self::switched_ironwood_balance`]. From NU9 on, this counts no note as uneconomic either.
     pub fn ironwood_balance(&self) -> &Balance {
         &self.ironwood_balance
     }
@@ -1905,8 +1905,9 @@ pub trait InputSource {
     /// `confirmations_policy` requires, except those in `exclude` and those that `lock_filter`
     /// rules out.
     ///
-    /// Leaves out a note while a later block that may spend it is unscanned. Unlike the other
-    /// selectors, it includes notes too small for an ordinary transaction to spend.
+    /// Leaves out a note while a later block that may spend it is unscanned. It includes
+    /// notes too small for an ordinary transaction to spend, as the other selectors do with
+    /// Ironwood notes from NU9 on.
     ///
     /// Ordinary transactions cannot spend them. A Bonsai payment does, with paths in the
     /// rehashed Ironwood note tree.
@@ -2137,6 +2138,9 @@ pub trait HybridAddressStore: WalletRead {
     /// Take the next unused address index of a switched account, and save the raised count before
     /// returning. Two calls must never return the same index, also from two connections to one
     /// store.
+    ///
+    /// If the caller has a transaction open, the count is saved only when that commits. After a
+    /// rollback the same index can be returned again, so the caller must not use it before.
     ///
     /// The address at a new index could not have received earlier payments, so stores may keep
     /// completed history. Blocks above an unread one must be queued again, as in

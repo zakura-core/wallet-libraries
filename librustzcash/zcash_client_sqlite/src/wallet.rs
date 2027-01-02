@@ -2847,8 +2847,8 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     )?;
 
     #[allow(clippy::too_many_arguments)]
-    fn with_pool_balances<F>(
-        nu7_activation_height: Option<zcash_protocol::consensus::BlockHeight>,
+    fn with_pool_balances<P: consensus::Parameters, F>(
+        params: &P,
         tx: &rusqlite::Connection,
         target_height: TargetHeight,
         anchor_height: Option<BlockHeight>,
@@ -2874,6 +2874,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
             switched_note,
             ..
         } = table_constants::<SqliteClientError>(protocol)?;
+        let nu7_activation_height = params.activation_height(NetworkUpgrade::Nu7);
 
         // If the shard containing the anchor height contains any unscanned ranges that start
         // below or including that height, none of our shielded balance is currently spendable.
@@ -3033,7 +3034,9 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
                 uneconomic_value,
             ) = {
                 let zero = Zatoshis::ZERO;
-                if value <= common::uneconomic_note_value(is_switched) {
+                if value
+                    <= common::uneconomic_note_value(params, protocol, is_switched, target_height)
+                {
                     (zero, zero, zero, zero, value)
                 } else if is_spendable && is_locked {
                     // Only notes that would otherwise be spendable are counted as locked; a
@@ -3069,10 +3072,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     {
         let orchard_trace = tracing::info_span!("orchard_balances").entered();
         with_pool_balances(
-            zcash_protocol::consensus::Parameters::activation_height(
-                params,
-                zcash_protocol::consensus::NetworkUpgrade::Nu7,
-            ),
+            params,
             tx,
             target_height,
             anchor_height,
@@ -3104,10 +3104,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
     {
         let ironwood_trace = tracing::info_span!("ironwood_balances").entered();
         with_pool_balances(
-            zcash_protocol::consensus::Parameters::activation_height(
-                params,
-                zcash_protocol::consensus::NetworkUpgrade::Nu7,
-            ),
+            params,
             tx,
             target_height,
             anchor_height,
@@ -3142,10 +3139,7 @@ pub(crate) fn get_wallet_summary<P: consensus::Parameters>(
 
     let sapling_trace = tracing::info_span!("sapling_balances").entered();
     with_pool_balances(
-        zcash_protocol::consensus::Parameters::activation_height(
-            params,
-            zcash_protocol::consensus::NetworkUpgrade::Nu7,
-        ),
+        params,
         tx,
         target_height,
         anchor_height,

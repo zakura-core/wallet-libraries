@@ -163,6 +163,13 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
     /// Both kinds take their index from one saved count, because whoever sees both kinds at one
     /// index can link them. Keep the address to show it again. Each call uses up an index, and a
     /// wallet restored from its seed alone looks only a few unpaid addresses ahead.
+    ///
+    /// Inside a larger database transaction, the index is saved only when that transaction commits.
+    /// Show the address after the commit, and discard it if the transaction fails: a later call can
+    /// give out the same index again, also as the other kind.
+    ///
+    /// An address that does not ask for tags can still be paid after the wallet changes to
+    /// searching by tag. Only a full scan finds such a payment, so it stays hidden until then.
     pub fn issue_address<D: HybridAddressStore<AccountId = A>>(
         &self,
         db: &mut D,

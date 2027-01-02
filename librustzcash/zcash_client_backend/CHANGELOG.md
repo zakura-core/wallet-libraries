@@ -16,10 +16,10 @@ and this library adheres to Rust's notion of
   `EnhancePirStorage::ironwood_payload` and the account’s switched viewing key. The `recipient` of
   `IronwoodOutgoingResult::Recovered` is now optional, since a hybrid payment does not show the
   whole address.
-- A hybrid address that asks senders for discovery tags has the provisional prefix `zpir` in place
-  of a flag inside a `zu` address, and every hybrid receiver is one byte shorter. Issue all
-  experimental hybrid addresses again, including those without the flag. Keystone firmware must
-  read the new addresses before a device can pay one.
+- A hybrid address that asks senders for discovery tags has the provisional prefix `zd` in place
+  of a flag inside a `zu` address. A `zu` address is one byte shorter. A `zd` address keeps a byte
+  of flags, which must be zero. Issue all experimental hybrid addresses again. Keystone firmware
+  must read the new addresses before a device can pay one.
 - `pq_shielded::hybrid_ironwood::WalletHistory::issue_address` no longer takes an index. Each call
   gives out a new address at the next unused index, so an address with a request for tags and one
   without never share an index, which would link them. Keep the address to show it again, and issue
@@ -32,6 +32,13 @@ and this library adheres to Rust's notion of
   searched before are not searched again.
 
 ### Added
+
+- From NU9, an account can keep its existing keys instead of switching them.
+  `pq_shielded::Request::ExistingKeyPayment` pays from its Ironwood notes with its spending key and
+  keeps the change there, `Request::MoveOrchard` moves its Orchard notes to the same keys, and
+  `Shielding::propose_to_existing_key` shields coins for them. `largest_existing_key_payment` is the
+  most that one payment can send, and `propose_max_existing_key_payment` proposes that. Accounts on a
+  Keystone and payments to hybrid addresses still need switched keys.
 
 - `WalletRead::unplaced_hybrid_notes` lets a scan recognize previously received notes after a
   rewind when neither the full transaction nor the hybrid payload is available. By default
