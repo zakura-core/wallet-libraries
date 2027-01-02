@@ -878,6 +878,7 @@ pub(crate) fn apply_records<P: Parameters>(
         if keys.is_empty() {
             return Ok(result);
         }
+        let public_authority = transparent_ledger::retains_public_authority(tx, configured)?;
         let compact = CompactTx::decode(&*bytes)
             .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
         let view = compact
@@ -888,18 +889,28 @@ pub(crate) fn apply_records<P: Parameters>(
         for (i, ((request, record), outcome)) in records.iter().zip(outcomes).enumerate() {
             let id = request.request_id();
             let position = u64::from(request.position());
-            let known: Option<bool> = tx
+            // Whether the wallet expects a record here, and whether it still asks for it.
+            let wanted: Option<bool> = tx
                 .query_row(
-                    "SELECT record IS NOT NULL FROM hybrid_enhance_outputs WHERE txid = ?1
-                     AND output_index = ?2 AND commitment_tree_position = ?3",
-                    rusqlite::params![txid.as_ref(), id.output_index(), position],
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM transactions t {ACTIVE_MEMO_TX}
+                             AND t.txid = o.txid AND {LACKS_SENDER_RECORD})
+                         FROM hybrid_enhance_outputs o WHERE o.txid = :txid
+                         AND o.output_index = :index AND o.commitment_tree_position = :position"
+                    ),
+                    named_params![
+                        ":public_authority": public_authority,
+                        ":txid": txid.as_ref(),
+                        ":index": id.output_index(),
+                        ":position": position,
+                    ],
                     |row| row.get(0),
                 )
                 .optional()?;
-            match (known, *outcome) {
-                (None, _) | (Some(true), EnhancePirStoreResult::AlreadyResolved) => continue,
+            match (wanted, *outcome) {
+                (None, _) | (Some(false), EnhancePirStoreResult::AlreadyResolved) => continue,
                 // Only the sender's history still needed this record.
-                (Some(false), EnhancePirStoreResult::AlreadyResolved) => {
+                (Some(true), EnhancePirStoreResult::AlreadyResolved) => {
                     *outcome = EnhancePirStoreResult::Stored;
                 }
                 _ => (),

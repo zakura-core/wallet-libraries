@@ -2454,14 +2454,15 @@ async fn private_sender_recovery_works_in_any_order_and_with_transparent_outputs
     use TransparentLedgerMode::{PrivateRequired, Public};
     use zcash_client_backend::data_api::{
         enhance_pir::{
-            EnhancePirWork, EnhancePirWrite, EnhanceRecord, EnhanceRecordParts,
-            EnhanceTransactionMetadata,
+            EnhancePirStoreResult, EnhancePirWork, EnhancePirWrite, EnhanceRecord,
+            EnhanceRecordParts, EnhanceTransactionMetadata,
         },
         transparent_ledger::TransparentLedgerWrite as _,
     };
 
     /// Answers private queries until none is left.
     fn answer(st: &mut Wallet, bodies: &[Transaction; 2], transparent: bool) {
+        let mut public = None;
         for _ in 0..10 {
             let work = st.wallet().db().transaction_enhancement_work().unwrap();
             let mut asked = false;
@@ -2493,7 +2494,13 @@ async fn private_sender_recovery_works_in_any_order_and_with_transparent_outputs
                             metadata: EnhanceTransactionMetadata::new(expiry, Some(800)).unwrap(),
                         });
                         let db = st.wallet_mut().db_mut();
-                        db.apply_ironwood_enhance_record(request, &record).unwrap();
+                        let result = db.apply_ironwood_enhance_record(request, &record).unwrap();
+                        // A reply that arrives after the switch to a public lookup changes nothing.
+                        if public == Some(tx.txid()) {
+                            assert_eq!(result, EnhancePirStoreResult::AlreadyResolved);
+                        } else if result == EnhancePirStoreResult::LwdRequired {
+                            public = Some(tx.txid());
+                        }
                     }
                     EnhancePirWork::Suspended(_) => (),
                 }
