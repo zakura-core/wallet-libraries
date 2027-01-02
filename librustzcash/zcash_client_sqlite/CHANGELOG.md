@@ -9,6 +9,10 @@ and this library adheres to Rust's notion of
 
 ### Added
 
+- Enhance PIR uses the payload saved during scanning or payment discovery to read hybrid memos.
+- A new migration retains encrypted Enhance records for wallet-funded hybrid payments.
+  Rewinding a compact transaction removes its saved records, and the wallet asks for them again.
+
 - `WalletDb` lets a wallet that searches by tag send once it searched the blocks with its own
   payments, and scanned those from before a restore in full.
 

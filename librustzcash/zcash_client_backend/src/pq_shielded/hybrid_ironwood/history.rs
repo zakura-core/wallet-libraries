@@ -1,7 +1,7 @@
 //! Reconstruct authenticated channels from the surviving chain in mining order.
 use super::*;
 use crate::{
-    data_api::{HybridAddressStore, HybridHistory},
+    data_api::{Account as _, HybridAddressStore, HybridHistory},
     pq_shielded::Error,
 };
 use zcash_primitives::block::BlockHash;
@@ -67,10 +67,17 @@ impl<A: Copy + Eq + std::hash::Hash> WalletHistory<A> {
             tracker.watch_addresses(counts.get(&account).copied().unwrap_or_default());
             let mut complete = Self::coverage(db, account, by_tag).map_err(Error::Wallet)?;
             let mut read = db.hybrid_transactions(account).map_err(Error::Wallet)?;
+            let existing = db.get_account(account).map_err(Error::Wallet)?;
+            let existing = existing.as_ref().and_then(|a| a.ufvk()?.orchard());
             for (compact, funded) in &read {
                 let Some(tx) = db.get_transaction(compact.txid()).map_err(Error::Wallet)? else {
                     // A missing receipt memo has no effect on outgoing counters.
-                    complete &= !*funded;
+                    if *funded {
+                        let records = db
+                            .hybrid_enhancements(compact.txid())
+                            .map_err(Error::Wallet)?;
+                        complete &= tracker.read_private_spend(compact, &records, existing);
+                    }
                     continue;
                 };
                 if !is_compact_form(compact, &tx) {

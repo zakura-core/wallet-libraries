@@ -389,7 +389,7 @@ fn completion_retires_only_enhancement_and_survives_replay() {
             None,
             IronwoodOutgoingResult::Recovered {
                 from_account,
-                recipient: fvk.address_at(3u32, Scope::External),
+                recipient: Some(fvk.address_at(3u32, Scope::External)),
                 value: Zatoshis::const_from_u64(123),
                 memo: MemoBytes::empty(),
             },

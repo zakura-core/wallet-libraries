@@ -9,6 +9,13 @@ and this library adheres to Rust's notion of
 
 ### Changed
 
+- `WalletHistory` can restore sender counters from private output records through
+  `HybridHistory::hybrid_enhancements`. Missing records leave sending pending.
+
+- Enhance PIR can read hybrid memos when the store supplies the scanned payload through
+  `EnhancePirStorage::ironwood_payload` and the account’s switched viewing key. The `recipient` of
+  `IronwoodOutgoingResult::Recovered` is now optional, since a hybrid payment does not show the
+  whole address.
 - A hybrid address that asks senders for discovery tags has the provisional prefix `zd` in place
   of a flag inside a `zu` address. A `zu` address is one byte shorter. A `zd` address keeps a byte
   of flags, which must be zero. Issue all experimental hybrid addresses again. Keystone firmware

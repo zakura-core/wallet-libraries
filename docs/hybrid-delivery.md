@@ -364,7 +364,8 @@ same `cmx` and `epk`, it can make another payload with a prefix that opens. So w
 learned from a server's answer, the next tags included, stays provisional until the payload's
 output, with its nullifier, `cmx`, `epk` and prefix, is the one in the compact block. As with a full
 scan, the transaction ID confirms the payload itself only once the full transaction is there, and
-the memo is unchecked until then. No tag depends on the memo.
+the memo requires either the full transaction or an authenticated Enhance reply.
+No tag depends on the memo.
 **This argument has not been reviewed by a cryptographer.**
 
 ### Recovering what the wallet sent
@@ -374,6 +375,21 @@ The sender derives `hybrid_ock`, opens `out_ciphertext` to `pk_d || note_key`, o
 This restores sent amounts and memos. The encapsulation key is absent, so the
 wallet keeps a locally saved destination or leaves the address unknown. The
 recovered Ironwood receiver alone cannot reproduce the hybrid address.
+
+A restoring wallet can identify its spends from the nullifiers in compact blocks,
+even when there is no change tag. With the payload for each output, it can use
+Enhance PIR to retrieve the remaining ciphertext and sender ciphertext by
+position. The wallet checks these against the saved compact outputs and the
+funding account’s keys. It retains the encrypted replies with the compact transaction
+and rechecks every output in order when rebuilding sender counters. Missing or
+invalid outputs keep sending pending, and the wallet asks for each missing one
+once it knows that it sent the payment. A tag-only scan can omit a recipient’s
+payload, so restoration still requires scanning the historical payloads.
+
+Compact blocks can leave out the transparent parts of a payment. Enhance PIR
+says that they exist, which the wallet cannot check. It then looks up the whole
+transaction in public only if the user allows public lookups. Otherwise it marks
+these details as unsupported. Either way it restores the sender counters.
 
 ## Tags
 
@@ -489,7 +505,8 @@ block. It needs to know what it sent, not everything that it received. All of th
   wallet read these blocks without payloads before, it must queue all of them at once. Otherwise it
   can scan a spend before it finds the note, and must then read the block of the spend once more.
 - It has searched each later block with a transaction that spends its notes, by tag or in full, and
-  has that whole transaction.
+  has that whole transaction. After a full scan of the block, all its authenticated outputs from
+  Enhance PIR also suffice.
 
 So a server that is a little behind holds up a send only if the wallet sent something in the blocks
 that the server lacks. A second wallet with the same seed is not safe, as before: it can spend a

@@ -1897,6 +1897,26 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         wallet::hybrid_discovery::knows_sent(self.conn.borrow(), id, first, tip)
     }
 
+    fn hybrid_enhancements(&self, txid: TxId) -> Result<Vec<EnhanceRecord>, Self::Error> {
+        let mut stmt = self.conn.borrow().prepare_cached(
+            "SELECT output_index, record FROM hybrid_enhance_outputs
+             WHERE txid = ?1 ORDER BY output_index",
+        )?;
+        let mut rows = stmt.query([txid.as_ref()])?;
+        let mut records = vec![];
+        while let Some(row) = rows.next()? {
+            let record: Option<_> = row.get(1)?;
+            let Some(record) = record.filter(|_| row.get(0) == Ok(records.len())) else {
+                return Ok(vec![]);
+            };
+            records.push(
+                EnhanceRecord::from_bytes(record)
+                    .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?,
+            );
+        }
+        Ok(records)
+    }
+
     fn hybrid_transactions(
         &self,
         id: AccountUuid,
@@ -3221,7 +3241,15 @@ impl<C: BorrowMut<rusqlite::Connection>, P: consensus::Parameters, CL: Clock, R:
                     |row| row.get(0).map(TxRef),
                 )?;
                 for sent in recovered_sends {
-                    wallet::put_recovered_ironwood_send(db.conn.0, tx_ref, sent)?;
+                    let (from, index) = (*sent.account(), sent.index());
+                    wallet::put_recovered_ironwood_send(
+                        db.conn.0,
+                        tx_ref,
+                        from,
+                        index,
+                        sent.note_value(),
+                        sent.memo(),
+                    )?;
                 }
             }
             Ok(true)
@@ -4291,6 +4319,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                         block.height(),
                         block.block_hash(),
                         block.payloads_covered(),
+                        wallet::enhance_pir::first_output_position(block.ironwood(), tx),
                         tx.clone(),
                     )
                 })
@@ -4364,7 +4393,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             }
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, hash, covered, mut tx) in compact {
+        for (txid, height, hash, covered, first_output, mut tx) in compact {
             if !covered {
                 keep_known_payloads(self.conn.0, hash, &mut tx)?;
             }
@@ -4375,6 +4404,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",
                  rusqlite::params![txid.as_ref(), u32::from(height), hash.0, bytes])?;
+            if let Some(first) = first_output {
+                wallet::enhance_pir::expect_sender_records(self.conn.0, &tx, first)?;
+            }
         }
 
         wallet::transaction_reconfirmation::reconcile_scanned_blocks(
@@ -4439,7 +4471,15 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
         let params = self.params.clone();
         put_ironwood_outputs(self, &params, tx_ref, funding_account, &decrypted, |_| ())?;
         for sent in &sent {
-            wallet::put_recovered_ironwood_send(self.conn.0, tx_ref, sent)?;
+            let (from, index) = (*sent.account(), sent.index());
+            wallet::put_recovered_ironwood_send(
+                self.conn.0,
+                tx_ref,
+                from,
+                index,
+                sent.note_value(),
+                sent.memo(),
+            )?;
         }
         Ok(())
     }

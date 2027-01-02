@@ -1,11 +1,19 @@
 //! Accounts that keep their existing keys after NU9 and never switch.
 use super::{
-    hybrid::store_tree,
+    hybrid::{NETWORK, answer, blocks, store_tree},
     one_time::{find_one_time_notes, pay_one_time},
     *,
 };
-use zcash_client_backend::pq_shielded::{largest_existing_key_payment, prepare};
+use zcash_client_backend::{
+    data_api::{
+        chain,
+        enhance_pir::EnhancementMode,
+        transparent_ledger::{TransparentLedgerMode, TransparentLedgerWrite as _},
+    },
+    pq_shielded::{hybrid_ironwood::WalletHistory, largest_existing_key_payment, prepare},
+};
 use zcash_client_sqlite::AccountUuid;
+use zcash_protocol::consensus::NetworkUpgrade;
 
 /// The request for [`paid`] from existing keys.
 fn existing(st: &Wallet, amount: u64) -> Request {
@@ -29,7 +37,13 @@ fn held(st: &Wallet, account: AccountUuid) -> u64 {
 }
 
 /// Makes a payment, which must have these `outputs`, checks it as a node does and mines it.
-fn pay(st: &mut Wallet, account: AccountUuid, tree: TreeState, request: Request, outputs: &[u64]) {
+fn pay(
+    st: &mut Wallet,
+    account: AccountUuid,
+    tree: TreeState,
+    request: Request,
+    outputs: &[u64],
+) -> Transaction {
     let (network, keys) = (*st.network(), keys(st));
     let db = st.wallet_mut().db_mut();
     let proposal = propose(db, &network, account, request, MIN).unwrap();
@@ -50,6 +64,7 @@ fn pay(st: &mut Wallet, account: AccountUuid, tree: TreeState, request: Request,
         assert!(ovks.iter().any(recovers));
     }
     mine(st, &tx);
+    tx
 }
 
 /// Mines `tx` and a block after it, which the wallet scans.
@@ -119,6 +134,54 @@ fn a_stored_switched_key_gets_no_change() {
     let balance = &summary.account_balances()[&account];
     assert_eq!(u64::from(balance.ironwood_balance().total()), 236_000);
     assert_eq!(balance.switched_ironwood_balance().total(), Zatoshis::ZERO);
+}
+
+/// A restored wallet with both keys recovers such a payment from private replies, and then knows
+/// enough of what it sent to pay a hybrid address.
+#[test]
+fn private_replies_recover_a_payment_from_existing_keys() {
+    let mut st = fund(wallet(), Pool::Ironwood, 500_000, 0, 1, false);
+    let account = st.test_account().unwrap().id();
+    let tree = store_tree(&mut st);
+    let request = existing(&st, 200_000);
+    let tx = pay(&mut st, account, tree, request, &[200_000, 236_000]);
+
+    let (account, key) = (restore(&mut st), keys(&st).payment_viewing_key().unwrap());
+    let db = st.wallet_mut().db_mut();
+    db.set_switched_ironwood_key(account, &key).unwrap();
+    db.set_transparent_ledger_mode(TransparentLedgerMode::PrivateRequired);
+    db.apply_transparent_policy(TransparentLedgerMode::PrivateRequired)
+        .unwrap();
+    db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
+    // A full scan has the payloads of every block since NU9.
+    let (network, first) = (*st.network(), BlockHeight::from(ACTIVATION));
+    let mut full = blocks(&st, first, usize::MAX);
+    for block in &mut full.0 {
+        let nu9 = network.is_nu_active(NetworkUpgrade::Nu9, block.height());
+        block.ironwood_opaque_payloads_included = nu9;
+    }
+    let (db, count) = (st.wallet_mut().db_mut(), full.0.len());
+    chain::scan_cached_blocks(&network, &full, db, first, &chain_start(), count).unwrap();
+    answer(&mut st, &[tx.clone()], 64_000, false);
+    let details = "SELECT fee, (SELECT COUNT(*) FROM sent_notes s WHERE s.transaction_id = id_tx
+             AND s.to_address IS NOT NULL AND s.value = 200000),
+         (SELECT COUNT(*) FROM ironwood_received_notes n WHERE n.transaction_id = id_tx
+             AND n.memo IS NULL) FROM transactions WHERE txid = ?1";
+    let details = st
+        .wallet()
+        .conn()
+        .query_row(details, [tx.txid().as_ref()], |r| {
+            Ok((
+                r.get::<_, Option<u64>>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        });
+    assert_eq!(details.unwrap(), (Some(64_000), 1, 0));
+    let db = st.wallet().db();
+    let birthday = db.get_account_birthday(account).unwrap();
+    let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    assert!(history.sender_ready(account));
 }
 
 /// Orchard notes can move to the account's existing Ironwood address, where a payment spends them.
