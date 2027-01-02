@@ -2,7 +2,10 @@
 
 use thiserror::Error;
 
-use crate::{hash::NodeHash, sections::SectionLevel};
+use crate::{
+    hash::{NodeHash, Pool},
+    sections::SectionLevel,
+};
 
 /// Stands for each of the upper siblings of a row whose section is not full yet.
 ///
@@ -47,11 +50,17 @@ impl GroupLayout {
         section: SectionLevel::PRODUCTION,
     };
 
-    /// The most groups a tree can have here, which is the number of rows one table can hold.
+    /// The most rows one table can hold, and the most groups an Ironwood tree can have here.
     ///
-    /// With the production sizes this is 16,777,216 notes. A larger tree is refused, because its
-    /// last full groups would have no row.
+    /// With the production sizes this is 16,777,216 notes. A larger Ironwood tree is refused,
+    /// because its last full groups would have no row.
     pub const MAX_GROUPS: u32 = 1 << 16;
+
+    /// The most groups a Sapling or Orchard tree can have here. Their rows are split over up to
+    /// eight tables.
+    ///
+    /// With the production sizes this is 2^27 notes, as many as these trees have room for.
+    pub const MAX_SPLIT_GROUPS: u32 = 1 << 19;
 
     /// A layout with a group level from 1 to 8 that is below the section level.
     pub const fn new(group_level: u8, section: SectionLevel) -> Result<Self, GroupLayoutError> {
@@ -89,9 +98,18 @@ impl GroupLayout {
         position >> self.group
     }
 
-    /// The most notes a tree can hold here. Every pool's own tree has room for more.
-    pub const fn max_notes(self) -> u64 {
-        (Self::MAX_GROUPS as u64) << self.group
+    /// The most groups the tree of `pool` can have here.
+    pub const fn max_groups(pool: Pool) -> u32 {
+        match pool {
+            Pool::Ironwood => Self::MAX_GROUPS,
+            Pool::Sapling | Pool::Orchard => Self::MAX_SPLIT_GROUPS,
+        }
+    }
+
+    /// The most notes the tree of `pool` can hold here. An Ironwood tree itself has room for
+    /// more.
+    pub const fn max_notes(self, pool: Pool) -> u64 {
+        (Self::max_groups(pool) as u64) << self.group
     }
 
     /// The number of siblings from the root of a group up to the root of its section.
@@ -113,7 +131,7 @@ impl GroupLayout {
 
     /// Divides a number of notes that is at most [`max_notes`](Self::max_notes).
     pub(crate) const fn divide(self, notes: u64) -> Division {
-        // Each number is at most 2^24, so it fits.
+        // Each number is at most 2^27, so it fits.
         Division {
             sections: (notes / self.section.notes()) as usize,
             groups: (notes % self.section.notes() / self.group_notes()) as usize,

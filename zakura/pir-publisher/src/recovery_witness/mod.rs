@@ -93,12 +93,13 @@ impl NoteTree {
         &self.network
     }
 
-    /// How many additional notes this pool's single table can accommodate.
+    /// How many additional notes this pool's tables can accommodate.
     ///
     /// A publisher can compare this with the next block's note count before fetching leaves.
-    /// Version 1 covers at most 16,777,216 notes per pool, including the unfinished group.
+    /// The one Ironwood table covers at most 16,777,216 notes, including the unfinished group. The
+    /// tables of Sapling and Orchard cover their whole trees.
     pub fn remaining_capacity(&self) -> u64 {
-        LAYOUT.max_notes() - self.tree.notes()
+        LAYOUT.max_notes(self.pool) - self.tree.notes()
     }
 
     /// Adds a block's leaf hashes starting at `first_position`.
