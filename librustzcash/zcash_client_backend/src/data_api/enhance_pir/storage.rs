@@ -604,6 +604,7 @@ fn is_joinsplit(record: &EnhanceRecord) -> bool {
 
 /// Check the sender ciphertext even on change, where the incoming key can
 /// authenticate the memo independently. Ordinary padding also has a sender key.
+/// The rest of the record, such as whether the transaction has transparent parts, stays unchecked.
 pub fn authenticates_sender_output(
     action: crate::proto::ironwood::IronwoodOutput<'_>,
     record: &EnhanceRecord,
@@ -627,7 +628,7 @@ pub(crate) fn sender_output(
     record: &EnhanceRecord,
     key: &FullViewingKey,
 ) -> Option<SenderOutput> {
-    if !is_joinsplit(record) || record.has_transparent() {
+    if !is_joinsplit(record) {
         return None;
     }
     let rho = Option::from(Rho::from_bytes(&action.nf().ok()?.to_bytes()))?;

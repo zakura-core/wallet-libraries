@@ -1,7 +1,6 @@
 use super::*;
 use group::{Group, GroupEncoding};
 use orchard::{
-    bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN,
     keys::{FullViewingKey, OutgoingViewingKey},
     note::{ExtractedNoteCommitment, NoteVersion},
     note_encryption::{IronwoodDomain, IronwoodNoteEncryption, JoinSplitOutput},
@@ -688,7 +687,7 @@ fn joinsplit_output(
         cmx: output.cmx().to_bytes().to_vec(),
         ephemeral_key: output.ephemeral_key().0.to_vec(),
         ciphertext: compact.to_vec(),
-        opaque_payload: vec![0; OPAQUE_PAYLOAD_LEN],
+        ..Default::default()
     };
     let record = EnhanceRecord::from_parts(EnhanceRecordParts {
         enc_ciphertext_suffix: suffix.try_into().unwrap(),
@@ -707,29 +706,43 @@ fn joinsplit_output(
 
 /// A restored wallet learns whom its switched key paid in a JoinSplit, and with what memo. The
 /// empty output that fills the JoinSplit is not shown as a payment and leaves no work behind.
+/// The wallet needs no payloads for this, nor, if the old key paid, a switched key.
 #[test]
 fn a_joinsplit_payment_is_recovered_and_its_filler_retired() {
+    recover_joinsplit_payment(true, 0);
+    recover_joinsplit_payment(false, orchard::bundle::opaque_payloads::OPAQUE_PAYLOAD_LEN);
+}
+
+/// Pays from the switched key or else from the old one, and recovers the payment with Enhance PIR
+/// from a block that has payloads of the given length.
+fn recover_joinsplit_payment(switch: bool, payload: usize) {
     let mut st = unscanned_state(TestDbFactory::default(), Some(ACTIVATION));
     let account = st.test_account().unwrap().id();
-    let mut switched = OrchardPoolTester::test_account_fvk(&st).to_bytes();
-    switched[64..].copy_from_slice(&[7; 32]);
-    let switched = FullViewingKey::from_bytes(&switched).unwrap();
+    let mut key = OrchardPoolTester::test_account_fvk(&st);
     let db = st.wallet_mut().db_mut();
     db.set_enhancement_mode(EnhancementMode::PrivateIronwood);
-    db.set_switched_ironwood_key(account, &switched).unwrap();
+    if switch {
+        let mut switched = key.to_bytes();
+        switched[64..].copy_from_slice(&[7; 32]);
+        key = FullViewingKey::from_bytes(&switched).unwrap();
+        db.set_switched_ironwood_key(account, &key).unwrap();
+    }
     let (funding_height, _, nf) = st.generate_next_block(
-        &IronwoodFvk(switched.clone()),
+        &IronwoodFvk(key.clone()),
         AddressType::DefaultExternal,
         Zatoshis::const_from_u64(50_000),
     );
 
     let recipient = OrchardPoolTester::sk_to_fvk(&OrchardPoolTester::sk(&[0xf5; 32]))
         .address_at(0u32, Scope::External);
-    let ovk = switched.to_ovk(Scope::External);
+    let ovk = key.to_ovk(Scope::External);
     let memo = MemoBytes::from_bytes(b"for the bike").unwrap();
-    let (payment, payment_record) = joinsplit_output(nf.to_bytes(), recipient, &ovk, 40_000, &memo);
-    let (filler, filler_record) =
+    let (mut payment, payment_record) =
+        joinsplit_output(nf.to_bytes(), recipient, &ovk, 40_000, &memo);
+    let (mut filler, filler_record) =
         joinsplit_output([9; 32], recipient, &ovk, 0, &MemoBytes::empty());
+    payment.opaque_payload = vec![0; payload];
+    filler.opaque_payload = vec![0; payload];
     let (height, _) = st.generate_empty_block();
     let mut block = cached(&st, height);
     let metadata = block.chain_metadata.as_mut().unwrap();

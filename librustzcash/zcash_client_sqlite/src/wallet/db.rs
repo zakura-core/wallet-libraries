@@ -623,10 +623,13 @@ pub(super) const INDEX_HYBRID_DISCOVERED_AWAITS: &str = "
 CREATE INDEX idx_hybrid_discovered_blocks_awaits ON hybrid_discovered_blocks (
     awaits_height ASC
 ) WHERE awaits_height IS NOT NULL";
+/// The outputs of each saved compact transaction. `record` is the encrypted Enhance PIR reply, which
+/// the wallet asks for only if it funded the transaction, or NULL until then.
 pub(super) const TABLE_HYBRID_ENHANCE_OUTPUTS: &str = "CREATE TABLE hybrid_enhance_outputs (
                 txid BLOB NOT NULL REFERENCES hybrid_compact_transactions(txid) ON DELETE CASCADE,
                 output_index INTEGER NOT NULL,
-                record BLOB NOT NULL,
+                commitment_tree_position INTEGER NOT NULL,
+                record BLOB,
                 PRIMARY KEY (txid, output_index)
             )";
 pub(super) const TABLE_HYBRID_COMPACT: &str = "CREATE TABLE hybrid_compact_transactions (

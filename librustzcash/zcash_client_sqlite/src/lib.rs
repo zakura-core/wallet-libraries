@@ -1897,11 +1897,12 @@ impl<C: Borrow<rusqlite::Connection>, P: consensus::Parameters, CL, R> data_api:
         let mut rows = stmt.query([txid.as_ref()])?;
         let mut records = vec![];
         while let Some(row) = rows.next()? {
-            if row.get::<_, usize>(0)? != records.len() {
+            let record: Option<_> = row.get(1)?;
+            let Some(record) = record.filter(|_| row.get(0) == Ok(records.len())) else {
                 return Ok(vec![]);
-            }
+            };
             records.push(
-                EnhanceRecord::from_bytes(row.get(1)?)
+                EnhanceRecord::from_bytes(record)
                     .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?,
             );
         }
@@ -4310,6 +4311,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
                         block.height(),
                         block.block_hash(),
                         block.payloads_covered(),
+                        wallet::enhance_pir::first_output_position(block.ironwood(), tx),
                         tx.clone(),
                     )
                 })
@@ -4383,7 +4385,7 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             }
         }
         #[cfg(feature = "orchard")]
-        for (txid, height, hash, covered, mut tx) in compact {
+        for (txid, height, hash, covered, first_output, mut tx) in compact {
             if !covered {
                 keep_known_payloads(self.conn.0, hash, &mut tx)?;
             }
@@ -4394,6 +4396,9 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletDb<SqlTransaction<'_>, P
             self.conn.0.execute("INSERT INTO hybrid_compact_transactions (txid, height, block_hash, compact)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(txid) DO UPDATE SET height=excluded.height, block_hash=excluded.block_hash, compact=excluded.compact",
                  rusqlite::params![txid.as_ref(), u32::from(height), hash.0, bytes])?;
+            if let Some(first) = first_output {
+                wallet::enhance_pir::expect_sender_records(self.conn.0, &tx, first)?;
+            }
         }
 
         wallet::transaction_reconfirmation::reconcile_scanned_blocks(

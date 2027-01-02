@@ -34,7 +34,8 @@ impl RusqliteMigration for Migration {
             "CREATE TABLE hybrid_enhance_outputs (
                 txid BLOB NOT NULL REFERENCES hybrid_compact_transactions(txid) ON DELETE CASCADE,
                 output_index INTEGER NOT NULL,
-                record BLOB NOT NULL,
+                commitment_tree_position INTEGER NOT NULL,
+                record BLOB,
                 PRIMARY KEY (txid, output_index)
             );",
         )?;

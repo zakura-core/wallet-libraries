@@ -332,9 +332,14 @@ Enhance PIR to retrieve the remaining ciphertext and sender ciphertext by
 position. The wallet checks these against the saved compact outputs and the
 funding account’s keys. It retains the encrypted replies with the compact transaction
 and rechecks every output in order when rebuilding sender counters. Missing or
-invalid outputs keep sending pending. A tag-only scan can omit a recipient’s
-payload, so restoration still requires scanning the historical payloads. There
-is no public transaction lookup fallback for a protected spend.
+invalid outputs keep sending pending, and the wallet asks for each missing one
+once it knows that it sent the payment. A tag-only scan can omit a recipient’s
+payload, so restoration still requires scanning the historical payloads.
+
+Compact blocks can leave out the transparent parts of a payment. Enhance PIR
+says that they exist, which the wallet cannot check. It then looks up the whole
+transaction in public only if the user allows public lookups. Otherwise it marks
+these details as unsupported. Either way it restores the sender counters.
 
 ## Tags
 
@@ -450,7 +455,8 @@ block. It needs to know what it sent, not everything that it received. All of th
   wallet read these blocks without payloads before, it must queue all of them at once. Otherwise it
   can scan a spend before it finds the note, and must then read the block of the spend once more.
 - It has searched each later block with a transaction that spends its notes, by tag or in full, and
-  has either that whole transaction or all its authenticated outputs from Enhance PIR.
+  has that whole transaction. After a full scan of the block, all its authenticated outputs from
+  Enhance PIR also suffice.
 
 So a server that is a little behind holds up a send only if the wallet sent something in the blocks
 that the server lacks. A second wallet with the same seed is not safe, as before: it can spend a

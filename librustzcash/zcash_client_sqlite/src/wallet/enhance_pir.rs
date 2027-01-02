@@ -31,7 +31,11 @@ use crate::{AccountUuid, error::SqliteClientError};
 use super::transparent_ledger::{self, session::SessionState as TransparentSession};
 use super::{TxQueryType, get_account, memo_repr, orchard::parse_note_version};
 
-use zcash_client_backend::data_api::transparent_ledger::TransparentLedgerMode;
+use orchard::tree::MerkleHashOrchard;
+use zcash_client_backend::{
+    data_api::{ScannedBundles, transparent_ledger::TransparentLedgerMode},
+    proto::compact_formats::CompactTx,
+};
 
 // SQL fragments are macros so that `concat!` can assemble constant statements.
 // Defined before the submodules so that they can use them too.
@@ -70,14 +74,33 @@ macro_rules! active_memo_tx {
     };
 }
 
-/// Whether transaction `:tx` has queued memo, outgoing or metadata work.
+/// Whether the wallet can still use a record for output `o` of transaction `t`. The sender needs
+/// it, and can check it with a switched key (see [`expect_sender_records`]).
+macro_rules! lacks_sender_record {
+    () => {
+        "o.record IS NULL AND EXISTS(
+             SELECT 1 FROM ironwood_received_note_spends s
+             JOIN ironwood_received_notes n ON n.id = s.ironwood_received_note_id
+             JOIN switched_ironwood_keys k ON k.account_id = n.account_id
+             WHERE s.transaction_id = t.id_tx)"
+    };
+}
+
+/// Whether transaction `:tx` has queued memo, outgoing or metadata work, or lacks a record that
+/// the sender needs (see [`expect_sender_records`]).
 macro_rules! has_private_work {
     () => {
-        "(EXISTS(SELECT 1 FROM ironwood_memo_retrieval_queue q
+        concat!(
+            "(EXISTS(SELECT 1 FROM ironwood_memo_retrieval_queue q
                  JOIN ironwood_received_notes rn ON rn.id = q.received_note_id
                  WHERE rn.transaction_id = :tx)
           OR EXISTS(SELECT 1 FROM ironwood_enhance_outgoing_queue WHERE transaction_id = :tx)
-          OR EXISTS(SELECT 1 FROM ironwood_enhance_metadata_queue WHERE transaction_id = :tx))"
+          OR EXISTS(SELECT 1 FROM ironwood_enhance_metadata_queue WHERE transaction_id = :tx)
+          OR EXISTS(SELECT 1 FROM hybrid_enhance_outputs o JOIN transactions t ON t.txid = o.txid
+                 WHERE t.id_tx = :tx AND ",
+            lacks_sender_record!(),
+            "))"
+        )
     };
 }
 
@@ -103,6 +126,7 @@ type PendingOutgoingRow = ([u8; 32], u32, [u8; 32], [u8; 32], [u8; 32], [u8; 52]
 
 const ACTIVE_PRIVATE_TX: &str = active_private_tx!();
 const ACTIVE_MEMO_TX: &str = active_memo_tx!();
+const LACKS_SENDER_RECORD: &str = lacks_sender_record!();
 
 const OUTSTANDING_OUTGOING: &str = concat!(
     "
@@ -527,6 +551,12 @@ fn transaction_enhancement_work_sql(private: bool, public: bool) -> String {
              JOIN transactions t ON t.id_tx = q.transaction_id
              {ACTIVE_MEMO_TX}
                AND q.commitment_tree_position IS NOT NULL
+             UNION
+             SELECT o.commitment_tree_position, t.txid, o.output_index
+             FROM hybrid_enhance_outputs o
+             JOIN transactions t ON t.txid = o.txid
+             {ACTIVE_MEMO_TX}
+               AND {LACKS_SENDER_RECORD}
          )
          {rows}
          ORDER BY kind, ordinal, tx_index, identity, output_index"
@@ -699,9 +729,7 @@ impl<P: Parameters> EnhancePirStorage for Storage<'_, '_, P> {
     ) -> Result<Option<orchard::bundle::opaque_payloads::OpaquePayload>, Self::Error> {
         use orchard::bundle::opaque_payloads::OpaquePayload;
         use prost::Message;
-        use zcash_client_backend::proto::{
-            compact_formats::CompactTx, ironwood::IronwoodProjection,
-        };
+        use zcash_client_backend::proto::ironwood::IronwoodProjection;
 
         let bytes = self
             .tx
@@ -758,6 +786,46 @@ impl<P: Parameters> EnhancePirStorage for Storage<'_, '_, P> {
     }
 }
 
+/// The commitment tree position of the first output of `tx`, a JoinSplit transaction of the scanned
+/// block that made the commitments in `block`.
+pub(crate) fn first_output_position<N>(
+    block: &ScannedBundles<MerkleHashOrchard, N>,
+    tx: &CompactTx,
+) -> Option<u64> {
+    let mut outputs = tx.ironwood_join_splits.iter().flat_map(|js| &js.outputs);
+    let first = &outputs.next()?.cmx;
+    let made = block.commitments();
+    let index = (made.iter()).position(|(cmx, _)| cmx.to_bytes()[..] == first[..])?;
+    Some(u64::from(block.final_tree_size()) - (made.len() - index) as u64)
+}
+
+/// Expects a record for each output of a saved compact transaction that has all its payloads. Once
+/// the wallet knows that it funded the transaction, it queries the records that it lacks, whatever
+/// else it still wants to learn about it, since [`WalletHistory`] needs them all. A rewind drops
+/// them with the compact transaction.
+///
+/// [`WalletHistory`]: zcash_client_backend::pq_shielded::hybrid_ironwood::WalletHistory
+pub(crate) fn expect_sender_records(
+    conn: &Connection,
+    tx: &CompactTx,
+    first_position: u64,
+) -> Result<(), SqliteClientError> {
+    use zcash_client_backend::proto::ironwood::IronwoodProjection::CompactWithPayloads;
+    if tx.validated_ironwood(CompactWithPayloads).is_err() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO hybrid_enhance_outputs (txid, output_index, commitment_tree_position)
+         VALUES (?1, ?2, ?3) ON CONFLICT (txid, output_index)
+         DO UPDATE SET commitment_tree_position = excluded.commitment_tree_position",
+    )?;
+    for index in 0..tx.ironwood_output_count() {
+        let position = first_position + index as u64;
+        stmt.execute(rusqlite::params![tx.txid().as_ref(), index, position])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_records<P: Parameters>(
     tx: &Transaction<'_>,
     tpir_session: &TransparentSession,
@@ -769,23 +837,24 @@ pub(crate) fn apply_records<P: Parameters>(
     use zcash_client_backend::data_api::enhance_pir::{
         EnhancePirBatchRejection, EnhancePirBatchResult,
     };
-    let result = zcash_client_backend::data_api::enhance_pir::storage::validate_and_apply_records(
-        &mut Storage {
-            tx,
-            tpir_session,
-            params,
-            configured,
-            expected_generation,
-        },
-        records,
-    )?;
-    if let EnhancePirBatchResult::Committed(outcomes) = &result {
+    let mut result =
+        zcash_client_backend::data_api::enhance_pir::storage::validate_and_apply_records(
+            &mut Storage {
+                tx,
+                tpir_session,
+                params,
+                configured,
+                expected_generation,
+            },
+            records,
+        )?;
+    if let EnhancePirBatchResult::Committed(outcomes) = &mut result {
         // Save only encrypted records bound to this branch. Never persist the derived
         // channel keys. Deleting the compact transaction on rewind drops its records.
         use prost::Message;
         use zcash_client_backend::{
             data_api::enhance_pir::storage::authenticates_sender_output,
-            proto::{compact_formats::CompactTx, ironwood::IronwoodProjection},
+            proto::ironwood::IronwoodProjection,
         };
         // The batch validator has checked that every request has this txid.
         let txid = records[0].0.request_id().txid();
@@ -802,11 +871,13 @@ pub(crate) fn apply_records<P: Parameters>(
         else {
             return Ok(result);
         };
-        let funding = discovery::funding(tx, id_tx)?;
-        if funding.is_empty() {
+        let mut keys = super::switched_key::get_keys(tx)?;
+        let keys: Vec<_> = (discovery::funding(tx, id_tx)?.iter())
+            .filter_map(|(account, _)| keys.remove(account))
+            .collect();
+        if keys.is_empty() {
             return Ok(result);
         }
-        let keys = super::switched_key::get_keys(tx)?;
         let compact = CompactTx::decode(&*bytes)
             .map_err(|e| SqliteClientError::CorruptedData(e.to_string()))?;
         let view = compact
@@ -815,20 +886,30 @@ pub(crate) fn apply_records<P: Parameters>(
                 SqliteClientError::CorruptedData("Invalid stored Ironwood records".into())
             })?;
         for (i, ((request, record), outcome)) in records.iter().zip(outcomes).enumerate() {
-            if *outcome == EnhancePirStoreResult::AlreadyResolved {
-                continue;
-            }
             let id = request.request_id();
-            // A service assertion must never redirect a protected spend to a
-            // public request. Rejecting rolls back the batch, including its routing.
+            let position = u64::from(request.position());
+            let known: Option<bool> = tx
+                .query_row(
+                    "SELECT record IS NOT NULL FROM hybrid_enhance_outputs WHERE txid = ?1
+                     AND output_index = ?2 AND commitment_tree_position = ?3",
+                    rusqlite::params![txid.as_ref(), id.output_index(), position],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match (known, *outcome) {
+                (None, _) | (Some(true), EnhancePirStoreResult::AlreadyResolved) => continue,
+                // Only the sender's history still needed this record.
+                (Some(false), EnhancePirStoreResult::AlreadyResolved) => {
+                    *outcome = EnhancePirStoreResult::Stored;
+                }
+                _ => (),
+            }
+            // Rejecting rolls back the batch, including its routing.
             let authenticated =
                 view.outputs()
                     .nth(id.output_index() as usize)
                     .is_some_and(|output| {
-                        funding
-                            .iter()
-                            .filter_map(|(account, _)| keys.get(account))
-                            .any(|key| authenticates_sender_output(output, record, key))
+                        (keys.iter()).any(|key| authenticates_sender_output(output, record, key))
                     });
             if !authenticated {
                 return Ok(EnhancePirBatchResult::Rejected {
@@ -837,12 +918,11 @@ pub(crate) fn apply_records<P: Parameters>(
                 });
             }
             tx.execute(
-                "INSERT INTO hybrid_enhance_outputs (txid, output_index, record)
-                 VALUES (?1, ?2, ?3) ON CONFLICT (txid, output_index)
-                 DO UPDATE SET record = excluded.record",
-                rusqlite::params![id.txid().as_ref(), id.output_index(), record.as_ref()],
+                "UPDATE hybrid_enhance_outputs SET record = ?3 WHERE txid = ?1 AND output_index = ?2",
+                rusqlite::params![txid.as_ref(), id.output_index(), record.as_ref()],
             )?;
         }
+        retire_enhancement_if_complete(tx, id_tx)?;
     }
     Ok(result)
 }
