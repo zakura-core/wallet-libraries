@@ -1,21 +1,26 @@
 use super::{
-    CheckedHead, Error, HEADER_BYTES, LAYOUT, MAGIC, RESPONSE_BYTES, Session, SessionFile,
-    expected_table,
+    CheckedHead, Error, HEADER_BYTES, LAYOUT, MAGIC, Pool, SET_MAGIC, SessionFile, SetSessionFile,
+    Split, TABLE_RESPONSE_BYTES, expected_table,
     native::{COLS, Profile, profile},
+    set_response_bytes,
 };
 use crate::native::{NativeSecret, P8, ProfileClientExt as _};
 use rand::{Rng, rngs::OsRng};
 use std::{num::NonZeroU16, sync::Arc};
 
-/// A PIR session for the table one head names.
+/// A PIR session for the table one head names, or for the set of tables of a Sapling or Orchard
+/// head.
 #[derive(Clone)]
 pub struct Client<'a> {
     pub(super) head: CheckedHead<'a>,
     pub(super) min_queries: NonZeroU16,
-    session: Session,
+    /// How the groups are divided into tables. An Ironwood tree has one.
+    pub(super) split: Split,
+    magic: &'static [u8; 4],
     id: [u8; 32],
     profile: &'static Profile,
-    public: Arc<Vec<u8>>,
+    /// The public setup of each table.
+    publics: Arc<Vec<Vec<u8>>>,
 }
 
 /// One fresh encryption of a row selection, consumed when its response is decoded. Contains
@@ -26,7 +31,8 @@ pub(crate) struct Query {
 }
 
 impl<'a> Client<'a> {
-    /// Opens a session from the served [`SessionFile`] of the table `head` names.
+    /// Opens a session from the served file of what `head` names: a [`SessionFile`] for Ironwood,
+    /// a [`SetSessionFile`] for Sapling and Orchard.
     ///
     /// `head` has to have passed the wallet's comparison with its own chain source first. The
     /// file has to be for `network` and the head's pool, cover exactly the head's full groups,
@@ -37,22 +43,41 @@ impl<'a> Client<'a> {
         if head.layout() != LAYOUT {
             return Err(Error::Unsupported);
         }
-        let SessionFile { session, public } = SessionFile::parse(file)?;
-        let manifest = &session.manifest;
-        if manifest.network != network
-            || manifest.pool != head.pool()
-            || manifest.groups != head.table_groups()
-            || session.id()? != expected
+        let (magic, id, (served_network, pool, groups), publics) = match head.pool() {
+            Pool::Ironwood => {
+                let SessionFile { session, public } = SessionFile::parse(file)?;
+                let id = session.id()?;
+                let manifest = session.manifest;
+                let covers = (manifest.network, manifest.pool, manifest.groups);
+                (MAGIC, id, covers, vec![public])
+            }
+            Pool::Sapling | Pool::Orchard => {
+                let SetSessionFile { session, publics } = SetSessionFile::parse(file)?;
+                let id = session.id()?;
+                let manifest = session.manifest;
+                let covers = (manifest.network, manifest.pool, manifest.groups);
+                (SET_MAGIC, id, covers, publics)
+            }
+        };
+        if served_network != network
+            || pool != head.pool()
+            || groups != head.table_groups()
+            || id != expected
         {
             return Err(Error::Revision);
         }
+        // Both files state the rows and tables that follow from their groups.
+        let split = Split::new(groups)
+            .filter(|split| split.tables() == publics.len())
+            .ok_or(Error::Malformed)?;
         Ok(Self {
             head: *head,
             min_queries: NonZeroU16::MIN,
-            profile: profile(manifest.rows)?,
-            id: expected,
-            session,
-            public: Arc::new(public),
+            split,
+            magic,
+            id,
+            profile: profile(split.rows())?,
+            publics: Arc::new(publics),
         })
     }
 
@@ -64,26 +89,31 @@ impl<'a> Client<'a> {
         self
     }
 
-    /// The table ID every query names.
+    /// The ID of the table or set, which every query names.
     pub fn id(&self) -> [u8; 32] {
         self.id
     }
 
-    /// The table's manifest and public setup digest.
-    pub fn session(&self) -> &Session {
-        &self.session
+    /// How the groups are divided into tables of equal length. An Ironwood tree has one table.
+    pub fn split(&self) -> Split {
+        self.split
     }
 
-    /// The groups the table covers: `0` to this minus one.
+    /// The groups the tables cover: `0` to this minus one.
     pub fn groups(&self) -> u32 {
-        self.session.manifest.groups
+        self.split.groups()
     }
 
-    /// A fresh encrypted request for `row` of the allocated rows, with the session header and
+    /// The exact length of every answer.
+    pub fn response_bytes(&self) -> usize {
+        set_response_bytes(self.split.tables())
+    }
+
+    /// A fresh encrypted request for `row` of every table's allocated rows, with the session header and
     /// a fresh nonce. The selection stays inside the encryption, and every call encrypts anew,
     /// so a retry never repeats ciphertext.
     pub(crate) fn query(&self, row: u32) -> Result<Query, Error> {
-        let rows = self.session.manifest.rows;
+        let rows = self.split.rows();
         if row >= rows {
             return Err(Error::NotCovered(row));
         }
@@ -95,7 +125,7 @@ impl<'a> Client<'a> {
                 row as usize,
             )
             .map_err(|_| Error::Pir)?;
-        let mut body = MAGIC.to_vec();
+        let mut body = self.magic.to_vec();
         body.extend(self.id);
         body.extend(OsRng.r#gen::<[u8; 16]>());
         body.extend(upload);
@@ -103,8 +133,8 @@ impl<'a> Client<'a> {
     }
 
     /// Checks that `response` answers `query`: its exact length and echoed header.
-    fn check_response(query: &Query, response: &[u8]) -> Result<(), Error> {
-        if response.len() != RESPONSE_BYTES
+    fn check_response(&self, query: &Query, response: &[u8]) -> Result<(), Error> {
+        if response.len() != self.response_bytes()
             || response[..HEADER_BYTES] != query.body[..HEADER_BYTES]
         {
             return Err(Error::Malformed);
@@ -112,12 +142,18 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    /// The row bytes the answer to `query` carries, refusing another request's response. The
-    /// bytes are untrusted.
-    pub(crate) fn decode(&self, query: Query, response: &[u8]) -> Result<Vec<u8>, Error> {
-        Self::check_response(&query, response)?;
-        P8.decode_cols(&query.secret, &self.public, &response[HEADER_BYTES..], COLS)
-            .map_err(|_| Error::Pir)
+    /// The row bytes the answer to `query` carries from each table, in order, refusing another
+    /// request's response. The bytes are untrusted.
+    pub(crate) fn decode(&self, query: Query, response: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        self.check_response(&query, response)?;
+        response[HEADER_BYTES..]
+            .chunks_exact(TABLE_RESPONSE_BYTES)
+            .zip(self.publics.iter())
+            .map(|(answer, public)| {
+                P8.decode_cols(&query.secret, public, answer, COLS)
+                    .map_err(|_| Error::Pir)
+            })
+            .collect()
     }
 }
 

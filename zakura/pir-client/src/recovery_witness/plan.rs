@@ -4,52 +4,60 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use std::num::NonZeroU16;
 
-// Draw covers with replacement from the same groups as wanted queries.
-// A cover can select the same group as another query, even on a one-row table.
+// The rows to ask for, each below `used`, the rows that hold a group in some table.
+// Draw covers with replacement from the same rows as wanted queries.
+// A cover can select the same row as another query, even on a one-row table.
 fn plan(
-    groups: u32,
+    used: u32,
     wanted: impl IntoIterator<Item = u32>,
     min_queries: NonZeroU16,
     rng: &mut impl Rng,
-) -> Result<Vec<(u32, bool)>, Error> {
+) -> Vec<u32> {
     let wanted: BTreeSet<_> = wanted.into_iter().collect();
-    if let Some(&group) = wanted.iter().find(|&&group| group >= groups) {
-        return Err(Error::NotCovered(group));
-    }
     let count = wanted
         .len()
         .max(usize::from(min_queries.get()))
         .next_power_of_two();
-    let mut entries: Vec<_> = wanted.into_iter().map(|g| (g, true)).collect();
-    entries.resize_with(count, || (rng.gen_range(0..groups), false));
-    entries.shuffle(rng);
-    Ok(entries)
+    let mut rows: Vec<_> = wanted.into_iter().collect();
+    rows.resize_with(count, || rng.gen_range(0..used));
+    rows.shuffle(rng);
+    rows
 }
 
 struct PlannedQuery {
-    group: u32,
-    wanted: bool,
+    row: u32,
     query: Query,
 }
 
 impl Client<'_> {
-    /// Encrypts one query per distinct wanted group, shuffled with random covers
-    /// up to a power of two respecting [the minimum](Self::with_min_queries).
+    /// Encrypts one query per distinct row that holds a wanted group, shuffled with random
+    /// covers up to a power of two respecting [the minimum](Self::with_min_queries).
+    /// Wanted groups in the same row of two tables share a query.
     /// An empty request produces only covers.
-    /// Groups outside this client's table return [`Error::NotCovered`].
+    /// Groups outside this client's tables return [`Error::NotCovered`].
     pub fn prepare(&self, wanted: impl IntoIterator<Item = u32>) -> Result<Batch<'_>, Error> {
-        let queries = plan(self.groups(), wanted, self.min_queries, &mut OsRng)?
-            .into_iter()
-            .map(|(group, wanted)| {
-                Ok(PlannedQuery {
-                    group,
-                    wanted,
-                    query: self.query(group)?,
-                })
+        let split = self.split;
+        let wanted: BTreeSet<_> = wanted.into_iter().collect();
+        if let Some(&group) = wanted.iter().find(|&&group| group >= split.groups()) {
+            return Err(Error::NotCovered(group));
+        }
+        let queries = plan(
+            split.groups().min(split.rows()),
+            wanted.iter().map(|&group| split.row_of(group)),
+            self.min_queries,
+            &mut OsRng,
+        )
+        .into_iter()
+        .map(|row| {
+            Ok(PlannedQuery {
+                row,
+                query: self.query(row)?,
             })
-            .collect::<Result<_, Error>>()?;
+        })
+        .collect::<Result<_, Error>>()?;
         Ok(Batch {
             client: self,
+            wanted,
             queries,
         })
     }
@@ -59,6 +67,7 @@ impl Client<'_> {
 /// [`Self::finish`], even when one of the requests fails.
 pub struct Batch<'a> {
     client: &'a Client<'a>,
+    wanted: BTreeSet<u32>,
     queries: Vec<PlannedQuery>,
 }
 
@@ -68,8 +77,8 @@ impl Batch<'_> {
         self.queries.iter().map(|entry| entry.query.body.as_slice())
     }
 
-    /// Checks all answers in request order, including covers. Any bad answer
-    /// fails the batch. Reuse each returned [`CheckedGroup`] for all its notes.
+    /// Checks all answers in request order, including covers and the rows of tables that hold no
+    /// wanted group. Any bad answer fails the batch. Reuse each returned [`CheckedGroup`] for all its notes.
     pub fn finish(
         self,
         responses: &[impl AsRef<[u8]>],
@@ -79,15 +88,24 @@ impl Batch<'_> {
         }
         let mut groups = BTreeMap::new();
         for (entry, response) in self.queries.into_iter().zip(responses) {
-            // Only retention depends on the wallet's selection.
-            let bytes = self.client.decode(entry.query, response.as_ref())?;
-            let checked = self
-                .client
-                .head
-                .check_group(entry.group, decode_row(&bytes)?)
-                .map_err(|_| Error::Malformed)?;
-            if entry.wanted {
-                groups.insert(entry.group, checked);
+            let rows = self.client.decode(entry.query, response.as_ref())?;
+            for (table, bytes) in rows.iter().enumerate() {
+                let Some(group) = self.client.split.group_at(table, entry.row) else {
+                    // The last table has zero rows past the last group.
+                    if bytes.iter().any(|&byte| byte != 0) {
+                        return Err(Error::Malformed);
+                    }
+                    continue;
+                };
+                let checked = self
+                    .client
+                    .head
+                    .check_group(group, decode_row(bytes)?)
+                    .map_err(|_| Error::Malformed)?;
+                // Only retention depends on the wallet's selection.
+                if self.wanted.contains(&group) {
+                    groups.insert(group, checked);
+                }
             }
         }
         Ok(groups)
@@ -100,14 +118,13 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 
-    fn plan(groups: u32, wanted: &[u32], minimum: u16, seed: u64) -> Vec<(u32, bool)> {
+    fn plan(used: u32, wanted: &[u32], minimum: u16, seed: u64) -> Vec<u32> {
         super::plan(
-            groups,
+            used,
             wanted.iter().copied(),
             NonZeroU16::new(minimum).unwrap(),
             &mut ChaCha20Rng::seed_from_u64(seed),
         )
-        .unwrap()
     }
 
     #[test]
@@ -126,14 +143,8 @@ mod tests {
             let wanted: Vec<u32> = (0..wanted).map(|g| g * 3).collect();
             let plan = plan(100, &wanted, 1, 1);
             assert_eq!(plan.len(), queries, "{wanted:?}");
-            assert!(plan.iter().all(|&(row, _)| row < 100));
-            let carried: BTreeSet<u32> = plan
-                .iter()
-                .filter(|(_, wanted)| *wanted)
-                .map(|(row, _)| *row)
-                .collect();
-            assert_eq!(carried, wanted.iter().copied().collect());
-            assert_eq!(plan.iter().filter(|(_, w)| *w).count(), wanted.len());
+            assert!(plan.iter().all(|&row| row < 100));
+            assert!(wanted.iter().all(|row| plan.contains(row)));
         }
     }
 
@@ -144,41 +155,30 @@ mod tests {
     }
 
     #[test]
-    fn repeated_groups_are_asked_once() {
+    fn repeated_rows_are_asked_once() {
         let plan = plan(100, &[7, 7, 7, 9, 9], 1, 2);
         assert_eq!(plan.len(), 2);
-        assert_eq!(plan.iter().filter(|(_, w)| *w).count(), 2);
+        assert_eq!(plan.iter().collect::<BTreeSet<_>>().len(), 2);
     }
 
     #[test]
     fn tables_of_fewer_than_four_groups_repeat_them() {
-        assert!(plan(1, &[0], 4, 3).iter().all(|&(g, _)| g == 0));
+        assert!(plan(1, &[0], 4, 3).iter().all(|&row| row == 0));
         let covers = plan(3, &[], 4, 3);
         assert_eq!(covers.len(), 4);
-        assert!(covers.iter().all(|&(row, _)| row < 3));
-    }
-
-    #[test]
-    fn groups_past_the_table_are_refused() {
-        let error = super::plan(
-            10,
-            [3, 10],
-            NonZeroU16::MIN,
-            &mut ChaCha20Rng::seed_from_u64(4),
-        );
-        assert!(matches!(error, Err(Error::NotCovered(10))));
+        assert!(covers.iter().all(|&row| row < 3));
     }
 
     #[test]
     fn wanted_rows_are_shuffled_among_covers() {
-        // Over many plans, the one wanted group lands in every position, and covers spread
+        // Over many plans, the one wanted row lands in every position, and covers spread
         // over the whole table.
         let mut positions = BTreeSet::new();
         let mut covers = BTreeSet::new();
         for seed in 0..200 {
             let plan = plan(8, &[5], 4, seed);
-            positions.insert(plan.iter().position(|(_, w)| *w).unwrap());
-            covers.extend(plan.iter().filter(|(_, w)| !*w).map(|(row, _)| *row));
+            positions.insert(plan.iter().position(|&row| row == 5).unwrap());
+            covers.extend(plan);
         }
         assert_eq!(positions, (0..4).collect());
         assert_eq!(covers, (0..8).collect());

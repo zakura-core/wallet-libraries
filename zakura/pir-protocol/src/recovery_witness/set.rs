@@ -38,10 +38,13 @@ pub const fn max_head_bytes(pool: Pool) -> usize {
     }
 }
 
+/// The bytes of one table's encrypted row in a response.
+pub const TABLE_RESPONSE_BYTES: usize = RESPONSE_BYTES - HEADER_BYTES;
+
 /// Exact length of a response from a set of `tables` tables: the echoed header, then each
 /// table's encrypted row, in order.
 pub const fn set_response_bytes(tables: usize) -> usize {
-    HEADER_BYTES + tables * (RESPONSE_BYTES - HEADER_BYTES)
+    HEADER_BYTES + tables * TABLE_RESPONSE_BYTES
 }
 
 /// How the full groups of a tree are divided into tables. The number of groups alone decides

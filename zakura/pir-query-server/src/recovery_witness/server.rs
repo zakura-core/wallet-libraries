@@ -1,10 +1,14 @@
-//! The recovery witness evaluator: one table of full group rows, prepared on its own. HTTP
+//! The recovery witness evaluators: [`Server`] holds the one table of an Ironwood tree, and
+//! [`SetServer`] the tables a Sapling or Orchard tree is split over. HTTP
 //! admission, concurrency limits and how long old tables stay are the service's.
 use super::{Error, Session, SessionFile, Table, native::profile};
 use crate::byte_table::{Database, Prepared, Refusal, Selection, Shape};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zakura_pir_protocol::recovery_witness::{HEADER_BYTES, MAGIC};
+
+mod set;
+pub use set::SetServer;
 
 impl From<Refusal> for Error {
     fn from(refusal: Refusal) -> Self {

@@ -8,6 +8,9 @@
 //! the tree, so a server that keeps serving its previous head and table until the new table
 //! is built never serves a head whose rows are missing.
 //!
+//! Sapling and Orchard trees need several tables: [`NoteTree::set_rows`], [`SetRows::build`] and
+//! [`NoteTree::set_head`] do the same for them.
+//!
 //! Formats and IDs are shared with the other roles.
 pub use zakura_pir_protocol::recovery_witness::*;
 pub use zakura_recovery_tree::{BlockHash, GroupTree, GroupTreeError, HeadBlock, NodeHash};
@@ -16,8 +19,11 @@ use crate::native::{byte_columns, prepare_byte_table};
 use std::sync::atomic::{AtomicU64, Ordering};
 use zakura_pir_protocol::recovery_witness::native::profile;
 
+mod set;
 #[cfg(test)]
 mod tests;
+
+pub use set::{BuiltSet, SetRows};
 
 /// Why a tree, table or head could not be made.
 #[derive(Debug, thiserror::Error)]
@@ -135,18 +141,16 @@ impl NoteTree {
     }
 
     /// The rows of every full group, to build their table from, or `None` if no group is full.
+    ///
+    /// This is for Ironwood. Sapling and Orchard use [`set_rows`](Self::set_rows), and get `None`
+    /// here.
     pub fn rows(&self) -> Option<TableRows> {
+        if self.pool != Pool::Ironwood {
+            return None;
+        }
         let groups = self.tree.full_groups();
         let rows = allocated_rows(groups)?;
-        let mut data = Vec::with_capacity(rows as usize * ROW_BYTES);
-        for group in 0..groups {
-            let row = self
-                .tree
-                .row(group)
-                .expect("the group is below the full groups");
-            data.extend(encode_row(&row).expect("the tree uses the table's layout"));
-        }
-        data.resize(rows as usize * ROW_BYTES, 0);
+        let data = self.copy_rows(0..groups, rows);
         let manifest = Manifest {
             network: self.network.clone(),
             pool: self.pool,
@@ -160,6 +164,20 @@ impl NoteTree {
         })
     }
 
+    /// The rows of the groups `covered`, then zero rows up to `rows`.
+    fn copy_rows(&self, covered: std::ops::Range<u32>, rows: u32) -> Vec<u8> {
+        let mut data = Vec::with_capacity(rows as usize * ROW_BYTES);
+        for group in covered {
+            let row = self
+                .tree
+                .row(group)
+                .expect("the group is below the full groups");
+            data.extend(encode_row(&row).expect("the tree uses the table's layout"));
+        }
+        data.resize(rows as usize * ROW_BYTES, 0);
+        data
+    }
+
     /// The head of the present tree after the block at `height` with `block_hash`, naming
     /// `table`.
     ///
@@ -171,24 +189,33 @@ impl NoteTree {
         height: u32,
         block_hash: BlockHash,
     ) -> Result<Head, PublishError> {
+        let table = table.map(|table| (table.table.manifest.groups, table.stamp, table.id));
+        self.head_naming(table, height, block_hash)
+    }
+
+    /// The head naming the table or set that covers a number of groups and was made from the
+    /// tree with a stamp.
+    fn head_naming(
+        &self,
+        table: Option<(u32, Stamp, [u8; 32])>,
+        height: u32,
+        block_hash: BlockHash,
+    ) -> Result<Head, PublishError> {
         let groups = self.tree.full_groups();
         let table_id = match (table, groups) {
             (None, 0) => NO_TABLE_ID,
             (None, groups) => return Err(PublishError::TableNeeded(groups)),
             (Some(_), 0) => return Err(PublishError::NoTableExpected),
-            (Some(table), groups) => {
-                let covered = table.table.manifest.groups;
-                if covered != groups {
-                    return Err(PublishError::WrongGroups {
-                        table: covered,
-                        tree: groups,
-                    });
-                }
-                if table.stamp != self.stamp {
-                    return Err(PublishError::StaleTable);
-                }
-                table.id
+            (Some((covered, _, _)), groups) if covered != groups => {
+                return Err(PublishError::WrongGroups {
+                    table: covered,
+                    tree: groups,
+                });
             }
+            (Some((_, stamp, _)), _) if stamp != self.stamp => {
+                return Err(PublishError::StaleTable);
+            }
+            (Some((_, _, id)), _) => id,
         };
         Ok(self.tree.head(HeadBlock {
             height,

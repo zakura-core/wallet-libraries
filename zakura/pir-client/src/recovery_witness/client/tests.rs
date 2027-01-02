@@ -5,7 +5,7 @@ use crate::recovery_witness::{
 };
 use std::collections::BTreeMap;
 use zakura_pir_publisher::recovery_witness::{BuiltTable, NoteTree};
-use zakura_pir_query_server::recovery_witness::server::Server;
+use zakura_pir_query_server::recovery_witness::server::{Server, SetServer};
 use zakura_recovery_tree::{HeadBlock, Leaf};
 
 const NETWORK: &str = "Testnet";
@@ -98,7 +98,7 @@ fn a_small_table_returns_exact_rows_and_zero_padding() {
     let tree = tree(5 * 256 + 10);
     let published = publish(&tree, 7);
     let client = published.client();
-    assert_eq!((client.groups(), client.session().manifest.rows), (5, 2048));
+    assert_eq!((client.groups(), client.split().rows()), (5, 2048));
     assert_eq!(client.id(), published.built.id());
 
     let rows = published.fetch(&client, &[0, 4]);
@@ -111,7 +111,10 @@ fn a_small_table_returns_exact_rows_and_zero_padding() {
     for row in [5, 2047] {
         let query = client.query(row).unwrap();
         let response = published.server.respond(&query.body).unwrap();
-        assert_eq!(client.decode(query, &response).unwrap(), vec![0; ROW_BYTES]);
+        assert_eq!(
+            client.decode(query, &response).unwrap(),
+            [vec![0; ROW_BYTES]]
+        );
     }
     assert!(matches!(client.query(2048), Err(Error::NotCovered(2048))));
 }
@@ -122,10 +125,7 @@ fn a_table_of_6719_groups_returns_rows_at_its_block_edges() {
     let tree = tree(6719 * 256 + 100);
     let published = publish(&tree, 9);
     let client = published.client();
-    assert_eq!(
-        (client.groups(), client.session().manifest.rows),
-        (6719, 8192)
-    );
+    assert_eq!((client.groups(), client.split().rows()), (6719, 8192));
     let wanted = [0, 255, 256, 2047, 2048, 6143, 6144, 6718];
     let rows = published.fetch(&client, &wanted);
     assert_eq!(rows.len(), wanted.len());
@@ -168,7 +168,7 @@ fn responses_for_other_queries_and_tables_are_refused() {
     long.push(0);
     for bad in [header, short, long] {
         assert!(matches!(
-            Client::check_response(&query, &bad),
+            client.check_response(&query, &bad),
             Err(Error::Malformed)
         ));
     }
@@ -290,10 +290,15 @@ fn sessions_open_only_for_the_table_the_head_names() {
     let mut orchard = NoteTree::new(NETWORK, Pool::Orchard).unwrap();
     let hashes: Vec<_> = (0..3 * 256 + 5).map(|p| leaf(p).hash(p)).collect();
     orchard.append(0, &hashes).unwrap();
-    let orchard = orchard.rows().unwrap().build().unwrap();
+    let orchard = orchard.set_rows().unwrap().build(|_, _| None).unwrap();
+    let orchard_file = SetSessionFile::encode(
+        orchard.manifest(),
+        orchard.publics().iter().map(Vec::as_slice),
+    )
+    .unwrap();
     assert!(matches!(
-        Client::open(&published.checked(), NETWORK, &orchard.session_file()),
-        Err(Error::Revision)
+        Client::open(&published.checked(), NETWORK, &orchard_file),
+        Err(Error::Unsupported)
     ));
 
     // A head carrying the ID of a table that covers another number of groups, or of another
@@ -312,8 +317,8 @@ fn sessions_open_only_for_the_table_the_head_names() {
     let head = tree.tree().head(block(orchard.id()));
     let head = head.check(&published.trusted).unwrap();
     assert!(matches!(
-        Client::open(&head, NETWORK, &orchard.session_file()),
-        Err(Error::Revision)
+        Client::open(&head, NETWORK, &orchard_file),
+        Err(Error::Unsupported)
     ));
 
     // A tree without a full group names no table.
@@ -385,4 +390,91 @@ fn a_filling_section_changes_the_table_and_every_row() {
     // A row of the old table no longer fits the new head.
     let stale = decode_row(&before.built.table().data[..ROW_BYTES]).unwrap();
     assert!(after.checked().check_row(0, &leaf(0), &stale).is_err());
+}
+
+/// An Orchard tree with its set and server.
+fn orchard(groups: u32) -> (NoteTree, Head, SetServer) {
+    let mut tree = NoteTree::new(NETWORK, Pool::Orchard).unwrap();
+    append(&mut tree, groups * 256 + 3);
+    let mut built = tree.set_rows().unwrap().build(|_, _| None).unwrap();
+    let head = tree.set_head(Some(&built), 7, [7; 32]).unwrap();
+    let tables = built.take_tables();
+    let server = SetServer::new::<Error>(built.manifest().clone(), None, |table| {
+        Ok(tables[table].clone())
+    })
+    .unwrap();
+    assert_eq!(server.id(), built.id());
+    (tree, head, server)
+}
+
+/// Fetches `wanted` with four queries and checks the rows against the tree.
+fn check_orchard(tree: &NoteTree, head: &Head, server: &SetServer, wanted: &[u32]) {
+    let checked = head
+        .check(&TreeState {
+            height: 7,
+            block_hash: [7; 32],
+            notes: tree.tree().notes(),
+            root: head.root().unwrap(),
+        })
+        .unwrap();
+    let client = Client::open(&checked, NETWORK, &server.session_file())
+        .unwrap()
+        .with_min_queries(NonZeroU16::new(4).unwrap());
+    let split = client.split();
+    assert_eq!(
+        client.response_bytes(),
+        HEADER_BYTES + split.tables() * 12_800
+    );
+
+    let batch = client.prepare(wanted.iter().copied()).unwrap();
+    let answers: Vec<_> = batch
+        .bodies()
+        .map(|body| server.respond(body).unwrap())
+        .collect();
+    let rows = batch.finish(&answers).unwrap();
+    assert!(rows.keys().eq(wanted));
+    for (&group, row) in &rows {
+        let expected = tree.tree().row(group).unwrap();
+        assert_eq!(row, &checked.check_group(group, expected).unwrap());
+    }
+    assert!(matches!(
+        client.prepare([split.groups()]),
+        Err(Error::NotCovered(_))
+    ));
+
+    // Each table has to answer correctly, whichever one holds the wanted group.
+    for table in 0..split.tables() {
+        let batch = client.prepare([wanted[0]]).unwrap();
+        let mut answers: Vec<_> = batch
+            .bodies()
+            .map(|body| server.respond(body).unwrap())
+            .collect();
+        answers[0][HEADER_BYTES..][table * 12_800..][..12_800].fill(0);
+        assert!(batch.finish(&answers).is_err());
+    }
+
+    // Rows past the last group have to be zero.
+    let past = split.groups() - split.covered(split.tables() - 1).start;
+    let query = client.query(past).unwrap();
+    let response = server.respond(&query.body).unwrap();
+    let rows = client.decode(query, &response).unwrap();
+    assert_eq!(rows.len(), split.tables());
+    assert_eq!(rows.last().unwrap(), &vec![0; ROW_BYTES]);
+}
+
+#[test]
+fn an_orchard_set_answers_with_checked_rows() {
+    let (tree, head, server) = orchard(300);
+    check_orchard(&tree, &head, &server, &[0, 255, 299]);
+}
+
+/// The smallest tree with two tables has 16.8 million notes.
+#[test]
+#[ignore = "builds two full-size tables; run in release mode"]
+fn one_query_answers_from_both_tables() {
+    let (tree, head, server) = orchard(65_537);
+    let split = Split::new(65_537).unwrap();
+    assert_eq!((split.tables(), split.rows()), (2, 34_816));
+    // The first two share a row number, so one query answers both.
+    check_orchard(&tree, &head, &server, &[5, 34_821, 65_536]);
 }

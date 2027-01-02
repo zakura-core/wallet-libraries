@@ -42,7 +42,7 @@ mod table;
 pub use session::{Session, SessionFile};
 pub use set::{
     MAX_TABLES, SET_MAGIC, SET_SCHEMA, SetManifest, SetSession, SetSessionFile, Split,
-    max_head_bytes, set_response_bytes,
+    TABLE_RESPONSE_BYTES, max_head_bytes, set_response_bytes,
 };
 pub use table::{Manifest, Table, decode_row, encode_row};
 
