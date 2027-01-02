@@ -1,4 +1,4 @@
-//! Private recovery witness lookups: the rows of full note groups, fetched with PIR from one table.
+//! Private recovery witness lookups: the rows of full note groups, fetched with PIR.
 //!
 //! A recovery witness is a note's Merkle path in its pool's rehashed note tree. A wallet that
 //! needs one first downloads the public head of that tree and compares its height, block hash,
@@ -10,6 +10,10 @@
 //! opens a [`Client`] for the table the head names, calls [`Client::prepare`] for all such groups at
 //! once, sends every query of the plan, and checks each returned row with
 //! [`CheckedGroup::siblings`] before storing what it returns.
+//!
+//! An Ironwood tree has one table. Sapling and Orchard trees are larger, so their rows are
+//! [`Split`] over several. One query then selects the same row of every table, and the answer
+//! holds all of these rows, so the server does not learn which table the wallet needed.
 //!
 //! # What the server sees
 //!
@@ -41,5 +45,6 @@ pub use client::Client;
 pub use plan::Batch;
 #[cfg(feature = "recovery-witness-wallet")]
 pub use wallet::{
-    UpdateError, update_recovery_witnesses, update_recovery_witnesses_with_min_queries,
+    UpdateError, update_frozen_recovery_paths, update_recovery_witnesses,
+    update_recovery_witnesses_with_min_queries,
 };

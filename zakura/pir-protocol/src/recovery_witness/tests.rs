@@ -40,7 +40,7 @@ fn table(tree: &GroupTree) -> Table {
 
 #[test]
 fn heads_beyond_the_single_table_limit_are_unsupported() {
-    let error = zakura_recovery_tree::HeadError::TooManyNotes(LAYOUT.max_notes() + 1);
+    let error = zakura_recovery_tree::HeadError::TooManyNotes(LAYOUT.max_notes(Pool::Ironwood) + 1);
     assert!(matches!(Error::from(error), Error::Unsupported));
 }
 

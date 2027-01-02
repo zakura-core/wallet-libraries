@@ -1,12 +1,14 @@
 //! The manifest and rows of a table, with the one check every role applies to them.
+use super::set::SECTION_GROUPS;
 use super::{
     Error, LAYOUT, Pool, ROW_BYTES, SCHEMA, USED_BYTES, allocated_rows, pool_byte, sha256,
 };
+use std::ops::Range;
 use zakura_recovery_tree::GroupRow;
 
 const MAGIC: [u8; 4] = *b"ZRWT";
 const VERSION: u8 = 1;
-const MAX_NETWORK_BYTES: usize = 64;
+pub(super) const MAX_NETWORK_BYTES: usize = 64;
 
 /// What a table covers. It names no block, so the same rows always have the same manifest.
 ///
@@ -50,18 +52,7 @@ impl Manifest {
     /// The bytes [`parse`](Self::parse) reads, refusing a manifest that does not validate.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
-        let mut bytes = MAGIC.to_vec();
-        bytes.push(VERSION);
-        // Both names are at most 64 bytes, so their lengths fit.
-        bytes.push(SCHEMA.len() as u8);
-        bytes.extend(SCHEMA.as_bytes());
-        bytes.push(self.network.len() as u8);
-        bytes.extend(self.network.as_bytes());
-        bytes.extend([
-            pool_byte(self.pool),
-            LAYOUT.group_level(),
-            LAYOUT.section_level().get(),
-        ]);
+        let mut bytes = encode_start(MAGIC, VERSION, SCHEMA, &self.network, self.pool);
         bytes.extend(self.groups.to_le_bytes());
         bytes.extend(self.rows.to_le_bytes());
         bytes.extend(self.data_sha256);
@@ -73,26 +64,7 @@ impl Manifest {
     /// Another magic, version, schema or layout is [`Error::Unsupported`].
     pub fn parse(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
         let mut reader = Reader(bytes);
-        if reader.take(4)? != MAGIC || reader.u8()? != VERSION {
-            return Err(Error::Unsupported);
-        }
-        let schema_len = reader.u8()?.into();
-        if reader.take(schema_len)? != SCHEMA.as_bytes() {
-            return Err(Error::Unsupported);
-        }
-        let network_len = reader.u8()?.into();
-        let network = std::str::from_utf8(reader.take(network_len)?)
-            .map_err(|_| Error::Malformed)?
-            .to_owned();
-        let pool = match reader.u8()? {
-            b'S' => Pool::Sapling,
-            b'O' => Pool::Orchard,
-            b'I' => Pool::Ironwood,
-            _ => return Err(Error::Malformed),
-        };
-        if [reader.u8()?, reader.u8()?] != [LAYOUT.group_level(), LAYOUT.section_level().get()] {
-            return Err(Error::Unsupported);
-        }
+        let (network, pool) = reader.start(MAGIC, VERSION, SCHEMA)?;
         let manifest = Self {
             network,
             pool,
@@ -105,21 +77,74 @@ impl Manifest {
     }
 }
 
+/// The fields every manifest starts with. Both names are at most 64 bytes, which the caller has
+/// checked for the network.
+pub(super) fn encode_start(
+    magic: [u8; 4],
+    version: u8,
+    schema: &str,
+    network: &str,
+    pool: Pool,
+) -> Vec<u8> {
+    let mut bytes = magic.to_vec();
+    bytes.push(version);
+    for name in [schema, network] {
+        bytes.push(name.len() as u8);
+        bytes.extend(name.as_bytes());
+    }
+    bytes.extend([
+        pool_byte(pool),
+        LAYOUT.group_level(),
+        LAYOUT.section_level().get(),
+    ]);
+    bytes
+}
+
 /// The bytes still to be read, refusing to read past their end.
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
+    /// Reads what [`encode_start`] wrote, returning the network and the pool.
+    pub(super) fn start(
+        &mut self,
+        magic: [u8; 4],
+        version: u8,
+        schema: &str,
+    ) -> Result<(String, Pool), Error> {
+        if self.take(4)? != magic || self.u8()? != version {
+            return Err(Error::Unsupported);
+        }
+        let schema_len = self.u8()?.into();
+        if self.take(schema_len)? != schema.as_bytes() {
+            return Err(Error::Unsupported);
+        }
+        let network_len = self.u8()?.into();
+        let network = std::str::from_utf8(self.take(network_len)?)
+            .map_err(|_| Error::Malformed)?
+            .to_owned();
+        let pool = match self.u8()? {
+            b'S' => Pool::Sapling,
+            b'O' => Pool::Orchard,
+            b'I' => Pool::Ironwood,
+            _ => return Err(Error::Malformed),
+        };
+        if [self.u8()?, self.u8()?] != [LAYOUT.group_level(), LAYOUT.section_level().get()] {
+            return Err(Error::Unsupported);
+        }
+        Ok((network, pool))
+    }
+
+    pub(super) fn take(&mut self, len: usize) -> Result<&'a [u8], Error> {
         let (taken, rest) = self.0.split_at_checked(len).ok_or(Error::Malformed)?;
         self.0 = rest;
         Ok(taken)
     }
 
-    fn u8(&mut self) -> Result<u8, Error> {
+    pub(super) fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, Error> {
+    pub(super) fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(
             self.take(4)?.try_into().expect("4 bytes"),
         ))
@@ -165,21 +190,34 @@ impl Table {
     pub fn validate(&self) -> Result<(), Error> {
         let m = &self.manifest;
         m.validate()?;
-        if self.data.len() != m.rows as usize * ROW_BYTES || sha256(&self.data) != m.data_sha256 {
+        if sha256(&self.data) != m.data_sha256 {
             return Err(Error::Malformed);
         }
-        let groups_per_section = 1u32 << (LAYOUT.section_level().get() - LAYOUT.group_level());
-        let full_sections = m.groups / groups_per_section;
-        let (covered, padding) = self.data.split_at(m.groups as usize * ROW_BYTES);
-        for (group, bytes) in (0u32..).zip(covered.as_chunks::<ROW_BYTES>().0) {
-            let row = decode_row(bytes)?;
-            if row.upper_siblings().is_some() != (group / groups_per_section < full_sections) {
-                return Err(Error::Malformed);
-            }
-        }
-        if padding.iter().any(|byte| *byte != 0) {
-            return Err(Error::Malformed);
-        }
-        Ok(())
+        check_rows(&self.data, m.rows, 0..m.groups, m.groups)
     }
+}
+
+/// Checks the rows of a table that covers the groups `covered` of a tree with `groups` full
+/// groups: their number, every covered row, and that the rest are zero.
+pub(super) fn check_rows(
+    data: &[u8],
+    rows: u32,
+    covered: Range<u32>,
+    groups: u32,
+) -> Result<(), Error> {
+    if data.len() != rows as usize * ROW_BYTES || covered.len() > rows as usize {
+        return Err(Error::Malformed);
+    }
+    let full_sections = groups / SECTION_GROUPS;
+    let (used, padding) = data.split_at(covered.len() * ROW_BYTES);
+    for (group, bytes) in covered.zip(used.as_chunks::<ROW_BYTES>().0) {
+        let row = decode_row(bytes)?;
+        if row.upper_siblings().is_some() != (group / SECTION_GROUPS < full_sections) {
+            return Err(Error::Malformed);
+        }
+    }
+    if padding.iter().any(|byte| *byte != 0) {
+        return Err(Error::Malformed);
+    }
+    Ok(())
 }

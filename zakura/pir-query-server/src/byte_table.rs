@@ -80,6 +80,17 @@ impl Prepared {
 
     /// Answers one encrypted query framed for the table `id`, echoing its header.
     pub(crate) fn respond(&self, id: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, Refusal> {
+        self.respond_with([self], id, body)
+    }
+
+    /// Answers one query from each of `tables`, one after another, echoing its header once. They
+    /// have to have this table's shape.
+    pub(crate) fn respond_with<'a>(
+        &self,
+        tables: impl IntoIterator<Item = &'a Self>,
+        id: &[u8; 32],
+        body: &[u8],
+    ) -> Result<Vec<u8>, Refusal> {
         let header = self.shape.header_bytes;
         if body.len() < header || &body[..4] != self.shape.magic {
             return Err(Refusal::Malformed);
@@ -96,12 +107,14 @@ impl Prepared {
             }
         }
         .map_err(|_| Refusal::Malformed)?;
-        let intermediate = self.database.multiply(&query)?;
         let mut response = body[..header].to_vec();
-        response.extend(
-            P8.pack(&self.preprocessed, &keys, &intermediate)
-                .map_err(|_| Refusal::Pir)?,
-        );
+        for table in tables {
+            let intermediate = table.database.multiply(&query)?;
+            response.extend(
+                P8.pack(&table.preprocessed, &keys, &intermediate)
+                    .map_err(|_| Refusal::Pir)?,
+            );
+        }
         Ok(response)
     }
 }
