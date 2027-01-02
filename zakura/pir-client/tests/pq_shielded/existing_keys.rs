@@ -212,6 +212,20 @@ fn small_change_at_existing_keys_pays() {
     assert_eq!((terms.inputs().len(), terms.fee()), (2, 64_000));
 }
 
+/// A payment spends the notes of the key that costs it the least, not of the one that holds the
+/// most.
+#[test]
+fn a_payment_from_existing_keys_takes_the_lowest_fee() {
+    let mut st = fund(wallet(), Pool::Ironwood, 100_000, 0, 6, false);
+    let account = st.test_account().unwrap().id();
+    let one_time = pay_one_time(&mut st, &[(0, 500_000)]);
+    find_one_time_notes(&mut st, account, &one_time);
+    let request = existing(&st, 430_000);
+    let proposal = propose(st.wallet().db(), st.network(), account, request, MIN).unwrap();
+    let terms = proposal.terms();
+    assert_eq!((terms.inputs().len(), terms.fee()), (1, 64_000));
+}
+
 /// A Keystone signs only for switched keys, and would send the change there.
 #[test]
 fn a_keystone_gets_no_request_for_existing_keys() {

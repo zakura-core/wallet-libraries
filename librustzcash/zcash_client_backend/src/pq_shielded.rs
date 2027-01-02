@@ -1138,18 +1138,19 @@ fn choose<R>(
     coins: Option<&IronwoodPayment>,
     mut eligible: Vec<InputNote<R>>,
 ) -> Option<Vec<InputNote<R>>> {
-    let covers = |values: &[u64]| terms(request, coins, values, &[]).is_some();
+    let fee = |values: &[u64]| terms(request, coins, values, &[]).map(|(fee, _)| fee);
+    let covers = |values: &[u64]| fee(values).is_some();
     let count = match request {
         Request::IronwoodPayment(_) | Request::ExistingKeyPayment(_) => {
             let mut next = 0;
-            let spent = per_key(&eligible).find_map(|notes| {
+            let covering = per_key(&eligible).filter_map(|notes| {
                 let (values, first) = (values(notes), next);
                 next += notes.len();
                 // As few as cover it, since each JoinSplit takes a fee and a proof.
                 let mut counts = 1..=values.len().min(PAYMENT_NOTES);
-                let count = counts.find(|&count| covers(&values[..count]))?;
-                Some(first..first + count)
-            })?;
+                counts.find_map(|count| Some((fee(&values[..count])?, first..first + count)))
+            });
+            let (_, spent) = covering.min_by_key(|(fee, _)| *fee)?;
             return Some(eligible.drain(spent).collect());
         }
         Request::KeySwitch(_) | Request::KeySwitchPayment(_) | Request::MoveOrchard => {
@@ -1258,9 +1259,10 @@ fn nu9_tip<D: WalletRead>(
 }
 
 /// Review a transaction that spends some of the `spendable` notes.
-/// A payment spends as few notes as cover it, largest first, but one that switches keys as many as
-/// that costs nothing more for. A key switch moves as much value as one can, and leaves notes
-/// behind that aren't worth their fee. The others spend up to two.
+/// A payment spends as few notes as cover it, largest first, from the key for which that costs the
+/// least. One that switches keys spends as many as cost nothing more. A key switch moves as much
+/// value as one can, and leaves notes behind that aren't worth their fee. The others spend up to
+/// two.
 /// If a key switch or a withdrawal finds nothing now, the error tells if notes are still waiting.
 /// No spending keys are required for review.
 pub fn propose<D, A, E>(
