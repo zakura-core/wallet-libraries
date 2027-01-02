@@ -12,16 +12,19 @@ with its `recovery-witness` feature.
 
 | Role | Package and feature | Main contents |
 | --- | --- | --- |
-| Shared formats | `zakura-pir-protocol`, `recovery-witness` | `Manifest`, `Table`, `Session`, `SessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
-| Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable` |
-| Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server` |
+| Shared formats | `zakura-pir-protocol`, `recovery-witness` | `Manifest`, `Table`, `Session`, `SessionFile`, `Split`, `SetManifest`, `SetSession`, `SetSessionFile`, `encode_row`, `decode_row`, `expected_table`, sizes and limits, and `native::profile` with the `native` feature |
+| Publication builder | `zakura-pir-publisher`, `recovery-witness` | `NoteTree`, `TableRows`, `BuiltTable`, `SetRows`, `BuiltSet` |
+| Query server | `zakura-pir-query-server`, `recovery-witness` | `server::Server`, `server::SetServer` |
 | Wallet client | `zakura-pir-client`, `recovery-witness` | `Client`, `Batch`, `CheckedGroup`, `transport` |
-| Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witnesses` |
+| Wallet step | `zakura-pir-client`, `recovery-witness-wallet` | `update_recovery_witnesses`, `update_frozen_recovery_paths` |
 
 The formats without `native` need only the path library and SHA-256. The wallet client
 compiles neither server role.
 
 ## Tables
+
+This section describes the single table of Ironwood. Sapling and Orchard have
+[several](#sapling-and-orchard).
 
 A table holds one row for each full group of a pool's tree, group `g` in row `g`. Each row
 is the group's 8,448-byte row followed by 1,792 zero bytes: five P8 packing blocks of
@@ -30,7 +33,7 @@ groups of the largest tree a head describes; rows past the covered groups are ze
 `Table::validate` checks all of this, and that a row has the siblings above its group
 exactly when its section is full.
 
-Version 1 supports **16,777,216 notes per pool** (65,536 groups of 256).
+Version 1 supports **16,777,216 Ironwood notes** (65,536 groups of 256).
 Before processing a block, compare its added note count with `NoteTree::remaining_capacity()`.
 An append crossing the limit rejects the whole block. Stop publishing new heads for that
 pool at the last accepted block. A wallet must still match the exact block and root it trusts.
@@ -47,6 +50,30 @@ setup, as Receiver's session ID is. Every head carries the ID of its table, so a
 names exactly one table, including the number of groups it covers. A tree without a full
 group has no table, and its head carries the all-zero ID, which no SHA-256 output takes in
 practice.
+
+## Sapling and Orchard
+
+These trees already hold more notes than one table has room for: on Mainnet at block 3,739,900,
+74,015,604 in Sapling and 50,493,165 in Orchard. Their rows are split over up to eight tables with
+the same number of rows, for at most 134,217,728 notes, which is every position these trees have.
+A set is used even when one table is enough.
+
+`Split` derives the number of tables and their rows from the number of full groups alone. Table
+`t` covers the groups from `t * rows` on. So a new group changes only the last table, until the
+tables are full and all of them get another block of 2,048 rows.
+
+One query selects the same row in every table, and the response holds every table's answer. The
+server never learns which of them the wallet needed. The wallet decrypts all of them, checks each
+against the head and keeps the group it wanted. Row contents, query encryption and each table's
+public setup are those of the single table.
+
+`SetManifest` names the covered groups and the SHA-256 of each table's rows. The ID in the head is
+a SHA-256 of another domain, the encoded manifest and the SHA-256 of every public setup.
+
+`NoteTree::set_rows`, `SetRows::build` and `NoteTree::set_head` publish a set, and `SetServer`
+serves it. Both take over the tables that did not change since the last set, so following the
+chain means preparing one table per new group. Routes have the pool in them:
+`/recovery-witness/v1/{sapling,orchard}/{head,public/{set},query}`.
 
 ## Publishing
 
@@ -133,6 +160,29 @@ A rollback below the head's block removes the head. Cached siblings can survive,
 tree state before returning a path. Compact reads independently check the same trusted
 state against the tree built from section roots and recent blocks.
 
+## The wallet step for Sapling and Orchard
+
+`update_frozen_recovery_paths` stores complete paths for the wallet's unspent notes in one of these
+pools. It is made for a pool that has closed, so that its tree no longer changes and every path is
+fetched once. The caller supplies the trusted tree after a scanned block. The head can be of any
+block at which the tree was the same, which its note count and root show. `HeadElsewhere` means that
+the service is behind that block or ahead of the wallet, with another tree: try again later.
+
+A path starts from the note's leaf. For these pools the leaf also has the ephemeral key and the
+first 52 bytes of the note ciphertext, and a row has only its hash. So the wallet has to know it:
+
+- **Orchard**: the note gives the whole leaf. The wallet encrypts it again.
+- **Sapling**: the wallet stores the note's commitment randomness but not the seed that the sender
+  used, so it reads the leaf from the stored transaction.
+- Otherwise it uses the leaf from an earlier compact update, if there is one.
+
+The update returns how many notes have no leaf. They get no path, and nothing is downloaded for
+them. An application can fetch their transactions, or ask the user before it uses
+`update_compact_frozen`, which shows the server the section of each note.
+
+The SQLite wallet keeps the leaf and the path in the note's row of `recovery_note_paths`. Every read
+checks them against the caller's trusted tree, and a rollback below its block removes the path.
+
 ## What the server sees
 
 Each query is encrypted over every allocated row. The client counts distinct wanted groups,
@@ -166,7 +216,7 @@ when it is called and a row is needed, and reports an error if the lookup fails.
 
 | Message | Bytes |
 | --- | --- |
-| Head | at most about 24 KB; clients read at most 32 KiB |
+| Head | at most about 24 KB for Ironwood, of which clients read at most 32 KiB; at most about 82 KB for Sapling and Orchard, at most 96 KiB |
 | Session file | the manifest (at most 140 bytes), then the 56,320-byte public setup |
 | Query | 52-byte header (`RWQ1`, the table ID, a fresh 16-byte nonce), the 13,824-byte packing key, then 28 bits per allocated row: 21,044 at 2,048 rows, 42,548 at 8,192, 243,252 at 65,536 |
 | Response | the 52-byte header, then 12,800 bytes: 12,852 |
@@ -174,6 +224,16 @@ when it is called and a row is needed, and reports an error if the lookup fails.
 At 8,192 rows a single group costs about 43 KB up and 13 KB down by default,
 or 170 KB up and 51 KB down with a minimum of four. Each wallet update that needs
 a row also downloads the session file (56 KB).
+
+The Sapling and Orchard messages at their size on Mainnet at block 3,739,900:
+
+| | Orchard | Sapling |
+| --- | --- | --- |
+| Tables and rows | 4 of 51,200 | 5 of 59,392 |
+| Head | 28,508 B | 39,388 B |
+| Session file | 225,464 B | 281,816 B |
+| Query (`RWS1` header) | 193,076 B | 221,748 B |
+| Response | 51,252 B | 64,052 B |
 
 ## Measurements
 
@@ -196,6 +256,19 @@ server scan optimizations. The current example times decoding and checking a who
 | Download, per query | 12,852 B | 12,852 B |
 | Public setup | 56,320 B | 56,320 B |
 
+The sets, measured with the current example and a release build on a 16-core Apple laptop:
+
+| | Orchard, 197,238 groups | Sapling, 289,123 groups |
+| --- | --- | --- |
+| Tables | 2,097 MB | 3,041 MB |
+| Publisher: all public setups | 20.6 s | 27.0 s |
+| Server preparation | 15.2 s | 21.5 s |
+| Server memory after preparation | 2,774 MB | 3,887 MB |
+| Peak server memory during preparation | 3,286 MB | 4,425 MB |
+| Client query preparation | 28 ms | 31 ms |
+| Server answer, per query | 21 ms | 20 ms |
+| Client decoding and checking, two queries | 46 ms | 59 ms |
+
 Memory counts the heap, with the table's rows included. The publisher's tree adds about
 1.0 GB of heap (1.5 GB at its peak) at 16.7 million notes.
 
@@ -207,6 +280,9 @@ the `ipir-sp` dependency (`tools/security/certify_native.py`) measured the table
 zero: at least 224 bits at 8,192 rows and 70 bits at 65,536, where `n` bits is a chance of
 at most 2^-n that a decryption is wrong. Contents with any odd byte barely change this, since the packing
 weights come from the public hint, sums of uniformly random masks times the rows.
+
+A set has tables of at most 65,536 rows too. One query has up to eight answers, which costs at most
+three bits.
 
 This is a measurement of those tables, not a proof for every table. The simple worst-case
 bound, which replaces the weights with the largest values the parameters allow, gives
@@ -235,7 +311,8 @@ hash at the same height returns `Invalid`. Retry a lagging service after sync.
 For closed Sapling and Orchard pools, use `update_compact_frozen` with the last
 block before closure. The wallet checks that the tree at the scanned tip still
 matches the final tree, then downloads compact blocks only through that final
-block. Both heights must be present in the wallet's scan.
+block. Both heights must be present in the wallet's scan. `update_private_frozen` makes the same
+checks and fetches the paths with private queries instead.
 
 Older servers can still provide ordinary wallet sync.
 A private request never triggers compact downloads.

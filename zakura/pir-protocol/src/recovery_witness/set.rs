@@ -262,8 +262,10 @@ impl SetSessionFile {
             return Err(Error::Malformed);
         }
         let publics: Vec<_> = rest
-            .chunks_exact(PUBLIC_BYTES)
-            .map(<[u8]>::to_vec)
+            .as_chunks::<PUBLIC_BYTES>()
+            .0
+            .iter()
+            .map(|public| public.to_vec())
             .collect();
         Ok(Self {
             session: SetSession {

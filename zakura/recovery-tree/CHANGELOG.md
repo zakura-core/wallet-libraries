@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `GroupLayout::max_groups` and `MAX_SPLIT_GROUPS`.
+
+### Changed
+
+- Group trees and heads of Sapling and Orchard hold every position of those trees, 2^27 notes.
+  Ironwood stays at 2^24. `GroupLayout::max_notes` takes the pool.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Changed

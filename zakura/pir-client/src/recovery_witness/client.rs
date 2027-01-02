@@ -147,7 +147,9 @@ impl<'a> Client<'a> {
     pub(crate) fn decode(&self, query: Query, response: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         self.check_response(&query, response)?;
         response[HEADER_BYTES..]
-            .chunks_exact(TABLE_RESPONSE_BYTES)
+            .as_chunks::<TABLE_RESPONSE_BYTES>()
+            .0
+            .iter()
             .zip(self.publics.iter())
             .map(|(answer, public)| {
                 P8.decode_cols(&query.secret, public, answer, COLS)

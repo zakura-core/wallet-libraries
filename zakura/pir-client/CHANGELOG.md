@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- `recovery_witness`: fetch Sapling and Orchard paths privately with
+  `update_frozen_recovery_paths` or `Ztreamer::update_private_frozen`. Both report notes whose leaf
+  the wallet does not know.
+
+### Changed
+
+- `recovery_witness::Client::session` is replaced by `split`. `UpdateError` has the new variant
+  `HeadElsewhere`.
+
 ## [0.3.0-alpha.2] - 2027-01-01
 
 ### Added

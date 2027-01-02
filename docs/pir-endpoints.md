@@ -31,7 +31,7 @@ versioned prefix and then the operation:
 | Status | `/status/v1` | `init`, `session/{id}`, `query` |
 | Transparent | `/transparent/v1` | `shards/init`, `shards/{id}/revisions/{rev}/…`, `filters/shards…`, `filters/info`, `txid/…` |
 | Receiver | `/receiver/v1` | `inventory`, `inventory/{inventory}/{chunk}`, `block-filters/…`, `shard-filters/{digest}`, `choice/{digest}`, `public/{id}`, `query` |
-| Recovery witness | `/recovery-witness/v1` | `head`, `public/{table}`, `query` |
+| Recovery witness | `/recovery-witness/v1` | `head`, `public/{table}`, `query`; the same below `sapling/` and `orchard/` |
 | Discovery | `/discovery/v1` | `map`, `map/chunks/{id}`, `setup/{table}`, `query/{table}`, `spill/{digest}` |
 
 For example, the base `https://wallet-pir.valargroup.dev` serves Enhance at
