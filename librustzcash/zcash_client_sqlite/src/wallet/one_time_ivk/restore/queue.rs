@@ -1784,10 +1784,59 @@ pub(crate) fn defer<P: Parameters>(
     work: &LookupWork,
     now: i64,
 ) -> Result<(), SqliteClientError> {
+    let Some((id, attempts)) = current_lookup(conn, params, account, work)? else {
+        return Ok(());
+    };
+    let delay = (60i64 << attempts.min(10)).min(43_200);
+    conn.execute("UPDATE ironwood_one_time_lookups SET attempts = MIN(attempts + 1, 30), next_attempt_at = ?2 WHERE one_time_key_id = ?1",
+        params![id, now.saturating_add(delay)])?;
+    Ok(())
+}
+
+/// Puts a lookup whose request failed in transit behind every other lookup of the account
+/// due at `now`, keeping its attempts and any later retry time.
+pub(crate) fn requeue<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    work: &LookupWork,
+    now: i64,
+) -> Result<(), SqliteClientError> {
+    let Some((id, _)) = current_lookup(conn, params, account, work)? else {
+        return Ok(());
+    };
+    // Lookups due at the same time are listed in key order, so it waits a second past any
+    // other lookup due at `now` itself.
+    let latest_due: Option<i64> = conn.query_row(
+        "SELECT MAX(l.next_attempt_at) FROM ironwood_one_time_lookups l
+         JOIN ironwood_one_time_keys k ON k.id = l.one_time_key_id
+         WHERE k.account_id = (SELECT account_id FROM ironwood_one_time_keys WHERE id = ?1)
+           AND l.one_time_key_id != ?1 AND l.target_height IS NOT NULL
+           AND l.reasons & 3 != 0 AND l.read_complete = 0 AND l.next_attempt_at <= ?2",
+        params![id, now],
+        |r| r.get(0),
+    )?;
+    let behind = latest_due.map_or(now, |due| now.max(due.saturating_add(1)));
+    conn.execute(
+        "UPDATE ironwood_one_time_lookups SET next_attempt_at = MAX(next_attempt_at, ?2)
+         WHERE one_time_key_id = ?1",
+        params![id, behind],
+    )?;
+    Ok(())
+}
+
+/// The key row and attempts of the lookup `work` names, if `work` is still its current step
+/// under the account's current token.
+fn current_lookup<P: Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    work: &LookupWork,
+) -> Result<Option<(i64, u32)>, SqliteClientError> {
     let (owner, _) = account_key(conn, params, account)?;
     let id = key_ref(conn, account, work.work.key)?;
     if token(conn, owner.0)? != (true, work.token) {
-        return Ok(());
+        return Ok(None);
     }
     #[allow(clippy::type_complexity)]
     let current: Option<(
@@ -1805,15 +1854,9 @@ pub(crate) fn defer<P: Parameters>(
         )
         .optional()?;
     let Some((attempts, progress)) = current else {
-        return Ok(());
+        return Ok(None);
     };
-    if progress? != (work.from, work.cursor.clone()) {
-        return Ok(());
-    }
-    let delay = (60i64 << attempts.min(10)).min(43_200);
-    conn.execute("UPDATE ironwood_one_time_lookups SET attempts = MIN(attempts + 1, 30), next_attempt_at = ?2 WHERE one_time_key_id = ?1",
-        params![id, now.saturating_add(delay)])?;
-    Ok(())
+    Ok((progress? == (work.from, work.cursor.clone())).then_some((id, attempts)))
 }
 
 /// Admits and settles each enabled account's work after ordinary sync stored blocks. A
