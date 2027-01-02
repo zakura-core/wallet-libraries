@@ -2138,6 +2138,9 @@ pub trait HybridAddressStore: WalletRead {
     /// returning. Two calls must never return the same index, also from two connections to one
     /// store.
     ///
+    /// If the caller has a transaction open, the count is saved only when that commits. After a
+    /// rollback the same index can be returned again, so the caller must not use it before.
+    ///
     /// The address at a new index could not have received earlier payments, so stores may keep
     /// completed history. Blocks above an unread one must be queued again, as in
     /// [`Self::retain_hybrid_addresses`].
