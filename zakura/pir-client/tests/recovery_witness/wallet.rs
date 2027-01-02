@@ -32,6 +32,7 @@ use zcash_client_sqlite::{
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork, value::Zatoshis};
 
+mod frozen;
 #[cfg(feature = "pq-shielded-regtest")]
 mod regtest;
 #[cfg(feature = "pq-shielded-regtest")]

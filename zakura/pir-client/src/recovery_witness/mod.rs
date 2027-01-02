@@ -45,5 +45,6 @@ pub use client::Client;
 pub use plan::Batch;
 #[cfg(feature = "recovery-witness-wallet")]
 pub use wallet::{
-    UpdateError, update_recovery_witnesses, update_recovery_witnesses_with_min_queries,
+    UpdateError, update_frozen_recovery_paths, update_recovery_witnesses,
+    update_recovery_witnesses_with_min_queries,
 };
