@@ -229,6 +229,9 @@ fn a_payment_from_before_an_accounts_birthday_does_not_stop_the_search() {
     assert!(search(&mut st, &by_tag, &ordinary, &prior));
     assert_eq!(first_undiscovered(&st), last + 1);
     assert_eq!(receipt_count(&st, &tx), 1);
+    // A comparison with the server finds only what the wallet has.
+    let again = DiscoverySession::from_block(st.wallet().db(), NETWORK, height).unwrap();
+    assert_eq!(found(&answer(again, &every)), [height]);
 
     // With the right birthday, it searches the same blocks again and finds the payment.
     let db = st.wallet_mut().db_mut();

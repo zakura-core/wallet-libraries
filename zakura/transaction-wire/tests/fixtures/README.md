@@ -35,3 +35,8 @@ The withdrawal, two key switches and mixed payment use
 Each JoinSplit output carries a 1,690-byte payload. The reader fixtures preserve
 the effects and anchors, replacing each proof with one byte for parsing tests.
 The tests construct incomplete and oversized payloads from these fixtures.
+
+`v7/devnet-4798372-shared-392fefd1.bin` is the unmodified transaction
+`392fefd1b95afaeb4c57ec5265044c00ba4f418209347105c23b9e3913a772cb` from block
+4,798,372 of the NU9 devnet, fetched with the light server's `GetTransaction`.
+Seven PQ inputs share one authorization and pay into Ironwood.

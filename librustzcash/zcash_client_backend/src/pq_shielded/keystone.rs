@@ -757,7 +757,7 @@ mod tests {
         // Its ML-KEM key only has zeros.
         let mut raw = theirs.to_raw_address_bytes().to_vec();
         raw.resize(ua::RECEIVER_LEN, 0);
-        let text = ua::encode(NetworkType::Main, &raw).unwrap();
+        let text = ua::encode(NetworkType::Main, &raw, false).unwrap();
         let hybrid = PQHybridIronwood::parse(NetworkType::Main, &text).unwrap();
         let change =
             HybridViewingKey::new(ours.switched.clone()).receiver_at(0u32, Scope::Internal);
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(
             [digest(&request), hex::encode(sighash)],
             [
-                "85c631769ccd572cdd1b597c6f60d68c6d43af3bfafeb13a8a261a01341f865e",
+                "f1fc297ea2c0e012c82b4828d7f8a1d23b50bb9ec6b3108a9cad202b5fb5f6fd",
                 "f3c79f7adc2f887739aa78f574c75c10fe523ce5ec19e08513e4c02ba5d2f39e"
             ]
         );

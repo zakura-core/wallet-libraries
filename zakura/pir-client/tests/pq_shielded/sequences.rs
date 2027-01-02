@@ -57,7 +57,7 @@ use zcash_client_backend::{
         },
     },
     pq_shielded::hybrid_ironwood::{
-        Address, DiscoveryAnswer, EnhancementError, TagDiscovery, ViewingKey, WalletHistory,
+        Address, DiscoveryAnswer, DiscoverySession, EnhancementError, ViewingKey, WalletHistory,
         enhance_public,
     },
     proto::compact_formats::{ChainMetadata, CompactBlock, CompactTx},
@@ -123,6 +123,8 @@ struct To {
     account: usize,
     /// Where in the range of addresses that the wallet can find.
     address: u8,
+    /// The index of an address that the user copied, in place of `address`.
+    copied: Option<u32>,
     hybrid: bool,
     /// Whether a hybrid output has a tag that a wallet can search for.
     tagged: bool,
@@ -134,6 +136,7 @@ impl To {
         Self {
             account,
             address,
+            copied: None,
             hybrid,
             tagged: true,
             damage: false,
@@ -223,9 +226,9 @@ enum Step {
     SwitchKey {
         hybrid: bool,
     },
-    IssueAddress {
+    IssueAddresses {
         account: usize,
-        skip: u32,
+        count: u32,
     },
     Rewind {
         blocks: usize,
@@ -245,7 +248,7 @@ enum Step {
     ChangeMode(Mode),
     /// The user goes on with the other wallet that has the same seed, if there is one.
     OtherWallet,
-    /// Copies the first hybrid address of an account, in the form that fits the mode.
+    /// Copies a new hybrid address of an account, of the kind that fits the mode.
     CopyAddress {
         account: usize,
     },
@@ -286,6 +289,7 @@ fn cases() -> impl Strategy<Value = Case> {
             .prop_map(|(account, address, hybrid, tagged, damage)| To {
                 account,
                 address,
+                copied: None,
                 hybrid,
                 tagged,
                 damage,
@@ -326,8 +330,8 @@ fn cases() -> impl Strategy<Value = Case> {
             }),
         1 => account().prop_map(|account| Step::SpendPqTransparent { account }),
         2 => flag().prop_map(|hybrid| Step::SwitchKey { hybrid }),
-        2 => (account(), 0..15u32).prop_map(|(account, skip)| {
-            Step::IssueAddress { account, skip }
+        2 => (account(), 1..16u32).prop_map(|(account, count)| {
+            Step::IssueAddresses { account, count }
         }),
         3 => (1..8usize, any::<u8>()).prop_map(|(blocks, keep)| Step::Rewind { blocks, keep }),
         1 => Just(Step::Restart),
@@ -968,14 +972,8 @@ impl App {
 
     /// The notes that a new search of all blocks since NU9 finds. This changes nothing.
     fn search_from_the_start(&self, chain: &Chain) -> BTreeSet<CoinId> {
-        let db = self.st.wallet().db();
-        let issued = db.hybrid_address_counts().unwrap();
-        let keys = db.get_switched_ironwood_keys().unwrap();
-        let accounts = keys.into_iter().map(|(account, key)| {
-            let issued = issued.get(&account).copied().unwrap_or_default();
-            (account, key, issued)
-        });
-        let mut tags = TagDiscovery::new(NETWORK, accounts);
+        let session = DiscoverySession::from_block(self.st.wallet().db(), NETWORK, NU9.into());
+        let mut tags = session.unwrap().tags;
         let mut found = BTreeSet::new();
         for block in chain.serve(&(NU9..chain.height() + 1), true).0 {
             for output in tagged_outputs(&block) {
@@ -989,9 +987,9 @@ impl App {
         found
     }
 
-    /// The form of the first hybrid address of `account` that the user copies in this mode, as
-    /// someone else reads it.
-    fn copy_address(&mut self, account: usize) -> Address {
+    /// A new hybrid address of `account` that the user copies in this mode, as someone else reads
+    /// it, and its index.
+    fn copy_address(&mut self, account: usize) -> (u32, Address) {
         let (id, by_tag) = (self.accounts[account], self.mode.asks_for_tags());
         let network = self.st.network().network_type();
         let db = self.st.wallet_mut().db_mut();
@@ -1001,12 +999,13 @@ impl App {
         } else {
             WalletHistory::restore(db, NETWORK, birthday)
         };
-        let address = history.unwrap().issue_address(db, id, 0).unwrap();
+        let address = history.unwrap().issue_address(db, id).unwrap();
+        let index = db.hybrid_address_count(id).unwrap() - 1;
         let text = address.encode(network);
         assert_eq!(address.pir_discovery(), by_tag);
         let read = Address::parse(network, &text).unwrap();
         assert!(read == address, "the text says something else");
-        read
+        (index, read)
     }
 
     /// Some of the blocks that the wallet asks for, and perhaps a few after them.
@@ -1660,8 +1659,8 @@ struct World {
     mixed: u32,
     /// The payment keys of both accounts and of someone else.
     views: [ViewingKey; 3],
-    /// The addresses that the user copied, each with its account. All of them stay valid.
-    copied: Vec<(usize, Address)>,
+    /// The addresses that the user copied, each with its account and index. All of them stay valid.
+    copied: Vec<(usize, u32, Address)>,
     /// Whether the wallet sends as its mode says, and only what it knows of.
     has_modes: bool,
     /// How many addresses the wallet has given out.
@@ -1880,7 +1879,7 @@ impl World {
             let index = match scope {
                 Scope::External if to.account < 2 => {
                     let known = self.issued[to.account].max(paid[to.account] + WINDOW);
-                    u32::from(to.address) * known / 256
+                    (to.copied).unwrap_or(u32::from(to.address) * known / 256)
                 }
                 _ => 0,
             };
@@ -2165,15 +2164,21 @@ impl World {
                     });
                 }
             }
-            Step::IssueAddress { account, skip } => {
-                let index = self.issued[*account] + skip;
+            Step::IssueAddresses { account, count } => {
                 let id = self.app.accounts[*account];
                 let db = self.app.st.wallet_mut().db_mut();
                 let birthday = db.get_account_birthday(id).unwrap();
                 let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
-                let address = history.issue_address(db, id, index).unwrap();
-                assert!(address == self.views[*account].receiver_at(index, Scope::External));
-                self.issued[*account] = index + 1;
+                for _ in 0..*count {
+                    let index = db.hybrid_address_count(id).unwrap();
+                    assert!(
+                        index >= self.issued[*account],
+                        "an index is given out twice"
+                    );
+                    let address = history.issue_address(db, id).unwrap();
+                    assert!(address == self.views[*account].receiver_at(index, Scope::External));
+                    self.issued[*account] = index + 1;
+                }
             }
             Step::Rewind { blocks, keep } => self.reorganize(*blocks, *keep),
             Step::Restart => self.app.restart(),
@@ -2200,9 +2205,11 @@ impl World {
                     self.copy_address(usize::from(picks[0]) % 2);
                 }
                 let to = picks.map(|pick| {
-                    let (account, address) = &self.copied[usize::from(pick) % self.copied.len()];
+                    let (account, index, address) =
+                        &self.copied[usize::from(pick) % self.copied.len()];
                     let to = To {
                         tagged: address.pir_discovery() && !*ignores,
+                        copied: Some(*index),
                         ..To::new(*account, 0, true)
                     };
                     (to, Scope::External)
@@ -2237,12 +2244,16 @@ impl World {
     }
 
     fn copy_address(&mut self, account: usize) {
-        let address = self.app.copy_address(account);
-        // Both forms have the same keys.
-        let scanning = self.views[account].receiver_at(0u32, Scope::External);
-        assert!(address.clone().with_pir_discovery(false) == scanning);
-        self.issued[account] = self.issued[account].max(1);
-        self.copied.push((account, address));
+        // The other wallet does not know of this address, and looks only this far ahead. So the
+        // user then goes on with the addresses copied before.
+        if self.issued[account] >= WINDOW {
+            return;
+        }
+        let (index, address) = self.app.copy_address(account);
+        let same_keys = self.views[account].receiver_at(index, Scope::External);
+        assert!(address.clone().with_pir_discovery(false) == same_keys);
+        self.issued[account] = self.issued[account].max(index + 1);
+        self.copied.push((account, index, address));
     }
 
     /// Changes the mode, then syncs to the end of the chain with an honest server.
@@ -2980,10 +2991,10 @@ fn an_address_issued_during_a_restore_hides_no_payment() {
     // Once it has read everything, a new address needs no block again.
     let db = restored.st.wallet_mut().db_mut();
     let birthday = db.get_account_birthday(account).unwrap();
-    WalletHistory::restore(db, NETWORK, birthday)
-        .unwrap()
-        .issue_address(db, account, 19)
-        .unwrap();
+    let history = WalletHistory::restore(db, NETWORK, birthday).unwrap();
+    while db.hybrid_address_count(account).unwrap() < 20 {
+        history.issue_address(db, account).unwrap();
+    }
     assert!(restored.up_to_date(chain));
 }
 

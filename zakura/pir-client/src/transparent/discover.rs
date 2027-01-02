@@ -20,7 +20,7 @@ use crate::transparent::engine::{
     ScriptOrigin, StaticChain, StaticScripts, SyncError, WalletStore, WorkLimits,
 };
 use transparent::address::TransparentAddress;
-use zakura_pir_protocol::transparent::filter::ShardMap;
+use zakura_pir_protocol::transparent::filter::{ShardMap, filter_hash};
 use zcash_protocol::consensus::NetworkType;
 
 use crate::transparent::convert::address_script;
@@ -79,9 +79,11 @@ pub struct Discovery {
 /// terminal [`Anchor`], after only the map was fetched (with
 /// `covered_through` set to `last.end_height` when `floor > last.end_height`,
 /// or `0` when `floor <= last.end_height < min_tip` because no shard was
-/// scanned). A stale-revision refusal during the pass also returns
+/// scanned). The newest shard's filter is read first and held, so a block
+/// published during the pass does not stop it. A block published before that
+/// read, or a stale-revision refusal during the pass, also returns
 /// [`Outcome::Behind`] without refreshing the map, so every read stays bound
-/// to [`Discovery::anchor`].
+/// to [`Discovery::anchor`]. A later discovery starts from the new map.
 ///
 /// A pass the private budget stops after confirming a candidate is followed
 /// by one over the candidates not yet confirmed, from the same map and with the
@@ -169,8 +171,19 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             anchor: target,
         });
     }
-    let (geometry, schema) = legacy_geometry(transport, &map, &raw_map, target.height)?
-        .ok_or_else(|| failure("init and shard map disagree"))?;
+    // A block published after the map was read: the caller starts again.
+    let superseded = |anchor| Discovery {
+        active: Vec::new(),
+        progress: Progress {
+            covered_through: 0,
+            outcome: Outcome::Behind,
+        },
+        anchor,
+    };
+    let Some((geometry, schema)) = legacy_geometry(transport, &map, &raw_map, target.height)?
+    else {
+        return Ok(superseded(target));
+    };
     let chain = PublicationChain::of(&map);
     let work = WorkLimits {
         max_queries: Some(limits.queries),
@@ -179,15 +192,27 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
     let range = floor..=target.height;
     let mut found = BTreeSet::new();
     let mut remaining: Vec<usize> = (0..scripts.len()).collect();
-    let mut previous: Option<MemoryStore> = None;
+    // Every pass needs the newest filter and would read it last. Its URL names
+    // only the shard, so the next block replaces it: hold the one `map` names.
+    let (newest, _) = filters.filter(last.shard_id).map_err(failure)?;
+    if filter_hash(&newest).to_display_hex() != last.filter_hash {
+        return Ok(superseded(target));
+    }
+    let mut previous = MemoryStore::new();
+    previous
+        .put_filter(
+            &last.manifest_digest,
+            &last.filter_hash,
+            last.sealed,
+            &newest,
+        )
+        .map_err(failure)?;
     loop {
         // Each pass starts from a fresh store, so only the remaining candidates
         // are planned, but keeps the filters earlier passes downloaded: they
         // are public and the same for every candidate.
         let mut store = MemoryStore::new();
-        if let Some(previous) = &previous {
-            carry_filters(previous, &mut store, &map).map_err(failure)?;
-        }
+        carry_filters(&previous, &mut store, &map).map_err(failure)?;
         let mut candidates = StaticScripts(
             remaining
                 .iter()
@@ -290,7 +315,7 @@ pub fn discover_active_addresses<F: FilterSource, T: ShardTransport>(
             // heavily used address spending it on its own history: ask about
             // the rest. Each such pass removes a candidate, so there are at
             // most as many passes as candidates.
-            Outcome::More if !confirmed.is_empty() => previous = Some(store),
+            Outcome::More if !confirmed.is_empty() => previous = store,
             _ => {
                 return Ok(Discovery {
                     active: found.into_iter().collect(),
@@ -574,16 +599,28 @@ mod tests {
         assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 0));
     }
 
+    /// Another digest means a block was published between the two reads. An
+    /// init with no digest can't be bound to any map.
     #[test]
     fn discovery_requires_the_exact_map_digest_before_reading_filters() {
-        for digests in [vec![], vec!["00".repeat(32)]] {
+        for (digests, superseded) in [(vec![], false), (vec!["00".repeat(32)], true)] {
             let mut filters = CountingFilters::default();
             let mut shards = CountingShards::serving(SCHEMA);
             shards.digests = digests;
-            assert!(matches!(
-                discover(&candidates(2), floor(), &LIMITS, &mut filters, &mut shards),
-                Err(RecoveryError::Failure(_))
-            ));
+            let result = discover(&candidates(2), floor(), &LIMITS, &mut filters, &mut shards);
+            if superseded {
+                let discovery = result.unwrap();
+                assert_eq!(discovery.active, Vec::<usize>::new());
+                assert_eq!(
+                    discovery.progress,
+                    Progress {
+                        covered_through: 0,
+                        outcome: Outcome::Behind,
+                    }
+                );
+            } else {
+                assert!(matches!(result, Err(RecoveryError::Failure(_))));
+            }
             assert_eq!((filters.maps, filters.filters, shards.calls()), (1, 0, 1));
         }
     }

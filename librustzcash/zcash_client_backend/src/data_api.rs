@@ -2134,16 +2134,14 @@ pub trait HybridAddressStore: WalletRead {
         count: u32,
     ) -> Result<(), Self::Error>;
 
-    /// Save the range before issuing a new address locally. Only use this when the new
-    /// addresses could not have received earlier payments. Stores may then keep completed
-    /// history. The default uses the same checks and errors as restoring a backup.
-    fn reserve_hybrid_addresses(
-        &mut self,
-        account: Self::AccountId,
-        count: u32,
-    ) -> Result<(), Self::Error> {
-        self.retain_hybrid_addresses(account, count)
-    }
+    /// Take the next unused address index of a switched account, and save the raised count before
+    /// returning. Two calls must never return the same index, also from two connections to one
+    /// store.
+    ///
+    /// The address at a new index could not have received earlier payments, so stores may keep
+    /// completed history. Blocks above an unread one must be queued again, as in
+    /// [`Self::retain_hybrid_addresses`].
+    fn issue_hybrid_address(&mut self, account: Self::AccountId) -> Result<u32, Self::Error>;
 }
 
 /// How many blocks from an account's `recover_until` height on a restored wallet must still scan in
