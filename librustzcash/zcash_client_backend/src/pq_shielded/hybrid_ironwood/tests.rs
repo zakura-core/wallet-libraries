@@ -171,7 +171,7 @@ fn pay_unmined(sender: &AccountTracker, records: Vec<Vec<Pay>>, rng: &mut StdRng
                 match &pay {
                     Pay::Hybrid(to, _) => {
                         let made = tags
-                            .entry(to.to_bytes())
+                            .entry((to.to_bytes(), to.pir_discovery()))
                             .or_insert_with(|| sender.sending.tags_for(key, to))
                             .encrypt(key, &note, &memo, to, rng)
                             .unwrap();
@@ -1003,6 +1003,12 @@ fn an_address_survives_only_its_own_encoding() {
         Some(address.clone())
     );
     assert!(Address::parse(NetworkType::Test, &main).is_none());
+    // The same keys with a request for tags are another address.
+    let tagged = address.clone().with_pir_discovery(true);
+    let pir = tagged.encode(NetworkType::Main);
+    assert!(pir.starts_with("zpir1"));
+    assert_eq!(Address::parse(NetworkType::Main, &pir), Some(tagged));
+    assert!(Address::parse(NetworkType::Test, &pir).is_none());
     assert_ne!(
         tags::first_tag(&NETWORK.genesis, &address),
         tags::first_tag(&Network::MAINNET.genesis, &address)

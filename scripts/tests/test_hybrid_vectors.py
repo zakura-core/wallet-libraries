@@ -30,8 +30,8 @@ def sha256(*parts):
     return hashlib.sha256(b"".join(parts)).digest()
 
 
-def unified_address(receiver):
-    return unified_item(b"zutest", receiver)
+def unified_address(receiver, pir_discovery=False):
+    return unified_item(b"zpirtest" if pir_discovery else b"zutest", receiver)
 
 
 def unified_item(prefix, payload):
@@ -332,7 +332,7 @@ class Vectors(unittest.TestCase):
         for case in self.all["unknown_schemes"]:
             with self.subTest(scheme=case["scheme"]):
                 self.assertNotEqual(case["scheme"], 0)
-                raw = first["ironwood"] + bytes([case["scheme"], 0]) + ek[:case["data_len"]]
+                raw = first["ironwood"] + bytes([case["scheme"]]) + ek[:case["data_len"]]
                 self.assertEqual(sha256(raw), case["raw_sha256"])
                 self.assertEqual(sha256(unified_address(raw)), case["text_sha256"])
 
@@ -362,11 +362,14 @@ class Vectors(unittest.TestCase):
                     self.assertEqual(seed, address["kem_seed"])
                     ek, _ = kem_keys(seed)
                     self.assertEqual(address["scheme"], 0)
-                    raw = address["ironwood"] + bytes([address["scheme"], 0]) + ek
-                    self.assertEqual(len(raw), 1613)
+                    raw = address["ironwood"] + bytes([address["scheme"]]) + ek
+                    self.assertEqual(len(raw), 1612)
                     self.assertEqual(sha256(raw), address["raw_sha256"])
                     text = unified_address(raw)
                     self.assertEqual(sha256(text), address["text_sha256"])
+                    text = unified_address(raw, pir_discovery=True)
+                    self.assertTrue(text.startswith(b"zpirtest1"))
+                    self.assertEqual(sha256(text), address["pir_text_sha256"])
                     genesis = self.all["genesis_hash"]
                     digest = discovery_hash(b"zcash/ironwood/registry/v1/ek\0", genesis, ek)
                     self.assertEqual(digest, address["ek_digest"])
