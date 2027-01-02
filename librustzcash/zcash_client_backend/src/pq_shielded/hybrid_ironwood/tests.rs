@@ -1006,7 +1006,7 @@ fn an_address_survives_only_its_own_encoding() {
     // The same keys with a request for tags are another address.
     let tagged = address.clone().with_pir_discovery(true);
     let pir = tagged.encode(NetworkType::Main);
-    assert!(pir.starts_with("zpir1"));
+    assert!(pir.starts_with("zd1"));
     assert_eq!(Address::parse(NetworkType::Main, &pir), Some(tagged));
     assert!(Address::parse(NetworkType::Test, &pir).is_none());
     assert_ne!(

@@ -999,7 +999,7 @@ fn both_kinds_of_address_count_on_from_each_other() {
     for (index, asks) in (first..).zip([false, true, true, false]) {
         let history = if asks { &by_tag } else { &scanning };
         let address = history.issue_address(db, account).unwrap();
-        let prefix = if asks { "zpir" } else { "zu" };
+        let prefix = if asks { "zd" } else { "zu" };
         assert!(address.encode(network).starts_with(prefix));
         let expected = keys.receiver_at(index, zip32::Scope::External);
         assert!(address == expected.with_pir_discovery(asks));

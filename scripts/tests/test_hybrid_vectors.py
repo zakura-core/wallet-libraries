@@ -31,7 +31,10 @@ def sha256(*parts):
 
 
 def unified_address(receiver, pir_discovery=False):
-    return unified_item(b"zpirtest" if pir_discovery else b"zutest", receiver)
+    if not pir_discovery:
+        return unified_item(b"zutest", receiver)
+    # Only this kind of address has a byte of flags, after the scheme. None is defined.
+    return unified_item(b"zdtest", receiver[:44] + b"\0" + receiver[44:])
 
 
 def unified_item(prefix, payload):
@@ -368,7 +371,7 @@ class Vectors(unittest.TestCase):
                     text = unified_address(raw)
                     self.assertEqual(sha256(text), address["text_sha256"])
                     text = unified_address(raw, pir_discovery=True)
-                    self.assertTrue(text.startswith(b"zpirtest1"))
+                    self.assertTrue(text.startswith(b"zdtest1"))
                     self.assertEqual(sha256(text), address["pir_text_sha256"])
                     genesis = self.all["genesis_hash"]
                     digest = discovery_hash(b"zcash/ironwood/registry/v1/ek\0", genesis, ek)
