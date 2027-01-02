@@ -530,6 +530,54 @@ fn known_receipt_reorg_repairs_position() {
     });
 }
 
+/// A repeat payout disappears for good while the earlier payout to the same key survives.
+#[test]
+fn known_receipt_reorg_drops_a_repeat_payment() {
+    use zcash_primitives::transaction::builder::default_tx_expiry_delta;
+
+    run(async {
+        let mut chain = Chain::new();
+        let mut receiver = Device::new(&mut chain, [11; 32], ACTIVATION.into());
+        let key = receiver.key(Purpose::Receive, 0);
+        let kept = chain.pay(&[(key.clone(), 100_000)], Payer::Near);
+        let fork = chain.tip();
+        let removed = chain.pay(&[(key, 200_000)], Payer::Near).remove(0);
+        chain.mine(12);
+        receiver.scan(&chain);
+        receiver
+            .recover(&chain, &Directory::publish(&chain, 0, 0, 256, 0))
+            .await;
+        assert_receipts(&receiver, chain.mined());
+
+        chain.rewind(fork);
+        chain.mine(13);
+        receiver.db.truncate_to_height(fork).unwrap();
+        receiver.scan(&chain);
+        assert_eq!(receiver.db.get_tx_height(removed.txid).unwrap(), None);
+        receiver.reopen();
+        receiver
+            .recover(&chain, &Directory::publish(&chain, 0, 0, 256, 0))
+            .await;
+        assert_receipts(&receiver, &kept);
+
+        // The unmined payout can still be pending until its inferred expiry.
+        chain.mine(default_tx_expiry_delta(
+            &harness::chain::network(),
+            removed.height,
+        ));
+        receiver.scan(&chain);
+        receiver.reopen();
+        let summary = receiver
+            .db
+            .get_wallet_summary(Default::default())
+            .unwrap()
+            .unwrap();
+        let balance = &summary.account_balances()[&receiver.account];
+        assert_eq!(balance.total().into_u64(), kept[0].value);
+        assert_eq!(balance.spendable_value().into_u64(), kept[0].value);
+    });
+}
+
 /// Compares persisted note identities and amounts with only the independently mined outputs.
 fn assert_receipts(device: &Device, expected: &[harness::chain::Mined]) {
     use std::collections::BTreeMap;
