@@ -520,10 +520,17 @@ pub(crate) enum NoteKeys {
     Switched,
 }
 
-/// The largest note value that the balance counts as uneconomic and that selection leaves out. A
-/// Bonsai payment's fee depends on its size, so a small switched note can fill an empty slot free.
-pub(crate) fn uneconomic_note_value(is_switched: bool) -> Zatoshis {
-    if is_switched {
+/// The largest note value that the balance counts as uneconomic and that selection leaves out at
+/// `target_height`. The fee of a JoinSplit depends on its size, so a small note can fill an empty
+/// slot free. Only JoinSplits spend switched notes, and from NU9 on all Ironwood notes.
+pub(crate) fn uneconomic_note_value(
+    params: &impl consensus::Parameters,
+    protocol: ShieldedPool,
+    is_switched: bool,
+    target_height: TargetHeight,
+) -> Zatoshis {
+    let is_nu9 = params.is_nu_active(consensus::NetworkUpgrade::Nu9, target_height.into());
+    if is_switched || (is_nu9 && protocol == ShieldedPool::Ironwood) {
         Zatoshis::ZERO
     } else {
         zip317::MARGINAL_FEE
@@ -845,7 +852,12 @@ where
 
     let account_uuid = account.0;
     let target_height_arg = u32::from(target_height);
-    let min_value = u64::from(uneconomic_note_value(is_switched));
+    let min_value = u64::from(uneconomic_note_value(
+        params,
+        protocol,
+        is_switched,
+        target_height,
+    ));
     let overridable_owners = overridable_owners_rarray(lock_filter);
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":account_uuid", &account_uuid),

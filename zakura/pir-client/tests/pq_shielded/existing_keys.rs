@@ -192,6 +192,26 @@ fn one_time_notes_pay_without_switching_keys() {
     assert_eq!(held(&st, account), 200_000);
 }
 
+/// Change too small for an ordinary send counts from NU9 on, and pays for free from an empty slot of
+/// the next payment.
+#[test]
+fn small_change_at_existing_keys_pays() {
+    let mut st = fund(wallet(), Pool::Ironwood, 100_000, 0, 1, false);
+    let account = st.test_account().unwrap().id();
+    let key = IronwoodFvk(st.test_account_orchard().unwrap().clone());
+    let value = Zatoshis::const_from_u64(1_000);
+    let (height, _, _) = st.generate_next_block(&key, AddressType::Internal, value);
+    st.scan_cached_blocks(height, 1);
+    st.generate_and_scan_empty_blocks(1);
+
+    assert_eq!(held(&st, account), 101_000);
+    assert_eq!(largest(&st, account), Some(37_000));
+    let request = existing(&st, 37_000);
+    let proposal = propose(st.wallet().db(), st.network(), account, request, MIN).unwrap();
+    let terms = proposal.terms();
+    assert_eq!((terms.inputs().len(), terms.fee()), (2, 64_000));
+}
+
 /// A Keystone signs only for switched keys, and would send the change there.
 #[test]
 fn a_keystone_gets_no_request_for_existing_keys() {
